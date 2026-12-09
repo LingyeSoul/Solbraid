@@ -23,8 +23,11 @@ const optionalSubagentProperties = {
   },
   effort: {
     type: "string",
-    enum: ["inherit", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
-    description: "可选：推理强度，必须受所选模型支持；省略或 inherit 遵循继承配置",
+    description: "可选：推理强度（如 none、minimal、low、medium、high、xhigh、max、ultra 或自定义档位）；省略或 inherit 遵循继承配置",
+  },
+  service_tier: {
+    type: "string",
+    description: "可选：Codex 速度档位（如 priority、ultrafast、flex 或自定义档位）；省略或 inherit 遵循继承配置",
   },
   resume_session_id: {
     type: "string",
@@ -52,6 +55,7 @@ export const DELEGATE_TOOLS = [
       required: ["task"],
       additionalProperties: false,
     },
+    _meta: {"anthropic/alwaysLoad": true},
   },
   {
     name: "delegate_to_codex",
@@ -65,6 +69,7 @@ export const DELEGATE_TOOLS = [
       required: ["task"],
       additionalProperties: false,
     },
+    _meta: {"anthropic/alwaysLoad": true},
   },
   {
     name: "delegate_start",
@@ -85,6 +90,7 @@ export const DELEGATE_TOOLS = [
       required: ["task"],
       additionalProperties: false,
     },
+    _meta: {"anthropic/alwaysLoad": true},
   },
   {
     name: "delegate_wait",
@@ -98,6 +104,7 @@ export const DELEGATE_TOOLS = [
       required: ["job_id"],
       additionalProperties: false,
     },
+    _meta: {"anthropic/alwaysLoad": true},
   },
   {
     name: "delegate_status",
@@ -110,6 +117,7 @@ export const DELEGATE_TOOLS = [
       required: ["job_id"],
       additionalProperties: false,
     },
+    _meta: {"anthropic/alwaysLoad": true},
   },
   {
     name: "delegate_list",
@@ -119,6 +127,7 @@ export const DELEGATE_TOOLS = [
       properties: {},
       additionalProperties: false,
     },
+    _meta: {"anthropic/alwaysLoad": true},
   },
 ];
 
@@ -145,9 +154,14 @@ export function validateDelegateTaskArgs(name, args) {
   if (typeof task !== "string" || !task.trim() || task.length > MAX_TASK_CHARS) throw Object.assign(new Error("Invalid task"), {code: -32602});
   const description = optionalCleanString(safeArgs.description, 120, "description");
   const model = optionalCleanString(safeArgs.model, 120, "model");
-  const rawEffort = optionalCleanString(safeArgs.effort, 16, "effort")?.toLowerCase();
-  if (rawEffort !== undefined && !ALLOWED_EFFORTS.has(rawEffort)) {
-    throw Object.assign(new Error("Invalid effort: expected " + [...ALLOWED_EFFORTS].join(", ")), {code: -32602});
+  const rawEffort = optionalCleanString(safeArgs.effort, 48, "effort");
+  const safeTokenRe = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
+  if (rawEffort !== undefined && rawEffort.toLowerCase() !== "inherit" && !safeTokenRe.test(rawEffort)) {
+    throw Object.assign(new Error("Invalid effort: expected safe option token"), {code: -32602});
+  }
+  const rawServiceTier = optionalCleanString(safeArgs.service_tier ?? safeArgs.serviceTier, 48, "service_tier");
+  if (rawServiceTier !== undefined && rawServiceTier.toLowerCase() !== "inherit" && !safeTokenRe.test(rawServiceTier)) {
+    throw Object.assign(new Error("Invalid service_tier: expected safe option token"), {code: -32602});
   }
   const resumeSessionId = optionalCleanString(safeArgs.resume_session_id, 128, "resume_session_id");
   if (resumeSessionId !== undefined && !/^[a-zA-Z0-9._-]{1,128}$/.test(resumeSessionId)) {
@@ -159,6 +173,7 @@ export function validateDelegateTaskArgs(name, args) {
     ...(description ? {description} : {}),
     ...(model ? {model} : {}),
     ...(rawEffort ? {effort: rawEffort} : {}),
+    ...(rawServiceTier ? {serviceTier: rawServiceTier} : {}),
     ...(resumeSessionId ? {resumeSessionId} : {}),
   };
 }

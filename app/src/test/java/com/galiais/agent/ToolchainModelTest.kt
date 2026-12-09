@@ -119,5 +119,26 @@ class ToolchainModelTest {
         )
         assertTrue(cmdRes.ok)
         assertEquals("/tmp/demo", cmdRes.artifactPath)
+
+        val prog = com.galiais.agent.engine.ToolchainProgress.fromJson(
+            JSONObject()
+                .put("id", "go")
+                .put("stage", "install")
+                .put("percent", 54)
+                .put("message", "正在下载 Go 1.27.5 (39.0 MB / 72.1 MB · 3.4 MB/s)")
+                .put("phase", "download")
+                .put("downloadedBytes", 40_894_464L)
+                .put("totalBytes", 75_602_329L)
+                .put("speedBytesPerSec", 3_565_158L)
+                .put("etaSeconds", 10)
+                .put("mirror", "golang.google.cn"),
+        )
+        assertEquals(54, prog.percent)
+        assertEquals("download", prog.phase)
+        assertEquals(40_894_464L, prog.downloadedBytes)
+        assertEquals(75_602_329L, prog.totalBytes)
+        assertEquals(3_565_158L, prog.speedBytesPerSec)
+        assertEquals(10, prog.etaSeconds)
+        assertEquals("golang.google.cn", prog.mirror)
     }
 }

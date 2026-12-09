@@ -21,9 +21,15 @@ interface ManagedProcess : AutoCloseable {
     override fun close() = close(2)
 }
 
-fun launchPlatformProcess(context: Context, mode: String, script: File, arguments: List<String> = emptyList()): ManagedProcess =
-    if (mode == RUNTIME_MODE_PROOT) ManagedLocalProcess(context, script, arguments)
-    else ManagedRootProcess(context, script, arguments)
+fun launchPlatformProcess(
+    context: Context,
+    mode: String,
+    script: File,
+    arguments: List<String> = emptyList(),
+    extraEnv: Map<String, String> = emptyMap(),
+): ManagedProcess =
+    if (mode == RUNTIME_MODE_PROOT) ManagedLocalProcess(context, script, arguments, extraEnv)
+    else ManagedRootProcess(context, script, arguments, extraEnv)
 
 /**
  * 构造安全的 Root 进程组核验与清理命令：
@@ -95,7 +101,12 @@ private fun readLocalPidStartTime(pid: Int): String? {
     return fields.getOrNull(19) ?: "0"
 }
 
-class ManagedRootProcess(context: Context, script: File, arguments: List<String> = emptyList()) : ManagedProcess {
+class ManagedRootProcess(
+    context: Context,
+    script: File,
+    arguments: List<String> = emptyList(),
+    extraEnv: Map<String, String> = emptyMap(),
+) : ManagedProcess {
     private val key = UUID.randomUUID().toString()
     private val lease = File(context.filesDir, "root-session-$key.lease")
     private val ownership = CompletableFuture<Long>()
@@ -109,9 +120,13 @@ class ManagedRootProcess(context: Context, script: File, arguments: List<String>
             Os.fchmod(output.fd, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
             output.write((key + "\n").toByteArray(Charsets.UTF_8))
         }
+        val envPrefix = extraEnv.entries
+            .filter { Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(it.key) }
+            .joinToString(" ") { (k, v) -> "$k=${quote(v)}" }
+            .let { if (it.isBlank()) "" else "export $it; " }
         val body = RootShell.metadataCommand(key) + "; IFS= read -r ack; test \"${'$'}ack\" = ${quote(key)} || exit 125; " +
             "IFS= read -r lease < ${quote(lease.absolutePath)} && test \"${'$'}lease\" = ${quote(key)} || exit 125; " +
-            "exec /system/bin/sh ${quote(script.absolutePath)} " + arguments.joinToString(" ", transform = ::quote)
+            envPrefix + "exec /system/bin/sh ${quote(script.absolutePath)} " + arguments.joinToString(" ", transform = ::quote)
         val command = RootShell.cleanCommand(body, launchKey = key, ownGroup = true)
         try {
             process = RootShell.process(command).start()
@@ -165,7 +180,12 @@ class ManagedRootProcess(context: Context, script: File, arguments: List<String>
 }
 
 /** 免 Root 模式的受管理子进程：直接以应用自身 UID 运行 PRoot 脚本，兼容 API 28-29（无 setsid -w）与 API 30+。 */
-class ManagedLocalProcess(context: Context, script: File, arguments: List<String> = emptyList()) : ManagedProcess {
+class ManagedLocalProcess(
+    context: Context,
+    script: File,
+    arguments: List<String> = emptyList(),
+    extraEnv: Map<String, String> = emptyMap(),
+) : ManagedProcess {
     private val key = UUID.randomUUID().toString()
     private val ownership = CompletableFuture<Long>()
     private val closed = AtomicBoolean(false)
@@ -190,6 +210,9 @@ class ManagedLocalProcess(context: Context, script: File, arguments: List<String
             put("GALIAIS_NATIVE_LIB", RuntimeCheckpoint.activeNativeDirectory(context, RUNTIME_MODE_PROOT).absolutePath)
             put("GALIAIS_RUNTIME_MODE", RUNTIME_MODE_PROOT)
             put("GALIAIS_LAUNCH_ID", key)
+            extraEnv.forEach { (k, v) ->
+                if (Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(k)) put(k, v)
+            }
         }
         try {
             process = builder.start()

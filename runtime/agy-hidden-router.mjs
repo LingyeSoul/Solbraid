@@ -401,26 +401,52 @@ export class AgyHiddenModelRouter {
         // 切换账号后若残留旧 LanguageServer 实例返回原账号邮箱，必须跳过防止跨账号串额度
         if (wantEmail && lsEmail && lsEmail !== wantEmail) continue;
         const groups = status?.quotaData?.quotaGroups || status?.userTier?.quotaGroups || status?.quotaGroups || [];
+        const planStatus = status?.planStatus || status?.plan_status || null;
+        const pickNum = (o, ...ks) => {
+          if (!o || typeof o !== "object") return null;
+          for (const k of ks) {
+            const v = o[k];
+            if (typeof v === "number" && Number.isFinite(v)) return v;
+            if (typeof v === "string" && v.trim() && Number.isFinite(Number(v))) return Number(v);
+          }
+          return null;
+        };
+        const g1Prompt = pickNum(planStatus, "availablePromptCredits", "available_prompt_credits");
+        const g1Flow = pickNum(planStatus, "availableFlowCredits", "available_flow_credits");
+        const g1Flex = pickNum(planStatus, "availableFlexCredits", "available_flex_credits");
+        const g1Credits = (g1Prompt !== null || g1Flow !== null || g1Flex !== null) ? {
+          availablePromptCredits: g1Prompt,
+          availableFlowCredits: g1Flow,
+          availableFlexCredits: g1Flex,
+          topUpStatus: planStatus?.topUpStatus || planStatus?.top_up_status || null,
+        } : null;
         if (Array.isArray(groups) && groups.length > 0) {
           const windows = groups.map((g) => {
             const rem = typeof g.remainingFraction === "number" ? g.remainingFraction : 1;
+            const winRaw = String(g.window || g.windowType || g.groupName || "").toLowerCase();
+            const isWeekly = /weekly|7d|7\s*day/i.test(winRaw);
             return {
               id: g.groupId || g.groupName || "default",
+              window: isWeekly ? "weekly" : "5h",
               label: g.groupName || g.groupId || "Quota",
               remainingFraction: Math.max(0, Math.min(1, rem)),
               usedPercent: Math.round((1 - Math.max(0, Math.min(1, rem))) * 100),
               resetTime: g.resetTime || null,
             };
           });
-          const minRem = windows.reduce((acc, w) => Math.min(acc, w.remainingFraction), 1);
+          const fiveH = windows.filter((w) => w.window !== "weekly");
+          const weekly = windows.filter((w) => w.window === "weekly");
+          const minFive = (fiveH.length ? fiveH : windows).reduce((acc, w) => Math.min(acc, w.remainingFraction), 1);
+          const minWeek = weekly.length ? weekly.reduce((acc, w) => Math.min(acc, w.remainingFraction), 1) : null;
           return {
             source: "agy-ls-live",
             updatedAt: new Date().toISOString(),
             email: lsEmail || wantEmail || null,
             tier: status?.userTier?.name || status?.planStatus?.planInfo?.planName || null,
-            fiveHourUsedPercent: Math.round((1 - minRem) * 100),
-            weeklyUsedPercent: null,
+            fiveHourUsedPercent: Math.round((1 - minFive) * 100),
+            weeklyUsedPercent: minWeek !== null ? Math.round((1 - minWeek) * 100) : null,
             windows,
+            g1Credits,
           };
         }
       } catch {}
@@ -449,22 +475,26 @@ export class AgyHiddenModelRouter {
         'import fs from "node:fs";',
         `const epFile = ${JSON.stringify(epPath)};`,
         `const gwUrl = ${JSON.stringify(gatewayUrl)};`,
-        "const addr = process.env.ANTIGRAVITY_LS_ADDRESS;",
-        "const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;",
+        "const addr = (process.env.ANTIGRAVITY_LS_ADDRESS || \"\").trim();",
+        "const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || \"\").trim();",
         "async function run() {",
-        "  if (addr && csrf) {",
+        "  if (addr) {",
         '    const serverUrl = /^https?:\\/\\//i.test(addr) ? addr.replace(/\\/+$/, "") : `http://${addr.replace(/\\/+$/, "")}`;',
         "    try {",
         '      let list = [];',
         '      if (fs.existsSync(epFile)) { const cur = JSON.parse(fs.readFileSync(epFile, "utf8")); list = Array.isArray(cur.endpoints) ? cur.endpoints : []; }',
         "      list = list.filter(e => e && e.serverUrl !== serverUrl);",
         "      list.push({serverUrl, csrfToken: csrf, updatedAtMs: Date.now()});",
-        '      fs.writeFileSync(epFile, JSON.stringify({endpoints: list.slice(-12)}, null, 2) + "\\n", {mode: 0o600});',
+        '      const tmp = `${epFile}.${process.pid}.tmp`;',
+        '      fs.writeFileSync(tmp, JSON.stringify({endpoints: list.slice(-12)}, null, 2) + "\\n", {mode: 0o600});',
+        "      fs.renameSync(tmp, epFile);",
         "    } catch {}",
         "    try {",
+        '      const hdrs = {"Content-Type": "application/json", "Connect-Protocol-Version": "1"};',
+        '      if (csrf) hdrs["x-codeium-csrf-token"] = csrf;',
         "      await fetch(`${serverUrl}/exa.language_server_pb.LanguageServerService/SetCloudCodeURL`, {",
         '        method: "POST",',
-        '        headers: {"Content-Type": "application/json", "Connect-Protocol-Version": "1", "x-codeium-csrf-token": csrf},',
+        "        headers: hdrs,",
         "        body: JSON.stringify({url: gwUrl}),",
         "      });",
         "    } catch {}",
@@ -504,7 +534,9 @@ export class AgyHiddenModelRouter {
       }
       cfg.plugins = cfg.plugins && typeof cfg.plugins === "object" ? cfg.plugins : {};
       cfg.plugins["solbraid-hidden-router"] = {enabled: Boolean(enabled)};
-      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", {mode: 0o600});
+      const tmpPath = `${cfgPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(cfg, null, 2) + "\n", {mode: 0o600});
+      fs.renameSync(tmpPath, cfgPath);
     } catch {}
   }
 
@@ -534,6 +566,11 @@ export class AgyHiddenModelRouter {
       headers["content-length"] = String(outBody.length);
       delete headers["connection"];
       delete headers["transfer-encoding"];
+      // For :fetchAvailableModels, request uncompressed JSON so catalog injection never silently skips gzipped payloads.
+      if (isCatalog && cfg.injectCatalog) {
+        delete headers["accept-encoding"];
+        headers["accept-encoding"] = "identity";
+      }
       headers["connection"] = "keep-alive";
 
       const startedAt = Date.now();

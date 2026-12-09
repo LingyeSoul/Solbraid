@@ -37,7 +37,8 @@ internal fun <T> rememberRetainedBackgroundValue(
     }
     LaunchedEffect(result) {
         for (work in requests) {
-            result.value = withContext(Dispatchers.Default) { work() }
+            val next = withContext(Dispatchers.Default) { work() }
+            if (result.value !== next) result.value = next
         }
     }
     return result

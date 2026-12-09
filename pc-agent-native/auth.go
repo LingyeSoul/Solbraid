@@ -183,6 +183,11 @@ func requiredPolicyFor(method string, params map[string]any) actionPolicy {
 			return actionPolicy{Tier: "observe"}
 		}
 		return actionPolicy{Tier: "operate"}
+	case "pc/debug":
+		if act == "" || act == "os_info" || act == "logs" || act == "ports" || act == "services" || act == "containers" {
+			return actionPolicy{Tier: "observe"}
+		}
+		return actionPolicy{Tier: "admin", HighRisk: true}
 	default:
 		return actionPolicy{Tier: "operate"}
 	}

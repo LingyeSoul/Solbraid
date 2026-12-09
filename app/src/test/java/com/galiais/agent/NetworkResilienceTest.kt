@@ -12,10 +12,13 @@ import com.galiais.agent.engine.evictClaudeAbandonedStreamBlocks
 import com.galiais.agent.engine.formatAgentNetworkReason
 import com.galiais.agent.engine.formatClaudeApiRetryFocus
 import com.galiais.agent.engine.formatCodexStreamRetryFocus
+import com.galiais.agent.engine.isClaudeApiErrorMessage
 import com.galiais.agent.engine.isRetryableAgentNetworkError
 import com.galiais.agent.engine.isSyntheticNetworkContinuationPrompt
 import com.galiais.agent.engine.isTransientNetworkStatusFocus
 import com.galiais.agent.engine.needsNetworkRecoveryWait
+import com.galiais.agent.engine.stripDuplicateErrorAgentMessages
+import com.galiais.agent.ui.hasBackgroundableClaudeForegroundTask
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -369,5 +372,74 @@ class NetworkResilienceTest {
 
         val netWait = formatCodexStreamRetryFocus("Reconnecting... waiting for network")
         assertTrue(netWait.contains("等待网络恢复"))
+    }
+
+    @Test
+    fun claudeApiErrorDetectionAndDuplicateAgentMessageCleanupPreventDoubleOutput() {
+        val fullError = "API Error: 502 (request id: 202612091308308561007348268d9d6SkNNKaAF). " +
+            "This is a server-side issue, usually temporary — try again in a moment. " +
+            "If it persists, check your inference gateway (127.0.0.1:44465)."
+        assertTrue("Sample error must exceed old 200-char truncation cap", fullError.length > 200)
+
+        // isApiErrorMessage=true 或合成 API Error 均识别为错误消息，避免再生成普通助手文本气泡
+        assertTrue(
+            isClaudeApiErrorMessage(
+                JSONObject()
+                    .put("type", "assistant")
+                    .put("isApiErrorMessage", true)
+                    .put("message", JSONObject().put("content", JSONArray().put(JSONObject().put("type", "text").put("text", fullError)))),
+            ),
+        )
+        assertTrue(
+            isClaudeApiErrorMessage(
+                JSONObject()
+                    .put("type", "assistant")
+                    .put("message", JSONObject()
+                        .put("model", "<synthetic>")
+                        .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", fullError)))),
+            ),
+        )
+        assertFalse(
+            isClaudeApiErrorMessage(
+                JSONObject()
+                    .put("type", "assistant")
+                    .put("isApiErrorMessage", false)
+                    .put("message", JSONObject()
+                        .put("model", "claude-sonnet-4-6")
+                        .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", "正常回复内容")))),
+            ),
+        )
+
+        // 当前轮次中与失败 detail 重复的普通助手文本会被清理，仅保留后续红色 Notice；真实中途文本和历史轮次不受影响
+        val prevUser = TimelineItem.UserMessage("u0", "上一轮")
+        val prevReply = TimelineItem.AgentMessage("a0", fullError, streaming = false)
+        val curUser = TimelineItem.UserMessage("u1", "继续细节打磨")
+        val realPartial = TimelineItem.AgentMessage("a1", "先分析已有代码结构…", streaming = false)
+        val dupErrorReply = TimelineItem.AgentMessage("a2", fullError, streaming = false)
+
+        val cleaned = stripDuplicateErrorAgentMessages(listOf(prevUser, prevReply, curUser, realPartial, dupErrorReply), fullError)
+        assertEquals(listOf(prevUser, prevReply, curUser, realPartial), cleaned)
+    }
+
+    @Test
+    fun claudeBackgroundTaskShortcutOnlyAppearsWhenBlockingForegroundToolRuns() {
+        val u1 = TimelineItem.UserMessage("u1", "帮我看一下代码")
+        val thinking = TimelineItem.Reasoning("r1", "思考中", streaming = true)
+        val readTool = TimelineItem.ToolCall("t1", "Read", "{}", null, ItemStatus.RUNNING)
+        val runningBash = TimelineItem.CommandRun("c1", "npm test", null, "", null, ItemStatus.RUNNING)
+        val doneBash = TimelineItem.CommandRun("c1", "npm test", null, "ok", 0, ItemStatus.COMPLETED)
+        val runningAgent = TimelineItem.ToolCall("t2", "Agent", "{}", null, ItemStatus.RUNNING)
+
+        // 纯思考 / 读文件 / 未运行 / 已结束的 Bash 都不应常驻「转入后台 (Ctrl+B)」
+        assertFalse(hasBackgroundableClaudeForegroundTask(listOf(u1, thinking), running = true))
+        assertFalse(hasBackgroundableClaudeForegroundTask(listOf(u1, readTool), running = true))
+        assertFalse(hasBackgroundableClaudeForegroundTask(listOf(u1, doneBash), running = true))
+        assertFalse(hasBackgroundableClaudeForegroundTask(listOf(u1, runningBash), running = false))
+        // 历史轮次的遗留状态也不影响当前轮次
+        assertFalse(hasBackgroundableClaudeForegroundTask(listOf(u1, runningBash, TimelineItem.UserMessage("u2", "下一轮")), running = true))
+
+        // 只有当前轮次存在真正运行中的 Bash 或子代理任务时才显示
+        assertTrue(hasBackgroundableClaudeForegroundTask(listOf(u1, runningBash), running = true))
+        assertTrue(hasBackgroundableClaudeForegroundTask(listOf(u1, runningAgent), running = true))
     }
 }

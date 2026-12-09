@@ -60,7 +60,12 @@ import java.util.Locale
 
 /** 本地运行环境控制中心：运行模式切换（Root 优先 / 免 Root PRoot）、配置进度、启动/后台策略、存储与重置。 */
 @Composable
-fun RuntimeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBack: () -> Unit) {
+fun RuntimeSettingsScreen(
+    app: GaliaisApplication,
+    snackbar: SnackbarHostState,
+    onBack: () -> Unit,
+    onOpenLinuxEnvs: (() -> Unit)? = null,
+) {
     val runtime by app.runtime.snapshot.collectAsState()
     val settings by app.settings.state.collectAsState()
     val env by app.runtime.environment.collectAsState()
@@ -285,8 +290,14 @@ fun RuntimeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
             runtimeReady = runtime.ready,
         )
 
+        val defaultEnv = remember(settings.linuxEnvs) { settings.defaultLinuxEnv() }
         SectionLabel("运行组件")
-        ArchitectureCard(env)
+        ArchitectureCard(
+            env = env,
+            distroLabel = defaultEnv.distroLabel,
+            totalEnvCount = settings.linuxEnvs.size,
+            onOpenLinuxEnvs = onOpenLinuxEnvs,
+        )
 
         SectionLabel("存储占用")
         StorageCard(
@@ -736,22 +747,38 @@ fun RuntimeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ArchitectureCard(env: EnvironmentStatus) {
+private fun ArchitectureCard(
+    env: EnvironmentStatus,
+    distroLabel: String = "Ubuntu 24.04",
+    totalEnvCount: Int = 1,
+    onOpenLinuxEnvs: (() -> Unit)? = null,
+) {
     val isProot = env.mode == RUNTIME_MODE_PROOT
     val archName = if (com.galiais.agent.RuntimeArtifacts.isArm64) "ARM64" else "x86_64"
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                if (isProot)
-                    "Ubuntu 24.04 · PRoot · $archName"
-                else
-                    "Ubuntu 24.04 · chroot · $archName",
-                style = MaterialTheme.typography.bodySmall,
-                color = G.inkMuted,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "$distroLabel · ${if (isProot) "PRoot" else "chroot"} · $archName",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = G.inkMuted,
+                    modifier = Modifier.weight(1f),
+                )
+                if (onOpenLinuxEnvs != null) {
+                    CompactActionButton(
+                        text = if (totalEnvCount > 1) "切换发行版 · $totalEnvCount" else "多发行版管理",
+                        tonal = true,
+                        onClick = onOpenLinuxEnvs,
+                    )
+                }
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (isProot) ComponentPill("PRoot", env.prootBinariesReady, env.loading)
-                ComponentPill(if (isProot) "Ubuntu PRoot" else "Ubuntu chroot", env.chrootInstalled, env.loading)
+                ComponentPill(if (isProot) "Linux PRoot" else "Linux chroot", env.chrootInstalled, env.loading)
                 ComponentPill("Node 与运行组件", env.vmProvisioned, env.loading)
                 ComponentPill("CA 证书与 Git", env.sshTrusted, env.loading)
                 ComponentPill(if (env.daemonSocketPresent) "后台连接入口就绪" else "未检测到后台入口", env.daemonSocketPresent, env.loading)

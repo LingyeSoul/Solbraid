@@ -41,7 +41,7 @@ fun WorkspaceSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         app, "默认子代理配置", settings.delegationDefaults(),
         onDismiss = { showDelegationConfig = false },
         onSave = { override, _ ->
-            app.settings.setDelegationDefaults(override.agentId, override.providerId, override.model, override.effort)
+            app.settings.setDelegationDefaults(override.agentId, override.providerId, override.model, override.effort, override.serviceTier)
             showDelegationConfig = false
         },
     )

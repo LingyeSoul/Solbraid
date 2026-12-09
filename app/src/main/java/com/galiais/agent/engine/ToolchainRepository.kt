@@ -117,7 +117,42 @@ data class ToolchainSnapshot(
 }
 
 @Immutable
-data class ToolchainProgress(val id: String, val stage: String, val percent: Int, val message: String)
+data class ToolchainProgress(
+    val id: String,
+    val stage: String,
+    val percent: Int,
+    val message: String,
+    val phase: String = "",
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Int = -1,
+    val mirror: String = "",
+) {
+    companion object {
+        fun fromJson(o: JSONObject) = ToolchainProgress(
+            id = o.optString("id"),
+            stage = o.optString("stage"),
+            percent = o.optInt("percent"),
+            message = o.optString("message"),
+            phase = o.optString("phase"),
+            downloadedBytes = o.optLong("downloadedBytes"),
+            totalBytes = o.optLong("totalBytes"),
+            speedBytesPerSec = o.optLong("speedBytesPerSec"),
+            etaSeconds = o.optInt("etaSeconds", -1),
+            mirror = o.optString("mirror"),
+        )
+    }
+}
+
+@Immutable
+data class ToolchainInstallSpec(
+    val id: String,
+    val version: String = "",
+    val setDefault: Boolean = true,
+    val extraTargets: List<String> = emptyList(),
+    val aptComponents: List<String> = emptyList(),
+)
 
 data class ProjectDepEntry(val name: String, val version: String, val dev: Boolean) {
     companion object {
@@ -270,6 +305,8 @@ class ToolchainRepository(
     val progress: StateFlow<ToolchainProgress?> = progressFlow.asStateFlow()
     private val operationActiveFlow = MutableStateFlow(false)
     val operationActive: StateFlow<Boolean> = operationActiveFlow.asStateFlow()
+    private val lastInstallSpecFlow = MutableStateFlow<ToolchainInstallSpec?>(null)
+    val lastInstallSpec: StateFlow<ToolchainInstallSpec?> = lastInstallSpecFlow.asStateFlow()
 
     private val logLinesFlow = MutableStateFlow<List<String>>(emptyList())
     val logLines: StateFlow<List<String>> = logLinesFlow.asStateFlow()
@@ -290,11 +327,12 @@ class ToolchainRepository(
     }
 
     fun onProgressEvent(o: JSONObject) {
-        progressFlow.value = ToolchainProgress(o.optString("id"), o.optString("stage"), o.optInt("percent"), o.optString("message"))
-        operationActiveFlow.value = o.optString("stage") != "error" && o.optInt("percent") < 100
+        val evt = ToolchainProgress.fromJson(o)
+        progressFlow.value = evt
+        operationActiveFlow.value = evt.stage != "error" && evt.stage != "cancelled" && evt.percent < 100
         if (!operationActiveFlow.value) refreshToolchainsAsync()
         val line = o.optString("logLine").trim()
-        if (line.isNotBlank()) logLinesFlow.value = (logLinesFlow.value + line).takeLast(60)
+        if (line.isNotBlank()) logLinesFlow.value = (logLinesFlow.value + line).takeLast(80)
     }
 
     fun clearProgress() {
@@ -305,6 +343,13 @@ class ToolchainRepository(
     suspend fun refreshToolchains(): ToolchainSnapshot {
         if (!runtime.hubAvailable) return snapshotFlow.value
         val res = runtime.hubRequest("toolchains/list", JSONObject(), timeoutMs = 45_000)
+        val activeOp = res.optJSONObject("activeOperation")
+        if (activeOp != null) {
+            progressFlow.value = ToolchainProgress.fromJson(activeOp)
+            operationActiveFlow.value = true
+        } else if (operationActiveFlow.value && progressFlow.value?.stage == "install") {
+            operationActiveFlow.value = false
+        }
         return ToolchainSnapshot.fromJson(res).also { snapshotFlow.value = it }
     }
 
@@ -318,6 +363,27 @@ class ToolchainRepository(
         return res.arr("versions").objects().map(ToolchainVersionOption::fromJson)
     }
 
+    /** 在仓库独立协程作用域发起安装，页面退出或切换不会误取消正在进行的下载与解压。 */
+    fun launchInstall(
+        id: String,
+        version: String = "",
+        setDefault: Boolean = true,
+        extraTargets: List<String> = emptyList(),
+        aptComponents: List<String> = emptyList(),
+    ) {
+        if (operationActiveFlow.value) {
+            onNotify("工具链中心已有任务正在执行，请等待完成或先终止当前任务")
+            return
+        }
+        scope.launch {
+            runCatching {
+                installToolchain(id, version, setDefault, extraTargets, aptComponents)
+            }.onFailure { e ->
+                onNotify("安装失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
     suspend fun installToolchain(
         id: String,
         version: String = "",
@@ -326,18 +392,39 @@ class ToolchainRepository(
         aptComponents: List<String> = emptyList(),
     ) {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val spec = ToolchainInstallSpec(id, version.trim(), setDefault, extraTargets, aptComponents)
+        lastInstallSpecFlow.value = spec
         logLinesFlow.value = emptyList()
+        operationActiveFlow.value = true
+        progressFlow.value = ToolchainProgress(
+            id = id,
+            stage = "install",
+            percent = 2,
+            message = "正在初始化 ${id}${if (spec.version.isNotBlank()) " ${spec.version}" else ""} 安装任务…",
+            phase = "prepare",
+        )
         val p = jsonOf(
             "id" to id,
-            "version" to version.trim(),
+            "version" to spec.version,
             "setDefault" to setDefault,
             "extraTargets" to JSONArray(extraTargets),
             "aptComponents" to JSONArray(aptComponents),
         )
-        val res = runtime.hubRequest("toolchains/install", p, timeoutMs = com.galiais.agent.CliRpcConnection.NO_TIMEOUT_MS)
-        res.optJSONObject("status")?.let { snapshotFlow.value = ToolchainSnapshot.fromJson(it) } ?: refreshToolchains()
-        val verLabel = res.optString("version").ifBlank { version }
-        onNotify("已完成安装：$id${if (verLabel.isNotBlank()) " $verLabel" else ""}")
+        try {
+            val res = runtime.hubRequest("toolchains/install", p, timeoutMs = com.galiais.agent.CliRpcConnection.NO_TIMEOUT_MS)
+            res.optJSONObject("status")?.let { snapshotFlow.value = ToolchainSnapshot.fromJson(it) } ?: refreshToolchains()
+            val verLabel = res.optString("version").ifBlank { spec.version }
+            onNotify("已完成安装：$id${if (verLabel.isNotBlank()) " $verLabel" else ""}")
+        } catch (e: Exception) {
+            val msg = e.message ?: "安装异常中断"
+            val cur = progressFlow.value
+            if (cur == null || (cur.stage != "error" && cur.stage != "cancelled")) {
+                progressFlow.value = ToolchainProgress(id = id, stage = "error", percent = 0, message = msg)
+            }
+            throw e
+        } finally {
+            operationActiveFlow.value = false
+        }
     }
 
     suspend fun useVersion(id: String, version: String) {
@@ -356,7 +443,12 @@ class ToolchainRepository(
 
     suspend fun cancelActive() {
         if (!runtime.hubAvailable) return
+        val cur = progressFlow.value
         runCatching { runtime.hubRequest("toolchains/cancel", JSONObject(), timeoutMs = 5_000) }
+        if (cur != null) {
+            progressFlow.value = cur.copy(stage = "cancelled", message = "已终止当前操作")
+        }
+        operationActiveFlow.value = false
         onNotify("已发送终止指令")
     }
 

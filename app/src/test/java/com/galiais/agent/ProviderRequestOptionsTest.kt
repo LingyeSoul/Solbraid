@@ -10,6 +10,7 @@ class ProviderRequestOptionsTest {
         val settings = ProviderRequestOptions.fromFields("non_stream", mapOf(
             "temperature" to "0.4", "maxOutputTokens" to "8192", "topP" to "0.9", "seed" to "-17",
             "stop" to "[\"END\",\"\\nUser:\"]", "parallelToolCalls" to "false", "reasoningEffort" to "high",
+            "serviceTier" to "ultrafast",
         ), mapOf("google_gemini" to "{\"generationConfig\":{\"responseMimeType\":\"application/json\"}}"))
         val p = CustomProvider("params", "Parameters", ProviderProtocol.OPENAI_CHAT, "https://relay.example/v1", ProviderAuthMode.BEARER, listOf("model"), requestOptions = settings)
         val restored = parseProvidersBundleJson(p.toMetadataJson().toString()).first.single()

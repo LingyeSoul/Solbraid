@@ -26,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -108,6 +109,14 @@ fun ThemePreview(activeTab: String = "presets") {
                             }
                         }
                         Spacer(Modifier.height(7.dp))
+                        CompositionLocalProvider(LocalFileLinkHandler provides { _, _ -> }) {
+                            Markdown(
+                                text = "验证 `bash -n runtime/self-build-apk.sh` 与 `app/build.gradle.kts`，详见 [SettingsSelfBuildScreen.kt](file:///preview/SettingsSelfBuildScreen.kt) 与 [Theme.kt](file:///preview/Theme.kt)。",
+                                compact = true,
+                                sourceItemId = "theme-preview-typo-inline",
+                            )
+                        }
+                        Spacer(Modifier.height(7.dp))
                         CodeBlock(
                             code = "fun applyTheme(axes: Int = 7): String {\n    return \"Solbraid · \${axes}D\"\n}",
                             language = "kotlin",
@@ -178,6 +187,16 @@ fun ThemePreview(activeTab: String = "presets") {
                                     )
                                 }
                                 Spacer(Modifier.height(6.dp))
+                                if (activeTab == "color") {
+                                    CompositionLocalProvider(LocalFileLinkHandler provides { _, _ -> }) {
+                                        Markdown(
+                                            text = "行内 `solbraid self-build` 与 `app-arm64-v8a-debug.apk` 以及 [ThemeSettingsScreen.kt](file:///preview/ThemeSettingsScreen.kt)",
+                                            compact = true,
+                                            sourceItemId = "theme-preview-color-inline",
+                                        )
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                }
                                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                                     Surface(
                                         shape = D.shape(15.dp),
@@ -718,6 +737,8 @@ private val quickHexPicks = listOf(
     0xFFFF4F1FL,
 )
 
+enum class HexColorPreviewMode { ACCENT, SEED, LINK, INLINE_CODE }
+
 @Composable
 fun HexColorDialog(
     title: String,
@@ -725,20 +746,40 @@ fun HexColorDialog(
     onDismiss: () -> Unit,
     themeConfig: ThemeConfig? = null,
     isSeed: Boolean = false,
+    previewMode: HexColorPreviewMode = if (isSeed) HexColorPreviewMode.SEED else HexColorPreviewMode.ACCENT,
     onConfirm: (Long) -> Unit,
 ) {
     var value by remember { mutableStateOf(initial.toHex()) }
     val parsed = parseHexColor(value)
     val dark = G.dark
-    val previewColors = remember(parsed, themeConfig, isSeed, dark) {
+    val previewColors = remember(parsed, themeConfig, previewMode, dark) {
         if (parsed == null) null
         else {
             val base = themeConfig ?: ThemeConfig()
-            if (isSeed) {
-                val scheme = ColorEngine.scheme(parsed, base.paletteStyle, dark)
-                materialColors(scheme, base.copy(seedColor = parsed, dynamicColor = false), dark)
-            } else {
-                galiaisColors(base.copy(accent = parsed), dark)
+            when (previewMode) {
+                HexColorPreviewMode.SEED -> {
+                    val scheme = ColorEngine.scheme(parsed, base.paletteStyle, dark)
+                    materialColors(scheme, base.copy(seedColor = parsed, dynamicColor = false), dark)
+                }
+                HexColorPreviewMode.LINK -> {
+                    val updated = base.copy(linkColor = parsed)
+                    if (updated.isMaterial) {
+                        val scheme = ColorEngine.scheme(updated.seedColor, updated.paletteStyle, dark)
+                        materialColors(scheme, updated, dark)
+                    } else {
+                        galiaisColors(updated, dark)
+                    }
+                }
+                HexColorPreviewMode.INLINE_CODE -> {
+                    val updated = base.copy(inlineCodeColor = parsed)
+                    if (updated.isMaterial) {
+                        val scheme = ColorEngine.scheme(updated.seedColor, updated.paletteStyle, dark)
+                        materialColors(scheme, updated, dark)
+                    } else {
+                        galiaisColors(updated, dark)
+                    }
+                }
+                HexColorPreviewMode.ACCENT -> galiaisColors(base.copy(accent = parsed), dark)
             }
         }
     }
@@ -790,71 +831,178 @@ fun HexColorDialog(
             }
             if (parsed != null && previewColors != null) {
                 val rawColor = Color(parsed.toInt())
-                val effectiveAccent = previewColors.accent
-                val onEffective = previewColors.onAccent
                 val surfaceRef = if (dark) previewColors.surface else previewColors.canvas
-                val surfaceRatio = ColorEngine.contrastRatio(effectiveAccent, surfaceRef)
-                val buttonRatio = ColorEngine.contrastRatio(onEffective, effectiveAccent)
-                val grade = when {
-                    surfaceRatio >= 7.0 && buttonRatio >= 7.0 -> "AAA"
-                    surfaceRatio >= 4.5 && buttonRatio >= 4.5 -> "AA"
-                    else -> "AA+"
-                }
-                val calibrated = !isSeed && effectiveAccent != rawColor
                 val boxShape = D.shape(12.dp)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(boxShape)
-                        .background(previewColors.canvas)
-                        .border(0.75.dp, previewColors.border, boxShape)
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            Modifier
-                                .clip(D.buttonShape)
-                                .background(effectiveAccent)
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                when (previewMode) {
+                    HexColorPreviewMode.LINK -> {
+                        val effectiveLink = previewColors.link
+                        val ratio = ColorEngine.contrastRatio(effectiveLink, surfaceRef)
+                        val grade = if (ratio >= 7.0) "AAA" else "AA"
+                        val calibrated = effectiveLink != rawColor
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(boxShape)
+                                .background(previewColors.canvas)
+                                .border(0.75.dp, previewColors.border, boxShape)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text("主按钮", style = MaterialTheme.typography.labelMedium, color = onEffective, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    "ThemeSettingsScreen.kt",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = effectiveLink,
+                                    fontWeight = FontWeight.Medium,
+                                    textDecoration = if ((themeConfig?.linkStyle ?: "underline") == "underline") {
+                                        androidx.compose.ui.text.style.TextDecoration.Underline
+                                    } else {
+                                        androidx.compose.ui.text.style.TextDecoration.None
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    String.format(Locale.US, "%.1f:1 · %s", ratio, grade),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = Mono,
+                                    color = previewColors.inkMuted,
+                                )
+                            }
+                            if (calibrated) {
+                                Text(
+                                    "已按 OKLCH 自动校准亮度以保证链接清晰可读",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = previewColors.inkMuted,
+                                )
+                            }
                         }
-                        Box(
-                            Modifier
-                                .clip(D.chipShape)
-                                .background(previewColors.accentContainer)
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        ) {
-                            Text("容器", style = MaterialTheme.typography.labelSmall, color = previewColors.onAccentContainer, fontWeight = FontWeight.Medium)
-                        }
-                        Spacer(Modifier.weight(1f))
-                        Text(
-                            String.format(Locale.US, "%.1f:1 · %s", surfaceRatio, grade),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = Mono,
-                            color = previewColors.inkMuted,
-                        )
                     }
-                    if (calibrated) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    HexColorPreviewMode.INLINE_CODE -> {
+                        val effectiveFg = previewColors.inlineCodeFg
+                        val effectiveBg = previewColors.inlineCodeBg
+                        val effectiveBorder = previewColors.inlineCodeBorder
+                        val ratio = ColorEngine.contrastRatio(effectiveFg, effectiveBg)
+                        val grade = if (ratio >= 7.0) "AAA" else "AA"
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(boxShape)
+                                .background(previewColors.canvas)
+                                .border(0.75.dp, previewColors.border, boxShape)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Box(Modifier.size(10.dp).clip(CircleShape).background(rawColor).border(0.5.dp, previewColors.borderStrong, CircleShape))
-                            Text("→", style = MaterialTheme.typography.labelSmall, color = previewColors.inkSubtle)
-                            Box(Modifier.size(10.dp).clip(CircleShape).background(effectiveAccent).border(0.5.dp, previewColors.borderStrong, CircleShape))
-                            Text(
-                                "已按 OKLCH 自动校准亮度以提高对比度",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = previewColors.inkMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(if ((themeConfig?.inlineCodeStyle ?: "tinted_pill") == "plain_text") Color.Transparent else effectiveBg)
+                                        .let { m ->
+                                            if ((themeConfig?.inlineCodeStyle ?: "tinted_pill") == "plain_text") m
+                                            else m.border(0.75.dp, effectiveBorder, RoundedCornerShape(5.dp))
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        "solbraid self-build",
+                                        fontFamily = Mono,
+                                        fontSize = 12.5.sp,
+                                        color = effectiveFg,
+                                    )
+                                }
+                                Spacer(Modifier.weight(1f))
+                                Text(
+                                    String.format(Locale.US, "%.1f:1 · %s", ratio, grade),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = Mono,
+                                    color = previewColors.inkMuted,
+                                )
+                            }
+                            if (effectiveFg != rawColor) {
+                                Text(
+                                    "已按 OKLCH 自动校准对比度并生成配套淡底色",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = previewColors.inkMuted,
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        val effectiveAccent = previewColors.accent
+                        val onEffective = previewColors.onAccent
+                        val surfaceRatio = ColorEngine.contrastRatio(effectiveAccent, surfaceRef)
+                        val buttonRatio = ColorEngine.contrastRatio(onEffective, effectiveAccent)
+                        val grade = when {
+                            surfaceRatio >= 7.0 && buttonRatio >= 7.0 -> "AAA"
+                            surfaceRatio >= 4.5 && buttonRatio >= 4.5 -> "AA"
+                            else -> "AA+"
+                        }
+                        val calibrated = previewMode != HexColorPreviewMode.SEED && effectiveAccent != rawColor
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(boxShape)
+                                .background(previewColors.canvas)
+                                .border(0.75.dp, previewColors.border, boxShape)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .clip(D.buttonShape)
+                                        .background(effectiveAccent)
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text("主按钮", style = MaterialTheme.typography.labelMedium, color = onEffective, fontWeight = FontWeight.SemiBold)
+                                }
+                                Box(
+                                    Modifier
+                                        .clip(D.chipShape)
+                                        .background(previewColors.accentContainer)
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Text("容器", style = MaterialTheme.typography.labelSmall, color = previewColors.onAccentContainer, fontWeight = FontWeight.Medium)
+                                }
+                                Spacer(Modifier.weight(1f))
+                                Text(
+                                    String.format(Locale.US, "%.1f:1 · %s", surfaceRatio, grade),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = Mono,
+                                    color = previewColors.inkMuted,
+                                )
+                            }
+                            if (calibrated) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(Modifier.size(10.dp).clip(CircleShape).background(rawColor).border(0.5.dp, previewColors.borderStrong, CircleShape))
+                                    Text("→", style = MaterialTheme.typography.labelSmall, color = previewColors.inkSubtle)
+                                    Box(Modifier.size(10.dp).clip(CircleShape).background(effectiveAccent).border(0.5.dp, previewColors.borderStrong, CircleShape))
+                                    Text(
+                                        "已按 OKLCH 自动校准亮度以提高对比度",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = previewColors.inkMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

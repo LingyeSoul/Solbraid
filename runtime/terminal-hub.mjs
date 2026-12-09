@@ -416,6 +416,7 @@ export function createTerminalHub({home, baseEnv, notify, prepareSshPtyLaunch, p
 
   const describe = entry => ({
     ptyId: entry.id, cwd: entry.cwd, sshHostId: entry.sshHostId, remoteCwd: entry.remoteCwd || "", title: entry.title,
+    linuxEnvId: entry.linuxEnvId || "default", linuxEnvLabel: entry.linuxEnvLabel || "",
     cols: entry.cols, rows: entry.rows, status: entry.status, sequence: entry.sequence,
     exitCode: entry.exitCode, error: entry.error || null, streamOnly: Boolean(entry.streamOnly),
     streamPort, streamToken,
@@ -427,7 +428,7 @@ export function createTerminalHub({home, baseEnv, notify, prepareSshPtyLaunch, p
     return entry;
   };
 
-  async function openPty({cwd, cols = 80, rows = 24, sshHostId = null, sshAlias = null, remoteCwd = "", streamOnly = false, nativeCli = null} = {}, prepareNativeCli) {
+  async function openPty({cwd, cols = 80, rows = 24, sshHostId = null, sshAlias = null, remoteCwd = "", streamOnly = false, nativeCli = null, linuxEnvId = "default", linuxEnvLabel = "", linuxBridgePort = 0, linuxBridgeToken = ""} = {}, prepareNativeCli) {
     dimensions(cols, rows);
     if (sessions.size + opening >= MAX_SESSIONS) throw new Error("终端已达 8 个，请先结束不用的会话");
     opening++;
@@ -462,6 +463,36 @@ export function createTerminalHub({home, baseEnv, notify, prepareSshPtyLaunch, p
         argv = ["/bin/sh", "-c", launch.command];
         env = launch.env;
         cleanup = launch.cleanup;
+      } else if (linuxBridgePort > 0 && linuxBridgeToken) {
+        const clientFile = path.join(tempDir, "env-bridge-client.mjs");
+        const clientCode = `import net from "node:net";
+const s = net.connect(${Number(linuxBridgePort)}, "127.0.0.1");
+let authed = false, buf = Buffer.alloc(0);
+s.on("connect", () => s.write("AUTH " + process.env.SOLBRAID_ENV_BRIDGE_TOKEN + "\\n"));
+s.on("data", c => {
+  if (!authed) {
+    buf = Buffer.concat([buf, c]);
+    const nl = buf.indexOf(10);
+    if (nl < 0) return;
+    const line = buf.subarray(0, nl).toString("utf8").trim();
+    const rest = buf.subarray(nl + 1);
+    buf = Buffer.alloc(0);
+    if (line !== "OK") { process.stderr.write("Env bridge auth failed\\n"); process.exit(1); }
+    authed = true;
+    if (rest.length) process.stdout.write(rest);
+    return;
+  }
+  process.stdout.write(c);
+});
+process.stdin.on("data", c => { if (!s.destroyed) s.write(c); });
+process.stdin.on("end", () => s.end());
+s.on("close", () => process.exit(0));
+s.on("error", e => { process.stderr.write(e.message + "\\n"); process.exit(1); });
+`;
+        await fs.writeFile(clientFile, clientCode, {mode: 0o600});
+        env.SOLBRAID_ENV_BRIDGE_TOKEN = String(linuxBridgeToken);
+        argv = [process.execPath, clientFile];
+        commandStr = `${quote(process.execPath)} ${quote(clientFile)}`;
       } else if (cli) {
         argv = cli.argv;
         commandStr = argv.map(quote).join(" ");
@@ -499,7 +530,11 @@ export function createTerminalHub({home, baseEnv, notify, prepareSshPtyLaunch, p
 
       entry = {
         id: randomUUID(), cwd: target, sshHostId, remoteCwd: sshRemoteCwd,
-        title: sshAlias ? (sshRemoteCwd ? `${sshAlias}:${path.posix.basename(sshRemoteCwd) || "/"}` : sshAlias) : (path.basename(target) || "终端"),
+        linuxEnvId: String(linuxEnvId || "default"),
+        linuxEnvLabel: String(linuxEnvLabel || ""),
+        title: sshAlias
+          ? (sshRemoteCwd ? `${sshAlias}:${path.posix.basename(sshRemoteCwd) || "/"}` : sshAlias)
+          : (linuxEnvLabel ? `${linuxEnvLabel}:${path.basename(target) || "/"}` : (path.basename(target) || "终端")),
         cols, rows, status: "running", sequence: 0, exitCode: null, error: "", child, ctrlStream, usePythonPty,
         terminal, serializer, streamOnly: Boolean(streamOnly), clients: new Set(), ringChunks: [], ringBytes: 0,
         tempDir, ttyFile, ttyPath: null, outputTail: Promise.resolve(), closed: null,

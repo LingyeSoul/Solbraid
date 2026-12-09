@@ -48,7 +48,7 @@ private val settingsSearchCatalog = listOf(
         "general", "editor", "编辑器", "纯文本", "Markdown", "实时预览", "助手", "富文本", "渲染", "输入", "卡片",
     )),
     SettingsSearchEntry("settings/theme", "主题与外观", "常规与个性化", listOf(
-        "theme", "appearance", "dark", "light", "深色", "暗黑", "浅色", "字体", "字号", "圆角", "Material", "对比度", "配色", "颜色",
+        "theme", "appearance", "dark", "light", "深色", "暗黑", "浅色", "字体", "字号", "圆角", "Material", "对比度", "配色", "颜色", "行内代码", "链接颜色", "链接样式", "阴影",
     )),
     SettingsSearchEntry("settings/island", "灵动岛与实况通知", "常规与个性化", listOf(
         "island", "dynamic", "live", "update", "capsule", "灵动岛", "超级岛", "流体云", "原子岛", "实况通知", "焦点通知", "胶囊", "悬浮", "Now Bar", "Flyme", "HyperOS", "ColorOS", "OriginOS",
@@ -71,6 +71,13 @@ private val settingsSearchCatalog = listOf(
     SettingsSearchEntry("settings/superagent", "Super-Agent 编排", "模型与 Agent", listOf(
         "superagent", "orchestration", "worker", "多智能体", "并行", "任务", "委派", "协作", "编排",
     )),
+    SettingsSearchEntry("settings/clones", "Agent 克隆分身", "模型与 Agent", listOf(
+        "clone", "profile", "克隆", "分身", "隔离", "套装", "跨环境会话", "复制会话", "Codex", "Claude", "Antigravity", "沙箱",
+    )),
+    SettingsSearchEntry("settings/linux-envs", "多 Linux 环境", "协作与环境", listOf(
+        "linux", "distro", "发行版", "多Linux", "Ubuntu", "Debian", "Alpine", "musl", "Arch", "Fedora", "Kali", "openSUSE", "Void",
+        "OCI", "Docker", "Tar", "RootFS", "快照", "备份", "挂载", "Bind Mount", "sdcard", "shared", "换源", "TUNA", "包管理", "apt", "apk", "pacman", "dnf", "cgroup", "USB", "GPU", "PRoot", "chroot",
+    )),
     SettingsSearchEntry("settings/env", "环境中心", "协作与环境", listOf(
         "environment", "env", "PATH", "变量", "别名", "alias", "Git", ".env", "工具链路径",
     )),
@@ -91,6 +98,12 @@ private val settingsSearchCatalog = listOf(
     )),
     SettingsSearchEntry("settings/selfbuild", "本机构建 APK", "协作与环境", listOf(
         "APK", "build", "compile", "signing", "编译", "构建", "签名", "ARM64", "工具链", "自更新", "看门狗",
+    )),
+    SettingsSearchEntry("settings/debug", "调试工具箱", "协作与环境", listOf(
+        "debug", "devtools", "toolbox", "调试", "工具箱", "体检", "诊断", "logcat", "日志", "dmesg", "journalctl", "EventLog",
+        "进程", "端口", "服务", "网络", "DNS", "TCP", "TLS", "HTTP", "电池", "电流", "功耗", "刷新率", "HUD",
+        "抓包", "Wiretap", "RPC", "MCP", "UI树", "getprop", "ADB", "CDP", "浏览器", "Docker", "缓存",
+        "Android", "Linux", "Windows", "macOS", "SSH",
     )),
     SettingsSearchEntry("settings/about", "关于 Solbraid", "其他", listOf(
         "about", "version", "版本", "Solbraid", "开源", "许可", "license",
@@ -252,6 +265,16 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
             }
         }
     }
+    val wiretapEnabled by com.galiais.agent.engine.debug.DebugWiretap.enabledFlow.collectAsState()
+    val debugSummary = remember(pcHosts.size, sshHosts.size, settings.debugHudEnabled, wiretapEnabled) {
+        buildString {
+            append("手机 · 机内 Linux")
+            if (pcHosts.isNotEmpty()) append(" · ${pcHosts.size} 台电脑")
+            if (sshHosts.isNotEmpty()) append(" · ${sshHosts.size} 台 SSH")
+            if (settings.debugHudEnabled) append(" · HUD 已开")
+            if (wiretapEnabled) append(" · 抓包中")
+        }
+    }
 
     val activeDesktopCount = remoteConnState.activeByEngine.size
     val desktopConnectSummary = remember(remoteConnState.activeByEngine, remoteConnState.endpoints) {
@@ -334,11 +357,13 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/theme" -> themeSummary(settings.theme)
                                 "settings/island" -> islandSummary
                                 "settings/agents" -> agentsSummary
+                                "settings/clones" -> if (settings.agentProfiles.isEmpty()) "独立隔离配置与会话" else "已创建 ${settings.agentProfiles.size} 个克隆分身"
+                                "settings/linux-envs" -> "共 ${settings.linuxEnvs.size} 个 Linux 环境"
                                 "settings/remote" -> desktopConnectSummary
                                 "settings/providers" -> providersSummary
                                 "settings/usage" -> "请求用量、会话统计和估算费用"
                                 "settings/extensions" -> extensionsSummary
-                                "settings/superagent" -> "最多同时运行 ${settings.maxParallelWorkers} 个任务"
+                                "settings/superagent" -> formatSuperAgentPipelineSummary(settings, tickets.count { it.active })
                                 "settings/env" -> environmentSummary
                                 "settings/toolchains" -> tcSummary
                                 "tab/ssh" -> sshSummary
@@ -346,6 +371,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/mobileuse" -> mobileSummary
                                 "settings/computeruse" -> pcSummary
                                 "settings/selfbuild" -> selfBuildSummary
+                                "settings/debug" -> debugSummary
                                 else -> "版本 ${BuildConfig.VERSION_NAME}"
                             }
                             val icon = when (entry.route) {
@@ -353,6 +379,8 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/theme" -> GaliaisIcons.Palette
                                 "settings/island" -> GaliaisIcons.Sparkles
                                 "settings/agents" -> GaliaisIcons.Sparkles
+                                "settings/clones" -> GaliaisIcons.Copy
+                                "settings/linux-envs" -> GaliaisIcons.Server
                                 "settings/remote" -> GaliaisIcons.QrCode
                                 "settings/providers" -> GaliaisIcons.Server
                                 "settings/usage" -> GaliaisIcons.Activity
@@ -363,11 +391,12 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/workspace" -> GaliaisIcons.Layers
                                 "settings/mobileuse" -> GaliaisIcons.Smartphone
                                 "settings/computeruse" -> GaliaisIcons.Monitor
+                                "settings/debug" -> GaliaisIcons.Wrench
                                 "settings/about" -> GaliaisIcons.Info
                                 else -> GaliaisIcons.Gear
                             }
                             val (iconTint, iconBg) = when (entry.route) {
-                                "settings/general", "settings/agents", "settings/env" -> G.accent to G.accentContainer
+                                "settings/general", "settings/agents", "settings/clones", "settings/linux-envs", "settings/env" -> G.accent to G.accentContainer
                                 "settings/island" -> if (settings.dynamicIsland.enabled) G.accent to G.accentContainer else G.inkMuted to G.surfaceSubtle
                                 "settings/remote" -> if (activeDesktopCount > 0) G.success to G.successTint else G.accent to G.accentContainer
                                 "settings/theme", "settings/extensions", "settings/toolchains" -> G.artifact to G.artifactTint
@@ -376,6 +405,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/mobileuse" -> if (mobileStatus.emergencyStopped) G.danger to G.dangerTint else if (mu.enabled) G.accent to G.accentContainer else G.inkMuted to G.surfaceSubtle
                                 "settings/computeruse" -> if (pcEmergencyStop) G.danger to G.dangerTint else if (pcHosts.isNotEmpty()) G.accent to G.accentContainer else G.inkMuted to G.surfaceSubtle
                                 "settings/selfbuild" -> if (sb.enabled) G.accent to G.accentContainer else G.inkMuted to G.surfaceSubtle
+                                "settings/debug" -> if (settings.debugHudEnabled || wiretapEnabled) G.accent to G.accentContainer else G.codex to G.codexTint
                                 else -> G.inkMuted to G.surfaceSubtle
                             }
                             SettingsNavRow(
@@ -483,6 +513,16 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                     )
                     Hairline(Modifier.padding(start = 66.dp))
                     SettingsNavRow(
+                        icon = GaliaisIcons.Copy,
+                        title = "Agent 克隆分身",
+                        subtitle = if (settings.agentProfiles.isEmpty()) "独立隔离配置与会话，支持跨环境复制" else "已创建 ${settings.agentProfiles.size} 个克隆分身",
+                        badge = if (settings.agentProfiles.isNotEmpty()) "${settings.agentProfiles.size}" else null,
+                        iconTint = G.accent,
+                        iconBg = G.accentContainer,
+                        onClick = { onNavigate("settings/clones") },
+                    )
+                    Hairline(Modifier.padding(start = 66.dp))
+                    SettingsNavRow(
                         icon = GaliaisIcons.QrCode,
                         title = "连接电脑桌面端",
                         subtitle = desktopConnectSummary,
@@ -526,16 +566,26 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                     SettingsNavRow(
                         icon = GaliaisIcons.GitBranch,
                         title = "Super-Agent 编排",
-                        subtitle = "最多同时运行 ${settings.maxParallelWorkers} 个任务",
+                        subtitle = formatSuperAgentPipelineSummary(settings, activeTicketCount),
                         badge = if (activeTicketCount > 0) "$activeTicketCount" else null,
-                        iconTint = G.inkMuted,
-                        iconBg = G.surfaceSubtle,
+                        iconTint = if (activeTicketCount > 0) G.accent else G.inkMuted,
+                        iconBg = if (activeTicketCount > 0) G.accentContainer else G.surfaceSubtle,
                         onClick = { onNavigate("settings/superagent") },
                     )
                 }
 
                 SectionLabel("协作与环境")
                 CrispCard(padding = PaddingValues(0.dp)) {
+                    SettingsNavRow(
+                        icon = GaliaisIcons.Server,
+                        title = "多 Linux 环境",
+                        subtitle = "已管理 ${settings.linuxEnvs.size} 个发行版环境",
+                        badge = if (settings.linuxEnvs.size > 1) "${settings.linuxEnvs.size}" else null,
+                        iconTint = G.accent,
+                        iconBg = G.accentContainer,
+                        onClick = { onNavigate("settings/linux-envs") },
+                    )
+                    Hairline(Modifier.padding(start = 66.dp))
                     val enabledEnvCount = envConfig.vars.count { it.enabled }
                     SettingsNavRow(
                         icon = GaliaisIcons.Wrench,
@@ -616,6 +666,20 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                         iconTint = if (sb.enabled) G.accent else G.inkMuted,
                         iconBg = if (sb.enabled) G.accentContainer else G.surfaceSubtle,
                         onClick = { onNavigate("settings/selfbuild") },
+                    )
+                    Hairline(Modifier.padding(start = 66.dp))
+                    SettingsNavRow(
+                        icon = GaliaisIcons.Wrench,
+                        title = "调试工具箱",
+                        subtitle = debugSummary,
+                        badge = when {
+                            wiretapEnabled -> "抓包中"
+                            settings.debugHudEnabled -> "HUD"
+                            else -> null
+                        },
+                        iconTint = if (settings.debugHudEnabled || wiretapEnabled) G.accent else G.codex,
+                        iconBg = if (settings.debugHudEnabled || wiretapEnabled) G.accentContainer else G.codexTint,
+                        onClick = { onNavigate("settings/debug") },
                     )
                 }
 

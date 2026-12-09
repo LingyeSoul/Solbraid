@@ -106,14 +106,14 @@ fun InlineArtifactCard(
         ArtifactKind.LATEX, ArtifactKind.MATH -> G.artifact
         ArtifactKind.MERMAID, ArtifactKind.SVG -> G.codex
         ArtifactKind.CHART -> G.success
-        ArtifactKind.HTML, ArtifactKind.REACT -> G.accent
+        ArtifactKind.HTML, ArtifactKind.REACT, ArtifactKind.SDUI -> G.accent
         else -> G.inkMuted
     }
     val tint = when (artifact.kind) {
         ArtifactKind.LATEX, ArtifactKind.MATH -> G.artifactTint
         ArtifactKind.MERMAID, ArtifactKind.SVG -> G.codexTint
         ArtifactKind.CHART -> G.successTint
-        ArtifactKind.HTML, ArtifactKind.REACT -> G.accentContainer
+        ArtifactKind.HTML, ArtifactKind.REACT, ArtifactKind.SDUI -> G.accentContainer
         else -> G.surfaceSubtle
     }
     Surface(
@@ -136,7 +136,7 @@ fun InlineArtifactCard(
                         ArtifactKind.LATEX, ArtifactKind.MATH -> GaliaisIcons.FileLines
                         ArtifactKind.HTML, ArtifactKind.REACT -> GaliaisIcons.Globe
                         ArtifactKind.SVG, ArtifactKind.MERMAID -> GaliaisIcons.Layers
-                        ArtifactKind.CHART -> GaliaisIcons.Sparkles
+                        ArtifactKind.CHART, ArtifactKind.SDUI -> GaliaisIcons.Sparkles
                         else -> GaliaisIcons.Code
                     }
                     Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(17.dp))
@@ -258,6 +258,8 @@ fun ArtifactStudioSheet(
     }
 
     val latestPluginId by rememberUpdatedState(pluginId)
+    val latestPromptSender by rememberUpdatedState(LocalChatPromptSender.current)
+    val latestNotifier by rememberUpdatedState(LocalChatNotifier.current)
     val latestCurrent by rememberUpdatedState(current)
     val latestEditableContent by rememberUpdatedState(editableContent)
     val latestDark by rememberUpdatedState(dark)
@@ -446,6 +448,18 @@ fun ArtifactStudioSheet(
                             label = "studioWebAlpha",
                         )
                         Box(Modifier.weight(1f).fillMaxWidth().background(cCanvas)) {
+                            if (current.kind == ArtifactKind.SDUI) {
+                                Column(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(14.dp),
+                                ) {
+                                    InlineSduiWidgetCard(
+                                        artifact = current.copy(content = editableContent),
+                                    )
+                                }
+                            } else {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize().alpha(webAlpha),
                                 factory = { ctx ->
@@ -476,6 +490,28 @@ fun ArtifactStudioSheet(
                                                     post {
                                                         consoleLogs = (consoleLogs + (level to message)).takeLast(80)
                                                         if (level == "error") showConsole = true
+                                                    }
+                                                }
+
+                                                @JavascriptInterface
+                                                fun onWidgetAction(type: String, payload: String) {
+                                                    post {
+                                                        val text = payload.take(8_000).trim()
+                                                        when (type.lowercase()) {
+                                                            "prompt" -> if (text.isNotEmpty()) {
+                                                                latestPromptSender?.invoke(text) ?: app.conversations.notify("已生成交互指令")
+                                                                onDismiss()
+                                                            }
+                                                            "copy" -> if (text.isNotEmpty()) {
+                                                                scope.launch {
+                                                                    clipboard.setClipEntry(ClipData.newPlainText("widget", text).toClipEntry())
+                                                                    app.conversations.notify("已复制到剪贴板")
+                                                                }
+                                                            }
+                                                            "notify" -> if (text.isNotEmpty()) {
+                                                                latestNotifier?.invoke(text) ?: app.conversations.notify(text)
+                                                            }
+                                                        }
                                                     }
                                                 }
 
@@ -567,6 +603,7 @@ fun ArtifactStudioSheet(
                                 Box(Modifier.fillMaxSize().background(cCanvas).padding(20.dp), contentAlignment = Alignment.Center) {
                                     CrispCard { Text(externalError, color = G.danger, style = MaterialTheme.typography.bodyMedium) }
                                 }
+                            }
                             }
                         }
                     }

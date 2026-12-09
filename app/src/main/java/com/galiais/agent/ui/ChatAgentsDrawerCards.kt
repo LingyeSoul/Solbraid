@@ -238,7 +238,7 @@ internal fun NativeSubagentDrawerCard(
                     }
                 }
             }
-            if (canOpenClaudeInspector && entry.source == NativeSubagentSource.CLAUDE) {
+            if (canOpenClaudeInspector && entry.source in setOf(NativeSubagentSource.CLAUDE, NativeSubagentSource.ANTIGRAVITY, NativeSubagentSource.CODEX)) {
                 SecondaryPillButton("查看子代理日志", onClick = { onInspectClaude(entry.agentHintId) })
             }
         }

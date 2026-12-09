@@ -46,6 +46,11 @@ import java.util.concurrent.atomic.AtomicInteger
 /** 开放 Agent 标识：内置 Codex/Claude 为常量，第三方 ACP / CLI Bridge Agent 动态扩展。 */
 @androidx.compose.runtime.Immutable
 data class EngineKind(val id: String, val label: String) {
+    val baseEngineId: String get() = AgentCatalog.baseEngineOf(id)
+    val isCodexFamily: Boolean get() = baseEngineId == "codex"
+    val isClaudeFamily: Boolean get() = baseEngineId == "claude"
+    val isAntigravityFamily: Boolean get() = baseEngineId == "antigravity"
+
     override fun equals(other: Any?): Boolean = other is EngineKind && other.id == id
     override fun hashCode(): Int = id.hashCode()
 
@@ -542,39 +547,83 @@ class RuntimeClient(val app: Application) {
         throw cause ?: error
     }
 
+    /** 停止并回收指定克隆 Agent 的独立守护通道（不影响基础三 Agent 及其他克隆）。 */
+    fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true) {
+        runCatching { service?.stopProfileConnection(profileId, stopDaemon) }
+    }
+
     private fun connected(): VmRuntimeService = service ?: throw EngineException(-32000, "本地运行服务未连接")
 
-    suspend fun request(engine: EngineKind, method: String, params: JSONObject? = null): Any? = try {
-        connected().request(method, params, engine.id).await()
-    } catch (error: CliRpcException) {
-        throw EngineException(error.code, error.message ?: "引擎请求失败")
-    } catch (error: java.util.concurrent.CompletionException) {
-        val cause = error.cause
-        if (cause is CliRpcException) throw EngineException(cause.code, cause.message ?: "引擎请求失败")
-        throw cause ?: error
+    suspend fun request(engine: EngineKind, method: String, params: JSONObject? = null): Any? {
+        val trace = com.galiais.agent.engine.debug.DebugWiretap.enabled
+        val started = if (trace) System.nanoTime() else 0L
+        return try {
+            val res = connected().request(method, params, engine.id).await()
+            if (trace) {
+                com.galiais.agent.engine.debug.DebugWiretap.record(
+                    channel = engine.id,
+                    method = method,
+                    durationMs = (System.nanoTime() - started) / 1_000_000L,
+                    ok = true,
+                    requestParams = params,
+                    responsePayload = res,
+                )
+            }
+            res
+        } catch (error: CliRpcException) {
+            if (trace) com.galiais.agent.engine.debug.DebugWiretap.record(engine.id, method, (System.nanoTime() - started) / 1_000_000L, false, params, errorMessage = error.message)
+            throw EngineException(error.code, error.message ?: "引擎请求失败")
+        } catch (error: java.util.concurrent.CompletionException) {
+            val cause = error.cause
+            if (trace) com.galiais.agent.engine.debug.DebugWiretap.record(engine.id, method, (System.nanoTime() - started) / 1_000_000L, false, params, errorMessage = (cause ?: error).message)
+            if (cause is CliRpcException) throw EngineException(cause.code, cause.message ?: "引擎请求失败")
+            throw cause ?: error
+        }
     }
 
     suspend fun requestObject(engine: EngineKind, method: String, params: JSONObject? = null): JSONObject =
         request(engine, method, params) as? JSONObject ?: throw EngineException(-32603, "${engine.label} 返回了无效响应：$method")
 
-    suspend fun gatewayRequest(method: String, params: JSONObject? = null): JSONObject = try {
-        connected().request(method, params, "gateway").await() as? JSONObject ?: throw EngineException(-32603, "协议网关返回了无效响应：$method")
-    } catch (error: CliRpcException) {
-        throw EngineException(error.code, error.message ?: "协议网关请求失败")
-    } catch (error: java.util.concurrent.CompletionException) {
-        val cause = error.cause
-        if (cause is CliRpcException) throw EngineException(cause.code, cause.message ?: "协议网关请求失败")
-        throw cause ?: error
+    suspend fun gatewayRequest(method: String, params: JSONObject? = null): JSONObject {
+        val trace = com.galiais.agent.engine.debug.DebugWiretap.enabled
+        val started = if (trace) System.nanoTime() else 0L
+        return try {
+            val res = connected().request(method, params, "gateway").await() as? JSONObject
+                ?: throw EngineException(-32603, "协议网关返回了无效响应：$method")
+            if (trace) {
+                com.galiais.agent.engine.debug.DebugWiretap.record("gateway", method, (System.nanoTime() - started) / 1_000_000L, true, params, res)
+            }
+            res
+        } catch (error: CliRpcException) {
+            if (trace) com.galiais.agent.engine.debug.DebugWiretap.record("gateway", method, (System.nanoTime() - started) / 1_000_000L, false, params, errorMessage = error.message)
+            throw EngineException(error.code, error.message ?: "协议网关请求失败")
+        } catch (error: java.util.concurrent.CompletionException) {
+            val cause = error.cause
+            if (trace) com.galiais.agent.engine.debug.DebugWiretap.record("gateway", method, (System.nanoTime() - started) / 1_000_000L, false, params, errorMessage = (cause ?: error).message)
+            if (cause is CliRpcException) throw EngineException(cause.code, cause.message ?: "协议网关请求失败")
+            throw cause ?: error
+        }
     }
 
-    suspend fun hubRequest(method: String, params: JSONObject? = null, timeoutMs: Long = 120_000): JSONObject = try {
-        connected().request(method, params, "agent-hub", timeoutMs).await() as? JSONObject ?: throw EngineException(-32603, "Agent Hub 返回了无效响应：$method")
-    } catch (error: CliRpcException) {
-        throw EngineException(error.code, error.message ?: "Agent 服务请求失败")
-    } catch (error: java.util.concurrent.CompletionException) {
-        val cause = error.cause
-        if (cause is CliRpcException) throw EngineException(cause.code, cause.message ?: "Agent 服务请求失败")
-        throw cause ?: error
+    suspend fun hubRequest(method: String, params: JSONObject? = null, timeoutMs: Long = 120_000): JSONObject {
+        val trace = com.galiais.agent.engine.debug.DebugWiretap.enabled
+        val started = if (trace) System.nanoTime() else 0L
+        return try {
+            val res = connected().request(method, params, "agent-hub", timeoutMs).await() as? JSONObject
+                ?: throw EngineException(-32603, "Agent Hub 返回了无效响应：$method")
+            if (trace) {
+                com.galiais.agent.engine.debug.DebugWiretap.record("agent-hub", method, (System.nanoTime() - started) / 1_000_000L, true, params, res)
+            }
+            res
+        } catch (error: CliRpcException) {
+            if (trace) com.galiais.agent.engine.debug.DebugWiretap.record("agent-hub", method, (System.nanoTime() - started) / 1_000_000L, false, params, errorMessage = error.message)
+            throw EngineException(error.code, error.message ?: "Agent 服务请求失败")
+        } catch (error: java.util.concurrent.CompletionException) {
+            val cause = error.cause
+            if (trace) com.galiais.agent.engine.debug.DebugWiretap.record("agent-hub", method, (System.nanoTime() - started) / 1_000_000L, false, params, errorMessage = (cause ?: error).message)
+            if (cause is CliRpcException) throw EngineException(cause.code, cause.message ?: "Agent 服务请求失败")
+            throw cause ?: error
+        }
     }
 
     fun hubRespond(id: Any, result: Any?) = connected().respond(id, result, "agent-hub")

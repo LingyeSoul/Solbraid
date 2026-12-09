@@ -36,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -46,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
@@ -57,16 +59,29 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.content.ClipboardManager
+import android.content.Context
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.CustomProvider
+import com.galiais.agent.engine.ModelCapabilityCategory
+import com.galiais.agent.engine.PROVIDER_HEADER_TEMPLATES
+import com.galiais.agent.engine.ParsedProviderDraft
 import com.galiais.agent.engine.ProviderAuthMode
+import com.galiais.agent.engine.ProviderBalanceConfig
+import com.galiais.agent.engine.ProviderBalanceSnapshot
+import com.galiais.agent.engine.ProviderKeyMeta
 import com.galiais.agent.engine.ProviderProtocol
+import com.galiais.agent.engine.inferModelCatalogMetadata
+import com.galiais.agent.engine.isNonChatNoiseModel
 import com.galiais.agent.engine.normalizedEndpoints
+import com.galiais.agent.engine.parsePastedProvider
+import com.galiais.agent.engine.rewriteEndpointOrigin
 import com.galiais.agent.engine.suggestedProviderAuth
 import com.galiais.agent.engine.maskApiKey
 import com.galiais.agent.engine.newProviderId
 import com.galiais.agent.engine.suggestProtocolForUrl
 import com.galiais.agent.engine.validateProviderBaseUrl
+import com.galiais.agent.engine.validateProviderProxyUrl
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -169,9 +184,11 @@ private fun parsePairs(text: String, sep: Char): Map<String, String> {
 fun ProviderEditorDialog(
     app: GaliaisApplication,
     initial: CustomProvider?,
+    importedDraft: ParsedProviderDraft? = null,
     onDismiss: () -> Unit,
     onSaved: (CustomProvider) -> Unit,
 ) {
+    val context = LocalContext.current
     val runtime by app.runtime.snapshot.collectAsState()
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
     val pluginTranslators = remember(hostPlugins) { if (hostPlugins.safeMode) emptyList() else hostPlugins.translators }
@@ -190,6 +207,11 @@ fun ProviderEditorDialog(
             initial?.let { addAll(app.settings.providerApiKeys(it.id).drop(1)) }
         }
     }
+    val keyMetaList = remember(initial) {
+        mutableStateListOf<ProviderKeyMeta>().apply {
+            addAll(initial?.keyMeta.orEmpty())
+        }
+    }
     var newBackupKey by remember { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
     var clearKey by remember(initial) { mutableStateOf(false) }
@@ -197,6 +219,9 @@ fun ProviderEditorDialog(
     var responsesUrl by remember(initial) { mutableStateOf(initial?.responsesUrl ?: "") }
     var anthropicUrl by remember(initial) { mutableStateOf(initial?.anthropicUrl ?: "") }
     var geminiUrl by remember(initial) { mutableStateOf(initial?.geminiUrl ?: "") }
+    var modelProtocolsText by remember(initial) {
+        mutableStateOf(initial?.modelProtocols?.let { formatPairs(it, " -> ") } ?: "")
+    }
     var billingKind by remember(initial) { mutableStateOf(initial?.billingKind ?: "") }
     var priceRateText by remember(initial) {
         mutableStateOf(
@@ -209,6 +234,27 @@ fun ProviderEditorDialog(
     }
     val requestOptions = remember(initial) { ProviderRequestOptionsDraft(initial?.requestOptions ?: com.galiais.agent.engine.ProviderRequestOptions()) }
     var extraBodyJson by remember(initial) { mutableStateOf(initial?.extraBodyJson ?: "") }
+    var proxyUrl by remember(initial) { mutableStateOf(initial?.proxyUrl ?: "") }
+    var forceHttp1 by remember(initial) { mutableStateOf(initial?.forceHttp1 ?: false) }
+    var insecureTls by remember(initial) { mutableStateOf(initial?.insecureTls ?: false) }
+    var timeoutSecText by remember(initial) { mutableStateOf(initial?.timeoutSec?.takeIf { it > 0 }?.toString().orEmpty()) }
+    var maxImagesText by remember(initial) { mutableStateOf(initial?.maxImages?.takeIf { it > 0 }?.toString().orEmpty()) }
+    var customUserAgent by remember(initial) { mutableStateOf(initial?.customUserAgent ?: "") }
+    var passReplyHeadersText by remember(initial) { mutableStateOf(initial?.passReplyHeaders?.joinToString(", ").orEmpty()) }
+    var anthropicAuthFallback by remember(initial) { mutableStateOf(initial?.anthropicAuthFallback ?: true) }
+    var learnedAnthropicAuth by remember(initial) { mutableStateOf(initial?.learnedAnthropicAuth ?: "") }
+    var balanceMode by remember(initial) { mutableStateOf(initial?.balanceConfig?.mode ?: "auto") }
+    var balanceUrl by remember(initial) { mutableStateOf(initial?.balanceConfig?.url ?: "") }
+    var balanceMethod by remember(initial) { mutableStateOf(initial?.balanceConfig?.method ?: "GET") }
+    var balanceJsonPath by remember(initial) { mutableStateOf(initial?.balanceConfig?.jsonPath ?: "") }
+    var balanceCurrency by remember(initial) { mutableStateOf(initial?.balanceConfig?.currency ?: "USD") }
+    var balancePreview by remember(initial) { mutableStateOf<ProviderBalanceSnapshot?>(null) }
+    var showSmartPasteDialog by remember { mutableStateOf(false) }
+    var showOriginRewriteDialog by remember { mutableStateOf(false) }
+    var diagnosticsReport by remember(initial) { mutableStateOf<JSONObject?>(null) }
+    var matrixProbeResult by remember(initial) { mutableStateOf<JSONObject?>(null) }
+    var suggestedFixUrl by remember(initial) { mutableStateOf<Pair<String, String>?>(null) } // url to note
+    var detectedClipboardDraft by remember(initial) { mutableStateOf<ParsedProviderDraft?>(null) }
     val currentSettings by app.settings.state.collectAsState()
     var setCodexDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.codexProviderId == initial.id) }
     var setClaudeDefault by remember(initial) { mutableStateOf(initial != null && currentSettings.claudeProviderId == initial.id) }
@@ -245,15 +291,97 @@ fun ProviderEditorDialog(
     val validation = remember(name, baseUrl, protocol, customProtocolId, billingKind, priceRateText, extraBodyJson) {
         validateProviderForm(name, baseUrl, protocol, customProtocolId, billingKind, priceRateText, extraBodyJson)
     }
+    val proxyError = remember(proxyUrl) {
+        if (proxyUrl.isBlank()) null else runCatching { validateProviderProxyUrl(proxyUrl) }.exceptionOrNull()?.message
+    }
+    val balanceUrlError = remember(balanceMode, balanceUrl) {
+        if (balanceMode != "custom" || balanceUrl.isBlank()) null
+        else runCatching { validateProviderBaseUrl(balanceUrl) }.exceptionOrNull()?.message
+    }
     val nameError = validation.nameError.takeIf { nameEdited || saveAttempted }
     val baseUrlError = validation.baseUrlError.takeIf { baseUrlEdited || saveAttempted }
     val customProtocolError = validation.customProtocolError.takeIf { customProtocolEdited || saveAttempted }
     val priceRateError = validation.priceRateError.takeIf { priceRateEdited || saveAttempted }
     val extraBodyJsonError = validation.extraBodyJsonError.takeIf { extraBodyJsonEdited || saveAttempted }
-    val validationSummary = if (saveAttempted && !validation.isValid) {
+    val formFullyValid = validation.isValid && proxyError == null && balanceUrlError == null
+    val validationSummary = if (saveAttempted && !formFullyValid) {
         listOfNotNull(validation.nameError, validation.baseUrlError, validation.customProtocolError,
-            validation.priceRateError, validation.extraBodyJsonError).joinToString("\n")
+            validation.priceRateError, validation.extraBodyJsonError, proxyError, balanceUrlError).joinToString("\n")
     } else null
+
+    fun applyParsedDraft(draft: ParsedProviderDraft) {
+        if (draft.name.isNotBlank() && (name.isBlank() || initial == null)) name = draft.name.take(80)
+        if (draft.baseUrl.isNotBlank()) {
+            baseUrl = draft.baseUrl
+            detectedSetup = null
+        }
+        if (draft.protocol != null) {
+            protocol = draft.protocol
+            autoDetectProtocol = false
+            customProtocolId = ""
+        } else {
+            autoDetectProtocol = true
+        }
+        if (draft.authMode != null) {
+            authMode = draft.authMode
+            authManuallySelected = true
+        }
+        if (draft.apiKey.isNotBlank()) {
+            apiKey = draft.apiKey
+            clearKey = false
+        }
+        if (draft.chatUrl.isNotBlank()) chatUrl = draft.chatUrl
+        if (draft.responsesUrl.isNotBlank()) responsesUrl = draft.responsesUrl
+        if (draft.anthropicUrl.isNotBlank()) anthropicUrl = draft.anthropicUrl
+        if (draft.geminiUrl.isNotBlank()) geminiUrl = draft.geminiUrl
+        if (draft.models.isNotEmpty()) {
+            draft.models.forEach { m -> if (m !in models) models.add(m) }
+        }
+        if (draft.modelMap.isNotEmpty()) {
+            val merged = parseModelMap(modelMapText) + draft.modelMap
+            modelMapText = formatPairs(merged, " -> ")
+        }
+        if (draft.headers.isNotEmpty()) {
+            val merged = parsePairs(headersText, ':') + draft.headers
+            headersText = formatPairs(merged, ": ")
+        }
+        if (draft.queryParams.isNotEmpty()) {
+            val merged = parsePairs(queryText, '=') + draft.queryParams
+            queryText = formatPairs(merged, "=")
+        }
+        if (draft.extraBodyJson.isNotBlank()) extraBodyJson = draft.extraBodyJson
+        draft.balanceConfig?.let { bc ->
+            balanceMode = bc.mode
+            balanceUrl = bc.url
+            balanceMethod = bc.method
+            balanceJsonPath = bc.jsonPath
+            balanceCurrency = bc.currency
+        }
+        if (draft.billingKind.isNotBlank()) billingKind = draft.billingKind
+        draft.priceRate?.let { priceRateText = it.toString() }
+        statusError = false
+        statusText = buildString {
+            append("已从「${draft.sourceLabel}」智能填入配置")
+            if (draft.warning.isNotBlank()) append("（${draft.warning}）")
+        }
+    }
+
+    LaunchedEffect(initial, importedDraft) {
+        if (importedDraft != null) {
+            applyParsedDraft(importedDraft)
+        } else if (initial == null) {
+            val clipText = runCatching {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+            }.getOrDefault("")
+            detectedClipboardDraft = runCatching { parsePastedProvider(clipText) }.getOrNull()
+        }
+    }
+
+    fun ensureKeyMetaIndex(idx: Int): ProviderKeyMeta {
+        while (keyMetaList.size <= idx) keyMetaList.add(ProviderKeyMeta())
+        return keyMetaList[idx]
+    }
 
     fun syncBillingDefaults(kind: String) {
         billingKind = kind
@@ -283,11 +411,16 @@ fun ProviderEditorDialog(
         return if (apiKey.isNotBlank() || extras.isNotEmpty() || hadPool) combined else null
     }
 
+    fun parseModelProtocols(text: String): Map<String, String> =
+        parseModelMap(text).filterValues { v -> ProviderProtocol.entries.any { it.id == v } }
+
     fun draftProvider(): CustomProvider {
         val effectiveRate = if (billingKind in setOf("plan", "free")) 0.0
         else priceRateText.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 } ?: 1.0
         val cleanExtra = extraBodyJson.trim()
         if (cleanExtra.isNotEmpty()) org.json.JSONObject(cleanExtra) // 校验合法 JSON 对象
+        val totalKeySlots = (if ((initial?.hasApiKey == true && !clearKey) || apiKey.isNotBlank()) 1 else 0) + backupKeys.size
+        val trimmedKeyMeta = keyMetaList.take(maxOf(1, totalKeySlots))
         return CustomProvider(
             id = id,
             name = name.trim().ifEmpty { protocol.shortLabel },
@@ -308,10 +441,27 @@ fun ProviderEditorDialog(
             requestOptions = requestOptions.build(),
             billingKind = billingKind,
             priceRate = effectiveRate,
-            anthropicAuthFallback = true,
+            anthropicAuthFallback = anthropicAuthFallback,
             enabled = initial?.enabled ?: true,
             customProtocolId = customProtocolId.trim(),
             autoDetectProtocol = autoDetectProtocol && customProtocolId.isBlank(),
+            proxyUrl = validateProviderProxyUrl(proxyUrl),
+            forceHttp1 = forceHttp1,
+            insecureTls = insecureTls,
+            timeoutSec = (timeoutSecText.toIntOrNull() ?: 0).coerceIn(0, 600),
+            maxImages = (maxImagesText.toIntOrNull() ?: 0).coerceIn(0, 200),
+            customUserAgent = customUserAgent.trim(),
+            learnedAnthropicAuth = learnedAnthropicAuth,
+            passReplyHeaders = passReplyHeadersText.split(',', '\n').map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct(),
+            keyMeta = trimmedKeyMeta,
+            balanceConfig = ProviderBalanceConfig(
+                mode = balanceMode,
+                url = if (balanceMode == "custom") balanceUrl.trim() else "",
+                method = balanceMethod,
+                jsonPath = balanceJsonPath.trim(),
+                currency = balanceCurrency.trim().ifEmpty { "USD" },
+            ),
+            modelProtocols = parseModelProtocols(modelProtocolsText),
         )
     }
 
@@ -319,6 +469,7 @@ fun ProviderEditorDialog(
         .put("baseUrl", validateProviderBaseUrl(baseUrl)).put("protocol", protocol.id)
         .put("autoDetect", autoDetectProtocol).put("customProtocol", customProtocolId).put("authMode", authMode.id)
         .put("headers", org.json.JSONObject(parsePairs(headersText, ':'))).put("query", org.json.JSONObject(parsePairs(queryText, '=')))
+        .put("proxyUrl", proxyUrl).put("insecureTls", insecureTls).put("forceHttp1", forceHttp1)
         .put("apiKey", apiKey).put("clearKey", clearKey).put("pool", org.json.JSONArray(resolvedPool().orEmpty()))
         .toString()
 
@@ -328,20 +479,42 @@ fun ProviderEditorDialog(
             (initial != null && initial.baseUrl == draft.baseUrl && initial.protocol == draft.protocol)) return draft.normalizedEndpoints(previous = initial)
         val signature = setupSignature()
         detectedSetup?.takeIf { it.first == signature }?.second?.let {
-            return draft.copy(protocol = it.protocol, baseUrl = it.baseUrl, authMode = it.authMode).normalizedEndpoints(previous = initial)
+            return draft.copy(
+                protocol = it.protocol,
+                baseUrl = it.baseUrl,
+                authMode = it.authMode,
+                chatUrl = it.chatUrl.ifBlank { draft.chatUrl },
+                responsesUrl = it.responsesUrl.ifBlank { draft.responsesUrl },
+                anthropicUrl = it.anthropicUrl.ifBlank { draft.anthropicUrl },
+                geminiUrl = it.geminiUrl.ifBlank { draft.geminiUrl },
+            ).normalizedEndpoints(previous = initial)
         }
         check(runtime.ready) { "启动运行环境后可自动识别此地址，或手动选择接口协议" }
         statusError = false
-        statusText = "正在识别接口协议与地址…"
+        statusText = "正在并发探测四协议与可用端点…"
         val result = app.conversations.detectProvider(draft, apiKey.ifBlank { null }, resolvedPool())
         check(setupSignature() == signature) { "配置已更改，请重新检测" }
+        val resolvedProto = ProviderProtocol.of(result.getString("protocol"))
+        val discovered = result.optJSONObject("discoveredEndpoints")
+        val autoChat = if (resolvedProto == ProviderProtocol.OPENAI_CHAT) "" else draft.chatUrl.ifBlank { discovered?.optString("openai_chat").orEmpty() }
+        val autoResp = if (resolvedProto == ProviderProtocol.OPENAI_RESPONSES) "" else draft.responsesUrl.ifBlank { discovered?.optString("openai_responses").orEmpty() }
+        val autoAnth = if (resolvedProto == ProviderProtocol.ANTHROPIC_MESSAGES) "" else draft.anthropicUrl.ifBlank { discovered?.optString("anthropic_messages").orEmpty() }
+        val autoGem = if (resolvedProto == ProviderProtocol.GOOGLE_GEMINI) "" else draft.geminiUrl.ifBlank { discovered?.optString("google_gemini").orEmpty() }
         val resolved = draft.copy(
-            protocol = ProviderProtocol.of(result.getString("protocol")),
+            protocol = resolvedProto,
             baseUrl = result.getString("baseUrl"),
             authMode = ProviderAuthMode.of(result.getString("authMode")),
+            chatUrl = autoChat,
+            responsesUrl = autoResp,
+            anthropicUrl = autoAnth,
+            geminiUrl = autoGem,
         ).normalizedEndpoints(previous = initial)
         protocol = resolved.protocol
         authMode = resolved.authMode
+        if (autoChat.isNotBlank()) chatUrl = autoChat
+        if (autoResp.isNotBlank()) responsesUrl = autoResp
+        if (autoAnth.isNotBlank()) anthropicUrl = autoAnth
+        if (autoGem.isNotBlank()) geminiUrl = autoGem
         detectedSetup = Triple(setupSignature(), resolved, result)
         return resolved
     }
@@ -364,7 +537,7 @@ fun ProviderEditorDialog(
                         color = G.ink,
                     )
                     Text(
-                        if (initial == null) "选择常用预设或自定义端点与协议" else formatProviderHost(initial.baseUrl),
+                        if (initial == null) "智能粘贴识别或完全自定义任意端点与协议" else formatProviderHost(initial.baseUrl),
                         style = MaterialTheme.typography.labelSmall,
                         color = G.inkSubtle,
                         maxLines = 1,
@@ -386,34 +559,14 @@ fun ProviderEditorDialog(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (initial == null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("常用预设模板", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle, fontWeight = FontWeight.Medium)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(PROVIDER_QUICK_PRESETS, key = { it.id }, contentType = { "preset-chip" }) { preset ->
-                                val active = baseUrl.trim().trimEnd('/').equals(preset.baseUrl.trimEnd('/'), ignoreCase = true)
-                                SelectableChip(
-                                    text = preset.label,
-                                    selected = active,
-                                    onClick = {
-                                        name = preset.name
-                                        baseUrl = preset.baseUrl
-                                        protocol = preset.protocol
-                                        autoDetectProtocol = false
-                                        customProtocolId = ""
-                                        authMode = preset.authMode
-                                        authManuallySelected = true
-                                        detectedSetup = null
-                                        responsesUrl = ""; chatUrl = ""; anthropicUrl = ""; geminiUrl = ""
-                                        if (models.isEmpty() && preset.starterModels.isNotEmpty()) {
-                                            models.addAll(preset.starterModels)
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
+                SmartPasteImportBanner(
+                    detectedClipboardDraft = if (initial == null) detectedClipboardDraft else null,
+                    onApplyDraft = { draft ->
+                        applyParsedDraft(draft)
+                        detectedClipboardDraft = null
+                    },
+                    onOpenManualPaste = { showSmartPasteDialog = true },
+                )
 
                 // 卡片 1：基础连接与认证
                 CrispCard(padding = PaddingValues(13.dp)) {
@@ -558,15 +711,22 @@ fun ProviderEditorDialog(
                 }
                 if (endpointPreview.isNotEmpty()) {
                     Surface(Modifier.fillMaxWidth(), shape = D.shape(8.dp), color = G.surfaceSubtle) {
-                        Text(
-                            endpointPreview,
-                            fontFamily = Mono,
-                            fontSize = 11.sp,
-                            color = G.inkMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                endpointPreview,
+                                fontFamily = Mono,
+                                fontSize = 11.sp,
+                                color = G.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            CompactActionButton(text = "批量改主机", onClick = { showOriginRewriteDialog = true })
+                        }
                     }
                 }
                 suggestedProtocol?.let { suggested ->
@@ -806,6 +966,15 @@ fun ProviderEditorDialog(
                                     val res = detectedSetup?.takeIf { it.first == setupSignature() }?.third
                                         ?: app.conversations.testProvider(prepared, apiKey.ifBlank { null }, resolvedPool())
                                     val ms = res.optInt("latencyMs")
+                                    val suggestedUrl = res.optString("suggestedBaseUrl").trim()
+                                    val autoNote = res.optString("autoFixNote").trim()
+                                    if (suggestedUrl.isNotBlank() && suggestedUrl != baseUrl) {
+                                        suggestedFixUrl = suggestedUrl to autoNote.ifBlank { "探测到可用地址：$suggestedUrl" }
+                                    } else {
+                                        suggestedFixUrl = null
+                                    }
+                                    val learned = res.optString("learnedAnthropicAuth").trim()
+                                    if (learned in setOf("bearer", "x-api-key")) learnedAnthropicAuth = learned
                                     val remoteArr = res.optJSONArray("models")
                                     val list = buildList {
                                         if (remoteArr != null) {
@@ -849,6 +1018,108 @@ fun ProviderEditorDialog(
                             }
                         },
                         modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SecondaryPillButton(
+                        text = "一键诊断与修复",
+                        enabled = runtime.ready && !busy && baseUrl.isNotBlank(),
+                        onClick = {
+                            busy = true; statusText = null; diagnosticsReport = null
+                            scope.launch {
+                                try {
+                                    val draft = draftProvider()
+                                    val rep = app.conversations.diagnoseProvider(draft, apiKey.ifBlank { null }, resolvedPool(), models.firstOrNull())
+                                    diagnosticsReport = rep
+                                    rep.optJSONObject("balance")?.takeIf { it.optBoolean("ok") }?.let { b ->
+                                        balancePreview = ProviderBalanceSnapshot(
+                                            ok = true,
+                                            display = b.optString("display"),
+                                            source = b.optString("source"),
+                                            unlimited = b.optBoolean("unlimited"),
+                                        )
+                                    }
+                                    val remoteArr = rep.optJSONArray("models")
+                                    if (remoteArr != null && remoteArr.length() > 0) {
+                                        lastRemoteCatalog = buildList {
+                                            for (i in 0 until remoteArr.length()) {
+                                                val m = remoteArr.optString(i).trim()
+                                                if (m.isNotEmpty()) add(m)
+                                            }
+                                        }
+                                    }
+                                } catch (error: Exception) {
+                                    statusText = "诊断失败：${error.message}"
+                                    statusError = true
+                                }
+                                busy = false
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    SecondaryPillButton(
+                        text = "单模型协议矩阵",
+                        enabled = runtime.ready && !busy && baseUrl.isNotBlank() && !customProtocolId.startsWith("plugin:"),
+                        onClick = {
+                            busy = true; statusText = null
+                            scope.launch {
+                                try {
+                                    val draft = draftProvider()
+                                    val probeModels = models.take(16).ifEmpty { lastRemoteCatalog.filterNot(::isNonChatNoiseModel).take(8) }
+                                    val res = app.conversations.probeProviderMatrix(draft, apiKey.ifBlank { null }, resolvedPool(), probeModels)
+                                    matrixProbeResult = res
+                                } catch (error: Exception) {
+                                    statusText = "协议矩阵探测失败：${error.message}"
+                                    statusError = true
+                                }
+                                busy = false
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                suggestedFixUrl?.let { (fixUrl, note) ->
+                    Surface(
+                        onClick = {
+                            baseUrl = fixUrl
+                            detectedSetup = null
+                            suggestedFixUrl = null
+                            statusError = false
+                            statusText = "已自动切换地址为 $fixUrl"
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = D.shape(9.dp),
+                        color = G.accentContainer,
+                    ) {
+                        Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(note, style = MaterialTheme.typography.labelSmall, color = G.onAccentContainer, modifier = Modifier.weight(1f))
+                            Text("应用 →", style = MaterialTheme.typography.labelSmall, color = G.accent, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                diagnosticsReport?.let { rep ->
+                    ProviderDiagnosticsResultCard(
+                        report = rep,
+                        onApplyFixes = { fixes ->
+                            fixes.optString("suggestedBaseUrl").trim().takeIf { it.isNotEmpty() }?.let { baseUrl = it; detectedSetup = null }
+                            fixes.optString("suggestedAuthMode").trim().takeIf { it.isNotEmpty() }?.let { authMode = ProviderAuthMode.of(it); authManuallySelected = true }
+                            fixes.optString("learnedAnthropicAuth").trim().takeIf { it in setOf("bearer", "x-api-key") }?.let {
+                                learnedAnthropicAuth = it
+                                if (protocol == ProviderProtocol.ANTHROPIC_MESSAGES) authMode = ProviderAuthMode.of(it)
+                            }
+                            fixes.optJSONObject("discoveredEndpoints")?.let { eps ->
+                                eps.optString("openai_chat").trim().takeIf { it.isNotEmpty() && protocol != ProviderProtocol.OPENAI_CHAT }?.let { chatUrl = it }
+                                eps.optString("openai_responses").trim().takeIf { it.isNotEmpty() && protocol != ProviderProtocol.OPENAI_RESPONSES }?.let { responsesUrl = it }
+                                eps.optString("anthropic_messages").trim().takeIf { it.isNotEmpty() && protocol != ProviderProtocol.ANTHROPIC_MESSAGES }?.let { anthropicUrl = it }
+                                eps.optString("google_gemini").trim().takeIf { it.isNotEmpty() && protocol != ProviderProtocol.GOOGLE_GEMINI }?.let { geminiUrl = it }
+                            }
+                            if (fixes.optBoolean("insecureTls", false)) insecureTls = true
+                            if (fixes.optBoolean("suggestNonStream", false)) requestOptions.streamMode = "non_stream"
+                            statusError = false
+                            statusText = "已应用诊断建议的自动修复项"
+                        },
+                        onDismiss = { diagnosticsReport = null },
                     )
                 }
 
@@ -921,18 +1192,19 @@ fun ProviderEditorDialog(
                     }
                 }
 
+                val modelProtoCount = remember(modelProtocolsText) { parseModelProtocols(modelProtocolsText).size }
                 val extraEndpointCount = listOf(
                     if (protocol == ProviderProtocol.OPENAI_RESPONSES) "" else responsesUrl,
                     if (protocol == ProviderProtocol.OPENAI_CHAT) "" else chatUrl,
                     if (protocol == ProviderProtocol.ANTHROPIC_MESSAGES) "" else anthropicUrl,
                     if (protocol == ProviderProtocol.GOOGLE_GEMINI) "" else geminiUrl,
-                ).count { it.isNotBlank() }
+                ).count { it.isNotBlank() } + modelProtoCount
                 ProviderAccordionCard(
-                    title = "多协议直通端点",
-                    subtitle = "留空自动转换，可填写独立协议地址",
-                    badge = if (extraEndpointCount > 0) "已配 $extraEndpointCount 个" else null,
+                    title = "多协议直通端点与每模型协议",
+                    subtitle = "独立协议地址 + 按模型固定协议路由（支持 * 通配符）",
+                    badge = if (extraEndpointCount > 0) "已配 $extraEndpointCount 项" else null,
                     icon = GaliaisIcons.Link,
-                    initiallyOpen = false,
+                    initiallyOpen = modelProtoCount > 0,
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (protocol != ProviderProtocol.OPENAI_RESPONSES) {
@@ -947,6 +1219,31 @@ fun ProviderEditorDialog(
                         if (protocol != ProviderProtocol.GOOGLE_GEMINI) {
                             GaliaisTextField(value = geminiUrl, onValueChange = { geminiUrl = it.trim() }, label = { Text("Google Gemini 地址") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
                         }
+                        Hairline()
+                        Text("单模型协议路由（每行「模型或通配符 -> 协议ID」，也可点击上方「单模型协议矩阵」自动探测）", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TagPill("claude-* -> anthropic", fg = G.claude, bg = G.claudeTint, onClick = {
+                                val line = "claude-* -> anthropic_messages"
+                                modelProtocolsText = if (modelProtocolsText.isBlank()) line else "$modelProtocolsText\n$line"
+                            })
+                            TagPill("gpt-5* -> responses", fg = G.codex, bg = G.codexTint, onClick = {
+                                val line = "gpt-5* -> openai_responses"
+                                modelProtocolsText = if (modelProtocolsText.isBlank()) line else "$modelProtocolsText\n$line"
+                            })
+                            TagPill("gemini-* -> gemini", fg = G.accent, bg = G.accentContainer, onClick = {
+                                val line = "gemini-* -> google_gemini"
+                                modelProtocolsText = if (modelProtocolsText.isBlank()) line else "$modelProtocolsText\n$line"
+                            })
+                        }
+                        GaliaisTextField(
+                            value = modelProtocolsText,
+                            onValueChange = { modelProtocolsText = it },
+                            label = { Text("每模型协议表（如 claude-* -> anthropic_messages）") },
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 }
 
@@ -965,46 +1262,71 @@ fun ProviderEditorDialog(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (authMode != ProviderAuthMode.NONE) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("备用 Key 池（${backupKeys.size}，异常自动切换）", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
-                                if (backupKeys.isNotEmpty()) {
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        backupKeys.forEachIndexed { idx, secret ->
-                                            Surface(
-                                                shape = D.shape(999.dp),
-                                                color = G.surfaceSubtle,
-                                                border = BorderStroke(0.75.dp, G.border),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier
-                                                        .widthIn(max = 320.dp)
-                                                        .padding(start = 10.dp, end = 4.dp, top = 3.dp, bottom = 3.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                                ) {
-                                                    Text(
-                                                        "#${idx + 2} ${maskApiKey(secret)}",
-                                                        modifier = Modifier.weight(1f, fill = false),
-                                                        fontFamily = Mono,
-                                                        fontSize = 12.sp,
-                                                        color = G.ink,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(24.dp)
-                                                            .clip(CircleShape)
-                                                            .semantics { contentDescription = "移除备用密钥" }
-                                                            .clickable(role = Role.Button) { backupKeys.removeAt(idx) },
-                                                        contentAlignment = Alignment.Center,
-                                                    ) {
-                                                        Icon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(12.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("密钥池精细策略（主 + ${backupKeys.size} 备，异常自动切换）", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                                    if (runtime.ready && backupKeys.isNotEmpty() && !busy) {
+                                        CompactActionButton(text = "探测各 Key 模型", tonal = true, onClick = {
+                                            busy = true; statusText = null
+                                            scope.launch {
+                                                try {
+                                                    val res = app.conversations.probeProviderKeyModels(draftProvider(), apiKey.ifBlank { null }, resolvedPool())
+                                                    val keysArr = res.optJSONArray("keys")
+                                                    var bound = 0
+                                                    if (keysArr != null) {
+                                                        for (i in 0 until keysArr.length()) {
+                                                            val kObj = keysArr.optJSONObject(i) ?: continue
+                                                            val recArr = kObj.optJSONArray("recommendedModels")
+                                                            if (kObj.optBoolean("isSubset", false) && recArr != null && recArr.length() > 0) {
+                                                                val subset = buildList {
+                                                                    for (j in 0 until recArr.length()) {
+                                                                        recArr.optString(j).trim().takeIf { it.isNotEmpty() }?.let { add(it) }
+                                                                    }
+                                                                }
+                                                                val cur = ensureKeyMetaIndex(i)
+                                                                keyMetaList[i] = cur.copy(models = subset)
+                                                                bound++
+                                                            }
+                                                        }
                                                     }
+                                                    statusError = false
+                                                    statusText = if (bound > 0) "已为 $bound 个分组 Key 自动绑定其专属模型子集" else "所有 Key 返回的模型一致（无需拆分绑定）"
+                                                } catch (e: Exception) {
+                                                    statusError = true
+                                                    statusText = "探测多 Key 模型失败：${e.message}"
                                                 }
+                                                busy = false
                                             }
-                                        }
+                                        })
                                     }
+                                }
+                                val primaryMasked = when {
+                                    apiKey.isNotBlank() -> maskApiKey(apiKey)
+                                    initial?.hasApiKey == true && !clearKey -> "已保存主密钥"
+                                    else -> ""
+                                }
+                                if (primaryMasked.isNotEmpty()) {
+                                    val meta0 = keyMetaList.getOrNull(0) ?: ProviderKeyMeta()
+                                    ProviderKeyMetaItemEditor(
+                                        index = 0,
+                                        maskedKey = primaryMasked,
+                                        meta = meta0,
+                                        onChange = { updated -> ensureKeyMetaIndex(0); keyMetaList[0] = updated },
+                                    )
+                                }
+                                backupKeys.forEachIndexed { idx, secret ->
+                                    val metaIdx = idx + 1
+                                    val meta = keyMetaList.getOrNull(metaIdx) ?: ProviderKeyMeta()
+                                    ProviderKeyMetaItemEditor(
+                                        index = metaIdx,
+                                        maskedKey = maskApiKey(secret),
+                                        meta = meta,
+                                        onChange = { updated -> ensureKeyMetaIndex(metaIdx); keyMetaList[metaIdx] = updated },
+                                        onRemove = {
+                                            backupKeys.removeAt(idx)
+                                            if (metaIdx < keyMetaList.size) keyMetaList.removeAt(metaIdx)
+                                        },
+                                    )
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     GaliaisTextField(
@@ -1048,11 +1370,11 @@ fun ProviderEditorDialog(
                         GaliaisTextField(
                             value = extraBodyJson,
                             onValueChange = { extraBodyJson = it; extraBodyJsonEdited = true },
-                            label = { Text("默认请求体 JSON（可选）") },
+                            label = { Text("默认请求体 JSON（支持 !key 强制覆写与变量）") },
                             isError = extraBodyJsonError != null,
                             supportingText = {
                                 Text(
-                                    extraBodyJsonError ?: "仅补充缺省字段；需覆盖请用上方请求参数。",
+                                    extraBodyJsonError ?: "普通键仅补缺，\"!键名\" 强制覆写；值支持 \${sessionId} / \${threadId} / \${subagentId} / \${model}",
                                     color = if (extraBodyJsonError != null) G.danger else G.inkMuted,
                                 )
                             },
@@ -1061,10 +1383,19 @@ fun ProviderEditorDialog(
                             textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        Text("一键客户端请求头模板（应对校验指纹的中转站）", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            PROVIDER_HEADER_TEMPLATES.forEach { tpl ->
+                                TagPill(tpl.label, fg = G.accent, bg = G.accentContainer, onClick = {
+                                    val merged = parsePairs(headersText, ':') + tpl.headers
+                                    headersText = formatPairs(merged, ": ")
+                                })
+                            }
+                        }
                         GaliaisTextField(
                             value = headersText,
                             onValueChange = { headersText = it },
-                            label = { Text("自定义请求头（每行 Key: Value）") },
+                            label = { Text("自定义请求头（每行 Key: Value，支持 \${sessionId} 变量）") },
                             shape = D.fieldShape,
                             colors = galiaisTextFieldColors(),
                             textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
@@ -1081,6 +1412,61 @@ fun ProviderEditorDialog(
                         )
                     }
                 }
+
+                ProviderNetworkResilienceSection(
+                    proxyUrl = proxyUrl,
+                    onProxyUrlChange = { proxyUrl = it },
+                    proxyError = proxyError,
+                    forceHttp1 = forceHttp1,
+                    onForceHttp1Change = { forceHttp1 = it },
+                    insecureTls = insecureTls,
+                    onInsecureTlsChange = { insecureTls = it },
+                    timeoutSecText = timeoutSecText,
+                    onTimeoutSecChange = { timeoutSecText = it },
+                    maxImagesText = maxImagesText,
+                    onMaxImagesChange = { maxImagesText = it },
+                    customUserAgent = customUserAgent,
+                    onCustomUserAgentChange = { customUserAgent = it },
+                    passReplyHeadersText = passReplyHeadersText,
+                    onPassReplyHeadersChange = { passReplyHeadersText = it },
+                    anthropicAuthFallback = anthropicAuthFallback,
+                    onAnthropicAuthFallbackChange = { anthropicAuthFallback = it },
+                    learnedAnthropicAuth = learnedAnthropicAuth,
+                    onClearLearnedAuth = { learnedAnthropicAuth = "" },
+                )
+
+                ProviderBalanceConfigSection(
+                    mode = balanceMode,
+                    onModeChange = { balanceMode = it },
+                    url = balanceUrl,
+                    onUrlChange = { balanceUrl = it },
+                    urlError = balanceUrlError,
+                    method = balanceMethod,
+                    onMethodChange = { balanceMethod = it },
+                    jsonPath = balanceJsonPath,
+                    onJsonPathChange = { balanceJsonPath = it },
+                    currency = balanceCurrency,
+                    onCurrencyChange = { balanceCurrency = it },
+                    runtimeReady = runtime.ready,
+                    busy = busy,
+                    balancePreview = balancePreview,
+                    onQueryNow = {
+                        busy = true
+                        scope.launch {
+                            try {
+                                balancePreview = app.conversations.fetchProviderBalance(
+                                    draftProvider(),
+                                    apiKey.ifBlank { null },
+                                    resolvedPool(),
+                                    force = true,
+                                )
+                            } catch (e: Exception) {
+                                balancePreview = ProviderBalanceSnapshot(ok = false, error = e.message ?: "查询失败")
+                            }
+                            busy = false
+                        }
+                    },
+                )
             }
 
             Hairline()
@@ -1105,7 +1491,7 @@ fun ProviderEditorDialog(
                     enabled = !busy,
                     onClick = save@{
                         saveAttempted = true
-                        if (!validation.isValid) return@save
+                        if (!formFullyValid) return@save
                         busy = true; statusText = null
                         scope.launch {
                             try {
@@ -1131,6 +1517,48 @@ fun ProviderEditorDialog(
         }
     }
 
+    if (showSmartPasteDialog) {
+        SmartPasteInputDialog(
+            onDismiss = { showSmartPasteDialog = false },
+            onParsed = { draft ->
+                applyParsedDraft(draft)
+                showSmartPasteDialog = false
+            },
+        )
+    }
+
+    if (showOriginRewriteDialog) {
+        OriginRewriteDialog(
+            currentBaseUrl = baseUrl,
+            onDismiss = { showOriginRewriteDialog = false },
+            onApply = { newOrigin ->
+                if (baseUrl.isNotBlank()) baseUrl = rewriteEndpointOrigin(baseUrl, newOrigin)
+                if (chatUrl.isNotBlank()) chatUrl = rewriteEndpointOrigin(chatUrl, newOrigin)
+                if (responsesUrl.isNotBlank()) responsesUrl = rewriteEndpointOrigin(responsesUrl, newOrigin)
+                if (anthropicUrl.isNotBlank()) anthropicUrl = rewriteEndpointOrigin(anthropicUrl, newOrigin)
+                if (geminiUrl.isNotBlank()) geminiUrl = rewriteEndpointOrigin(geminiUrl, newOrigin)
+                detectedSetup = null
+                showOriginRewriteDialog = false
+                statusError = false
+                statusText = "已批量将主机替换为 $newOrigin（保留各协议路径）"
+            },
+        )
+    }
+
+    matrixProbeResult?.let { matrix ->
+        ProviderMatrixProbeDialog(
+            result = matrix,
+            onDismiss = { matrixProbeResult = null },
+            onApplyRecommended = { recMap ->
+                val merged = parseModelProtocols(modelProtocolsText) + recMap
+                modelProtocolsText = formatPairs(merged, " -> ")
+                matrixProbeResult = null
+                statusError = false
+                statusText = "已写入 ${recMap.size} 条单模型协议路由规则"
+            },
+        )
+    }
+
     val activeModelPickerCatalog = fetchedModels ?: if (managingSelectedModels) (lastRemoteCatalog + models).distinct() else null
     activeModelPickerCatalog?.let { remote ->
         RemoteModelPickerDialog(
@@ -1154,24 +1582,37 @@ fun ProviderEditorDialog(
 @Composable
 internal fun RemoteModelPickerDialog(remote: List<String>, existing: Set<String>, onDismiss: () -> Unit, onConfirm: (List<String>) -> Unit) {
     val uniqueRemote = remember(remote) { remote.map { it.trim() }.filter { it.isNotEmpty() }.distinct() }
+    val metadataById = remember(uniqueRemote) { uniqueRemote.associateWith { inferModelCatalogMetadata(it) } }
+    val noiseCount = remember(metadataById) { metadataById.values.count { it.category == ModelCapabilityCategory.NON_CHAT } }
     var query by remember { mutableStateOf("") }
     var selectedOnly by remember { mutableStateOf(false) }
+    var hideNoise by remember(noiseCount) { mutableStateOf(noiseCount > 0) }
+    var capabilityFilter by remember { mutableStateOf("all") } // "all" | "reasoning" | "vision"
     val selected = remember(uniqueRemote) {
         mutableStateListOf<String>().apply {
             addAll(existing.map { it.trim() }.filter { it in uniqueRemote }.distinct())
         }
     }
-    val filtered = remember(uniqueRemote, query, selectedOnly, selected.size) {
+    val filtered = remember(uniqueRemote, query, selectedOnly, hideNoise, capabilityFilter, selected.size) {
         val q = query.trim().lowercase()
-        val base = if (selectedOnly) uniqueRemote.filter { it in selected } else uniqueRemote
-        if (q.isEmpty()) base else base.filter { it.lowercase().contains(q) }
+        uniqueRemote.filter { id ->
+            val meta = metadataById[id]
+            if (selectedOnly && id !in selected) return@filter false
+            if (hideNoise && meta?.category == ModelCapabilityCategory.NON_CHAT && id !in selected) return@filter false
+            if (capabilityFilter == "reasoning" && meta?.supportsReasoning != true) return@filter false
+            if (capabilityFilter == "vision" && meta?.supportsVision != true) return@filter false
+            q.isEmpty() || id.lowercase().contains(q)
+        }
     }
     val dynamicFamilies = remember(uniqueRemote) {
-        inferRemoteModelFamilies(uniqueRemote).ifEmpty { listOf("gpt", "claude", "gemini", "deepseek", "qwen") }
+        inferRemoteModelFamilies(uniqueRemote.filterNot(::isNonChatNoiseModel)).ifEmpty { listOf("gpt", "claude", "gemini", "deepseek", "qwen") }
     }
     GaliaisSheetScaffold(
         title = "选择与管理模型",
-        subtitle = "已勾选 ${selected.size} / 共 ${uniqueRemote.size} 个模型（仅保存勾选的模型）",
+        subtitle = buildString {
+            append("已勾选 ${selected.size} / 共 ${uniqueRemote.size} 个模型")
+            if (noiseCount > 0 && hideNoise) append("（已隐藏 $noiseCount 个非对话模型）")
+        },
         onDismiss = onDismiss,
         scrollable = false,
         footer = {
@@ -1201,6 +1642,29 @@ internal fun RemoteModelPickerDialog(remote: List<String>, existing: Set<String>
                     onClick = { selectedOnly = !selectedOnly },
                 )
             }
+            if (noiseCount > 0) {
+                item(key = "hide-noise", contentType = "chip") {
+                    SelectableChip(
+                        text = if (hideNoise) "隐藏非对话 ($noiseCount)" else "含非对话 ($noiseCount)",
+                        selected = hideNoise,
+                        onClick = { hideNoise = !hideNoise },
+                    )
+                }
+            }
+            item(key = "cap-reasoning", contentType = "chip") {
+                SelectableChip(
+                    text = "推理",
+                    selected = capabilityFilter == "reasoning",
+                    onClick = { capabilityFilter = if (capabilityFilter == "reasoning") "all" else "reasoning" },
+                )
+            }
+            item(key = "cap-vision", contentType = "chip") {
+                SelectableChip(
+                    text = "视觉",
+                    selected = capabilityFilter == "vision",
+                    onClick = { capabilityFilter = if (capabilityFilter == "vision") "all" else "vision" },
+                )
+            }
             items(dynamicFamilies, key = { "fam:$it" }, contentType = { "chip" }) { family ->
                 SelectableChip(
                     text = family,
@@ -1227,9 +1691,10 @@ internal fun RemoteModelPickerDialog(remote: List<String>, existing: Set<String>
             items(filtered, key = { it }, contentType = { "model-row" }) { id ->
                 val checked = id in selected
                 val alreadyAdded = id in existing
+                val meta = metadataById[id]
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(D.shape(9.dp))
@@ -1248,6 +1713,20 @@ internal fun RemoteModelPickerDialog(remote: List<String>, existing: Set<String>
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (meta != null) {
+                        if (meta.contextLabel.isNotBlank()) {
+                            TagPill(meta.contextLabel, fg = G.inkMuted, bg = G.surface)
+                        }
+                        if (meta.supportsReasoning) {
+                            TagPill("推理", fg = G.accent, bg = G.accentContainer)
+                        }
+                        if (meta.supportsVision) {
+                            TagPill("视觉", fg = G.codex, bg = G.codexTint)
+                        }
+                        if (meta.category == ModelCapabilityCategory.NON_CHAT) {
+                            TagPill("非对话", fg = G.inkSubtle, bg = G.surface)
+                        }
+                    }
                     if (alreadyAdded) {
                         TagPill("已有", fg = G.inkSubtle, bg = G.surface)
                     }

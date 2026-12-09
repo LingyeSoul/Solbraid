@@ -88,22 +88,46 @@ fun CliUpdateControls(
                 }
             }
             if (it.working) {
+                val dlInfo = if (it.phase == "downloading") {
+                    val doneMb = String.format(Locale.ROOT, "%.1f", it.downloadedBytes / 1048576.0)
+                    val totalPart = it.totalBytes?.takeIf { t -> t > 0L }?.let { total ->
+                        val totalMb = String.format(Locale.ROOT, "%.1f", total / 1048576.0)
+                        val pct = ((it.downloadedBytes * 100L) / total).coerceIn(0L, 100L)
+                        " $doneMb / $totalMb MB ($pct%)"
+                    } ?: " $doneMb MB"
+                    val speedPart = when {
+                        it.speedBytesPerSec >= 1048576L -> " · " + String.format(Locale.ROOT, "%.1f MB/s", it.speedBytesPerSec / 1048576.0)
+                        it.speedBytesPerSec >= 1024L -> " · ${it.speedBytesPerSec / 1024L} KB/s"
+                        else -> ""
+                    }
+                    "$totalPart$speedPart"
+                } else ""
                 Text(
-                    it.label + if (it.phase == "downloading") " · " + String.format(Locale.ROOT, "%.1f MB", it.downloadedBytes / 1048576.0) else "",
+                    it.label + dlInfo,
                     style = MaterialTheme.typography.bodySmall,
                     color = G.accent,
                 )
+                it.detail?.takeIf { d -> d.isNotBlank() }?.let { detailText ->
+                    Text(detailText, style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                }
                 GaliaisProgressBar(
                     progress = if (it.phase == "downloading" && (it.totalBytes ?: 0) > 0)
                         (it.downloadedBytes.toFloat() / it.totalBytes!!.toFloat()).coerceIn(0f, 1f) else null,
                 )
+            } else if (it.cachedBytes > 0L && it.updateAvailable && it.error == null) {
+                val cachedMb = String.format(Locale.ROOT, "%.1f", it.cachedBytes / 1048576.0)
+                val totalHint = it.totalBytes?.takeIf { t -> t > 0L }?.let { t ->
+                    " / " + String.format(Locale.ROOT, "%.1f MB", t / 1048576.0)
+                } ?: " MB"
+                Text("已保留断点缓存 $cachedMb$totalHint，点击继续下载", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
             }
             it.error?.let { message -> Text(message, style = MaterialTheme.typography.bodySmall, color = G.danger) }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (showCheck) CompactActionButton("检查更新", icon = GaliaisIcons.Refresh, enabled = runtime.ready && state?.working != true && !isThisReloading, onClick = { updater.check(agentId) })
             if (state?.updateAvailable == true && !state.pendingRestart) {
-                CompactActionButton("安装更新", primary = true, enabled = runtime.ready && !anyInstall && !state.working && !isThisReloading, onClick = { confirmInstall = true })
+                val installBtnText = if (state.cachedBytes > 0L) "继续下载" else "安装更新"
+                CompactActionButton(installBtnText, primary = true, enabled = runtime.ready && !anyInstall && !state.working && !isThisReloading, onClick = { confirmInstall = true })
             }
             if (state?.installing == true && state.phase != "publishing") {
                 CompactActionButton(
@@ -158,14 +182,22 @@ fun CliUpdateControls(
             onConfirm = { changelogText = null },
             dismissText = null,
         ) {
-            Text(logBody.take(12_000), fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, color = G.inkMuted)
+            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                Text(logBody.take(12_000), fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, color = G.inkMuted)
+            }
         }
     }
     if (confirmInstall) {
+        val hasCache = (state?.cachedBytes ?: 0L) > 0L
+        val cachedMb = String.format(Locale.ROOT, "%.1f", (state?.cachedBytes ?: 0L) / 1048576.0)
         GaliaisConfirmDialog(
-            title = "安装组件更新？",
-            message = "从官方来源下载并校验 " + state?.latestVersion.orEmpty() + "，安装完成后生效。",
-            confirmText = "安装",
+            title = if (hasCache) "继续断点下载并安装？" else "安装组件更新？",
+            message = if (hasCache) {
+                "将从已缓存的 $cachedMb MB 断点续传并校验 " + state?.latestVersion.orEmpty() + "，安装完成后生效。"
+            } else {
+                "从官方来源多线程断点下载并校验 " + state?.latestVersion.orEmpty() + "，安装完成后生效。"
+            },
+            confirmText = if (hasCache) "继续下载" else "安装",
             onConfirm = { confirmInstall = false; state?.latestVersion?.let { updater.install(agentId, it) } },
             onDismiss = { confirmInstall = false },
         )

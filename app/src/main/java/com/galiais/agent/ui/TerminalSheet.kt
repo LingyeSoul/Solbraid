@@ -126,6 +126,7 @@ fun TerminalSheet(
     sshHost: SshHostConfig? = null,
     initialSessionId: String? = null,
     conversation: ConversationKey? = null,
+    initialLinuxEnvId: String = com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID,
     onDismiss: () -> Unit,
 ) {
     val manager = app.envSsh.nativeTerminals
@@ -384,6 +385,31 @@ fun TerminalSheet(
         }
     }
 
+    fun openNewLinuxEnv(envId: String, targetCwd: String, attachToSplit: Boolean = false) {
+        if (envId == com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID) {
+            openNewLocal(targetCwd, attachToSplit)
+            return
+        }
+        errorBanner = null
+        terminalScope.launch {
+            try {
+                val (initCols, initRows) = initialPtyDims()
+                val envCfg = app.linuxEnvs.getEnv(envId)
+                val (port, token) = app.linuxEnvs.spawnEnvTerminalBridge(envId, targetCwd, initCols, initRows)
+                val s = manager.openLocalEnv(targetCwd, envId, envCfg.distroLabel.ifBlank { envCfg.name }, port, token, initCols, initRows)
+                if (attachToSplit && primarySession != null) {
+                    splitSecondId = s.id
+                    focusedPaneIndex = 1
+                } else {
+                    selectedId = s.id
+                    focusedPaneIndex = 0
+                }
+            } catch (e: Exception) {
+                errorBanner = e.message ?: "启动目标 Linux 终端失败"
+            }
+        }
+    }
+
     fun openNewSsh(host: SshHostConfig, attachToSplit: Boolean = false) {
         errorBanner = null
         try {
@@ -425,6 +451,13 @@ fun TerminalSheet(
             selectedId = existing?.id ?: runCatching { manager.openSsh(sshHost, cwd, cols = initCols, rows = initRows).id }
                 .onFailure { errorBanner = it.message }.getOrNull()
             autoBootDone = true
+            return@LaunchedEffect
+        }
+        if (initialLinuxEnvId != com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID) {
+            if (runtime.ready) {
+                openNewLinuxEnv(initialLinuxEnvId, cwd)
+                autoBootDone = true
+            }
             return@LaunchedEffect
         }
         val existingLocal = manager.findReusableSession(cwd, null)
@@ -865,6 +898,18 @@ fun TerminalSheet(
                                 enabled = runtime.ready,
                                 onClick = { showNewMenu = false; openNewLocal(activeLocalDir) },
                             )
+                            appSettings.linuxEnvs.filterNot { it.isPrimaryDefault }.forEach { extraEnv ->
+                                GaliaisMenuRow(
+                                    title = "${extraEnv.name} 终端",
+                                    subtitle = "${extraEnv.distroLabel} · ${if (extraEnv.backend == com.galiais.agent.engine.RUNTIME_MODE_PROOT) "PRoot" else "Root"}",
+                                    icon = GaliaisIcons.Server,
+                                    enabled = runtime.ready,
+                                    onClick = {
+                                        showNewMenu = false
+                                        openNewLinuxEnv(extraEnv.id, "/home/${extraEnv.tuning.defaultUser}/workspace")
+                                    },
+                                )
+                            }
                             GaliaisMenuRow(
                                 title = "快捷连接 SSH…",
                                 subtitle = "user@host:port 原生直连",

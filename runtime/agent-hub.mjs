@@ -10,7 +10,7 @@ import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "./plan-progress.mjs";
 import {agyModelOptions} from "./agent-model-options.mjs";
 import {agyFailureMessage, agyToolDetails, toolInputObject, toolOutputText} from "./tool-details.mjs";
-import {createAgentConfigStore} from "./agent-config.mjs";
+import {createAgentConfigStore, listAgyGrants, revokeAgyGrant} from "./agent-config.mjs";
 import {
   AcpDriver,
   AcpStreamStallError,
@@ -37,6 +37,10 @@ import {
 } from "./acp-driver.mjs";
 import {CliBridgeDriver} from "./cli-bridge-driver.mjs";
 import {createDevToolsHub} from "./dev-tools-hub.mjs";
+import {createDebugHub} from "./debug-hub.mjs";
+import * as profileMgr from "./profile-manager.mjs";
+import * as distroOps from "./distro-ops.mjs";
+import * as ociPull from "./oci-pull.mjs";
 import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, bundledCliInstallation, cliPathDirectories} from "./cli-components.mjs";
 import * as extSync from "./extension-sync.mjs";
 import * as worktreeMgr from "./worktree-manager.mjs";
@@ -69,7 +73,16 @@ import {
   discoverDesktopTargets,
   parseRemoteQrPayload,
 } from "./remote-desktop-discovery.mjs";
-import {searchAllEnginesHistory} from "./history-search.mjs";
+import {
+  searchAllEnginesHistory,
+  buildSessionLink,
+  buildShortSessionLink,
+  extractSessionLinks,
+  listCrossEngineSessions,
+  readCrossEngineSession,
+  listAntigravitySubagents,
+  readAntigravityNativeTranscript,
+} from "./history-search.mjs";
 import {reviewToolAction} from "./ai-reviewer.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {
@@ -89,6 +102,7 @@ import {
 const execFileAsync = promisify(execFile);
 const HOME = process.env.HOME || "/home/agent";
 const agentConfigStore = createAgentConfigStore(HOME);
+const debugHub = createDebugHub({home: HOME});
 const computerUseHub = createComputerUseHub({
   home: HOME,
   onNotify: (method, params) => notify(method, params),
@@ -135,9 +149,9 @@ let CLI_DIRECTORIES = await cliPathDirectories();
 async function hotReloadAntigravityCli() {
   antigravityInstallation = await resolveAntigravityWithFallback();
   CLI_DIRECTORIES = await cliPathDirectories();
-  if (manifests.has("antigravity")) {
-    const m = manifests.get("antigravity");
-    manifests.set("antigravity", {
+  for (const [mid, m] of manifests.entries()) {
+    if (!isAgyEngine(m)) continue;
+    manifests.set(mid, {
       ...m,
       install: {...m.install, binaryPath: antigravityInstallation.binary},
       launch: {
@@ -149,7 +163,7 @@ async function hotReloadAntigravityCli() {
   }
   // 回收所有空闲的 Antigravity 驱动进程，使新版本无需重启整个运行环境即刻生效
   for (const [key, drv] of [...drivers.entries()]) {
-    if (drv.agentId !== "antigravity") continue;
+    if (!isAgyEngine(drv.agentId)) continue;
     const busy = drv.activeProcs ? drv.activeProcs.size > 0 : (drv.pending && drv.pending.size > 0);
     if (!busy && !busySessions.has(key) && !activeTurns.has(key)) stopSessionDriver(key);
   }
@@ -256,6 +270,43 @@ async function prepareInstallCurlHome(config) {
   }
 }
 
+function isAgyCloneId(id) {
+  return typeof id === "string" && id !== "antigravity" && /^ag_[a-z0-9_-]+$/i.test(id);
+}
+
+function isAgyEngine(idOrManifest) {
+  if (!idOrManifest) return false;
+  if (typeof idOrManifest === "string") {
+    return idOrManifest === "antigravity"
+      || isAgyCloneId(idOrManifest)
+      || manifests.get(idOrManifest)?.baseEngineId === "antigravity";
+  }
+  return idOrManifest.id === "antigravity"
+    || idOrManifest.baseEngineId === "antigravity"
+    || isAgyCloneId(idOrManifest.id);
+}
+
+function sessionsDirForAgent(agentId) {
+  if (isAgyCloneId(agentId) || manifests.get(agentId)?.profileId) {
+    return profileMgr.resolveProfilePaths(agentId, {baseHome: HOME}).sessionsDir;
+  }
+  return path.join(SESSIONS_ROOT, agentId);
+}
+
+function homeForAgent(agentId) {
+  if (agentId && (isAgyCloneId(agentId) || manifests.get(agentId)?.profileId)) {
+    return profileMgr.resolveProfilePaths(agentId, {baseHome: HOME}).homeDir;
+  }
+  return HOME;
+}
+
+function geminiDirForAgent(agentId) {
+  if (agentId && (isAgyCloneId(agentId) || manifests.get(agentId)?.profileId)) {
+    return profileMgr.resolveProfilePaths(agentId, {baseHome: HOME}).geminiDir;
+  }
+  return path.join(HOME, ".gemini");
+}
+
 function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userGlobalEnv, extraApiKey = null, sessionId = null) {
   const safeUserEnv = (userEnv && typeof userEnv === "object") ? userEnv : {};
   const userPathParts = typeof safeUserEnv.PATH === "string" ? safeUserEnv.PATH.split(":") : [];
@@ -275,9 +326,20 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
       if (typeof k === "string" && typeof v === "string") env[k] = expandHome(v);
     }
   }
+  const isClone = Boolean(manifest?.id && (isAgyCloneId(manifest.id) || manifest?.profileId));
+  if (isClone) {
+    const pEnv = profileMgr.buildProfileEnv(
+      manifest.baseEngineId || "antigravity",
+      manifest.id,
+      manifest?.profileExtraEnv || {},
+      {baseHome: HOME},
+    );
+    Object.assign(env, pEnv);
+  }
+  const agyFamily = isAgyEngine(manifest);
   // 将 GALIAIS 本地多协议回环网关注入到支持环境变量的第三方 CLI（API Key 不落盘）
   const bridge = manifest?.providerBridge;
-  if (providerInfo?.id && manifest?.id === "antigravity" && (!gatewayConfig.port || !gatewayConfig.token || !bridge?.envMapping)) {
+  if (providerInfo?.id && agyFamily && (!gatewayConfig.port || !gatewayConfig.token || !bridge?.envMapping)) {
     throw new Error("Antigravity 本地服务商网关未就绪");
   }
   if (providerInfo && providerInfo.id && gatewayConfig.port > 0 && gatewayConfig.token && bridge?.envMapping) {
@@ -299,7 +361,7 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
     if (map.baseUrl) env[map.baseUrl] = baseUrl;
     if (map.apiKey) env[map.apiKey] = gatewayConfig.token;
     if (map.model && providerInfo.model) env[map.model] = providerInfo.model;
-    if (manifest?.id === "antigravity") {
+    if (agyFamily) {
       const geminiUrl = `http://127.0.0.1:${gatewayConfig.port}/gemini/${providerInfo.id}${sidSeg}`;
       env.AGY_LLM_GATEWAY_URL = baseUrl;
       env.AGY_LLM_GATEWAY_API_KEY = gatewayConfig.token;
@@ -310,7 +372,7 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
       env.GEMINI_API_KEY = gatewayConfig.token;
       delete env.GOOGLE_API_KEY;
     }
-  } else if (manifest?.id === "antigravity" && typeof extraApiKey === "string" && extraApiKey.trim()) {
+  } else if (agyFamily && typeof extraApiKey === "string" && extraApiKey.trim()) {
     env.GEMINI_API_KEY = extraApiKey.trim();
     delete env.GOOGLE_API_KEY;
   }
@@ -395,8 +457,9 @@ function sessionFile(agentId, sessionId) {
   if (typeof sessionId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) {
     throw new Error("会话标识无效");
   }
-  const resolved = path.resolve(SESSIONS_ROOT, agentId, `${sessionId}.json`);
-  const rootPrefix = path.resolve(SESSIONS_ROOT) + path.sep;
+  const baseDir = sessionsDirForAgent(agentId);
+  const resolved = path.resolve(baseDir, `${sessionId}.json`);
+  const rootPrefix = path.resolve(baseDir) + path.sep;
   if (!resolved.startsWith(rootPrefix)) throw new Error("会话路径越界");
   return resolved;
 }
@@ -477,7 +540,7 @@ async function writeSession(record) {
   const key = `${record.agentId}:${record.id}`;
   if (deletedSessions.has(key)) return;
   compactRecordDiffsInPlace(record);
-  const dir = path.join(SESSIONS_ROOT, record.agentId);
+  const dir = sessionsDirForAgent(record.agentId);
   await fs.mkdir(dir, {recursive: true});
   const target = sessionFile(record.agentId, record.id);
   const tmp = target + "." + randomUUID() + ".part";
@@ -490,7 +553,7 @@ async function writeSession(record) {
 }
 
 async function listStoredSessions(agentId, reportUnreadable) {
-  const dir = path.join(SESSIONS_ROOT, agentId);
+  const dir = sessionsDirForAgent(agentId);
   let names;
   try { names = await fs.readdir(dir); }
   catch (error) { if (error.code === "ENOENT") return []; throw error; }
@@ -509,21 +572,25 @@ async function listStoredSessions(agentId, reportUnreadable) {
       catch (error) {
         if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) console.error("读取会话摘要索引失败", error.code);
       }
-      if (cached?.stamp === stamp && cached.record?.id === id && cached.record.agentId === agentId && typeof cached.record.allowDelegation === "boolean") {
+      if (cached?.v === 2 && cached?.stamp === stamp && cached.record?.id === id && cached.record.agentId === agentId && typeof cached.record.allowDelegation === "boolean") {
         result.push(cached.record);
         continue;
       }
       const data = JSON.parse(await fs.readFile(file, "utf8"));
       if (data?.id !== id || data.agentId !== agentId || !Array.isArray(data.messages)) throw new Error("会话记录无效");
-      const summary = {id, agentId, title: sessionTitle(data), preview: data.preview,
+      const summary = {
+        id, agentId, title: sessionTitle(data), preview: data.preview,
         remoteSessionId: data.remoteSessionId, archived: data.archived, cwd: data.cwd,
         updatedAt: data.updatedAt, driverName: data.driverName, model: data.model, mode: data.mode, providerId: data.providerId,
-        allowDelegation: data.allowDelegation !== false};
+        allowDelegation: data.allowDelegation !== false,
+        parentSessionId: data.parentSessionId || null,
+        parentKind: data.parentKind || null,
+      };
       result.push(summary);
       const tmp = indexFile + "." + randomUUID() + ".part";
       try {
         await fs.mkdir(indexDir, {recursive:true, mode:0o700});
-        await fs.writeFile(tmp, JSON.stringify({stamp, record:summary}), {mode:0o600});
+        await fs.writeFile(tmp, JSON.stringify({v: 2, stamp, record:summary}), {mode:0o600});
         await fs.rename(tmp, indexFile);
       } catch (error) { console.error("写入会话摘要索引失败", error.code); }
       finally { await fs.rm(tmp, {force:true}).catch(error => console.error("清理摘要暂存文件失败", error.code)); }
@@ -559,13 +626,29 @@ function cleanInstallOutput(value) {
   return redactNetworkText(value);
 }
 
+const INTERNAL_BRIDGE_TITLE_RE = /^\[以下为此会话此前的对话上下文/;
+
+function sanitizeSessionTitle(raw) {
+  if (typeof raw !== "string") return "";
+  let clean = raw.trim();
+  if (!clean || INTERNAL_BRIDGE_TITLE_RE.test(clean)) return "";
+  // 修复原生 agy acp session/list 按 60 字节截断中文产生 UTF-8 替换符 U+FFFD 的乱码尾巴
+  clean = clean.replace(/\uFFFD+(\.{3}|…)?$/, (_, dots) => (dots ? "…" : "")).replace(/\uFFFD+/g, "").trim();
+  if (!clean || INTERNAL_BRIDGE_TITLE_RE.test(clean)) return "";
+  return clean.slice(0, 120);
+}
+
 function sessionTitle(record) {
-  return record.title || record.nativeTitle || record.firstPromptPreview || "新会话";
+  return sanitizeSessionTitle(record.title)
+    || sanitizeSessionTitle(record.nativeTitle)
+    || sanitizeSessionTitle(record.firstPromptPreview)
+    || "新会话";
 }
 
 function nativeTitleOf(item) {
   for (const value of [item?.title, item?.name]) {
-    if (typeof value === "string" && value.trim()) return value.trim().slice(0, 120);
+    const clean = sanitizeSessionTitle(value);
+    if (clean) return clean;
   }
   return null;
 }
@@ -583,10 +666,11 @@ async function* nativeSessions(driver, cwd) {
 }
 
 async function adoptNativeTitle(agentId, localId, remoteId, name) {
-  if (!name) return;
+  const cleanName = sanitizeSessionTitle(name);
+  if (!cleanName) return;
   const record = await loadStoredSession(agentId, localId);
-  if (!record || record.remoteSessionId !== remoteId || record.title || record.nativeTitle === name) return;
-  record.nativeTitle = name;
+  if (!record || record.remoteSessionId !== remoteId || sanitizeSessionTitle(record.title) || record.nativeTitle === cleanName) return;
+  record.nativeTitle = cleanName;
   await saveSession(record);
   if (!deletedSessions.has(`${agentId}:${localId}`))
     notify("agent/event", {agentId, sessionId: localId, kind: "session-title", title: sessionTitle(record)});
@@ -596,7 +680,7 @@ const pendingTitleReads = new Set();
 
 function refreshNativeTitle(record, manifest) {
   const {id, agentId, remoteSessionId, cwd} = record;
-  if (agentId !== "antigravity" || !manifest || !remoteSessionId || record.title || record.nativeTitle || pendingTitleReads.has(id)) return;
+  if (!isAgyEngine(agentId) || !manifest || !remoteSessionId || record.title || record.nativeTitle || pendingTitleReads.has(id)) return;
   pendingTitleReads.add(id);
   const lookupId = `__title_${id}`;
   void (async () => {
@@ -842,7 +926,7 @@ async function resolveAuthCommand(agentId, manifest, mode = "oauth") {
     const bin = "'" + inst.binary.replace(/'/g, "'\\''") + "'";
     return mode === "setup-token" ? `${bin} setup-token` : `${bin} auth login`;
   }
-  if (agentId === "antigravity") {
+  if (isAgyEngine(agentId)) {
     const inst = await resolveCliInstallation("antigravity");
     const bin = "'" + inst.binary.replace(/'/g, "'\\''") + "'";
     return `${bin} acp --login`;
@@ -941,8 +1025,21 @@ async function startAuth(manifest, mode = "oauth") {
     authProcs.delete(id);
     void cleanupShim();
     if (code === 0) {
+      stopDriver(id);
       if (id === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
-      notify("accounts/changed", {agentId: id, activeKey: null, t: Date.now()});
+      let activeKey = null;
+      if (["antigravity", "claude", "codex"].includes(id)) {
+        try {
+          const cur = accountPoolStore.reconcileAgent(id);
+          if (cur?.pendingSwitch) {
+            const done = accountPoolStore.completeAdd(id);
+            activeKey = done?.key || done?.pool?.activeKey || cur.activeKey || null;
+          } else {
+            activeKey = cur?.activeKey || null;
+          }
+        } catch {}
+      }
+      notify("accounts/changed", {agentId: id, activeKey, t: Date.now()});
     }
     notify("agents/authEvent", {agentId: id, line: code === 0 ? "登录授权已完成" : `登录进程已结束（退出码 ${code}）`, url: null, done: true, ok: code === 0});
   });
@@ -1018,35 +1115,39 @@ async function queryAuthStatus(agentId) {
     }
     return {agentId, loggedIn, authMethod, email, subscriptionType, orgName, raw: raw.slice(0, 600)};
   }
-  if (agentId === "antigravity") {
-    const agySettingsPath = path.join(HOME, ".gemini", "antigravity-cli", "settings.json");
+  if (isAgyEngine(agentId)) {
+    const agentHome = homeForAgent(agentId);
+    const agySettingsPath = path.join(agentHome, ".gemini", "antigravity-cli", "settings.json");
     const agySettings = await fs.readFile(agySettingsPath, "utf8").then(JSON.parse).catch(() => ({}));
+    const liveCred = inspectLiveAgentCredential("antigravity", agentHome);
     const oauthFiles = [
-      path.join(HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-      path.join(HOME, ".gemini", "antigravity", "oauth_creds.json"),
-      path.join(HOME, ".gemini", "oauth_creds.json"),
-      path.join(HOME, ".config", "antigravity", "auth.json"),
-      path.join(HOME, ".gemini", "antigravity-cli", "auth.json"),
+      path.join(agentHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      path.join(agentHome, ".gemini", "jetski-standalone-oauth-token"),
+      path.join(agentHome, ".gemini", "antigravity", "oauth_creds.json"),
+      path.join(agentHome, ".gemini", "oauth_creds.json"),
+      path.join(agentHome, ".config", "antigravity", "auth.json"),
+      path.join(agentHome, ".gemini", "antigravity-cli", "auth.json"),
     ];
-    let hasOauthFile = false;
-    let email = agySettings?.email || agySettings?.account?.email || null;
-    for (const f of oauthFiles) {
-      const st = await fs.stat(f).catch(() => null);
-      if (!st || !st.isFile() || st.size === 0) continue;
-      hasOauthFile = true;
-      const raw = await fs.readFile(f, "utf8").catch(() => "");
-      try {
-        const data = JSON.parse(raw);
-        email = email || data?.email || data?.account_email || data?.user?.email || null;
-      } catch {
-        const mail = raw.match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/);
-        if (mail) email = email || mail[0];
+    let hasOauthFile = Boolean(liveCred.exists);
+    let email = liveCred.email || agySettings?.email || agySettings?.account?.email || null;
+    if (!hasOauthFile || !email) {
+      for (const f of oauthFiles) {
+        const st = await fs.stat(f).catch(() => null);
+        if (!st || !st.isFile() || st.size === 0) continue;
+        hasOauthFile = true;
+        const raw = await fs.readFile(f, "utf8").catch(() => "");
+        try {
+          const data = JSON.parse(raw);
+          email = email || data?.id_token_email || data?.email || data?.account_email || data?.user?.email || null;
+        } catch {
+          const mail = raw.match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/);
+          if (mail) email = email || mail[0];
+        }
+        if (email) break;
       }
-      break;
     }
-    // 也扫描 ~/.gemini/antigravity/ 与 ~/.gemini/antigravity-cli/ 下任意非空 oauth/token/cred/auth 文件（含无后缀文件）
     if (!hasOauthFile) {
-      for (const dir of [path.join(HOME, ".gemini", "antigravity-cli"), path.join(HOME, ".gemini", "antigravity")]) {
+      for (const dir of [path.join(agentHome, ".gemini", "antigravity-cli"), path.join(agentHome, ".gemini", "antigravity")]) {
         const names = await fs.readdir(dir).catch(() => []);
         for (const n of names) {
           if (!/oauth|token|cred|auth/i.test(n)) continue;
@@ -1059,18 +1160,25 @@ async function queryAuthStatus(agentId) {
         if (hasOauthFile) break;
       }
     }
+    const cleanEmail = email && String(email).trim().toLowerCase() !== "null" ? String(email).trim() : null;
+    const rawLiveMode = String(liveCred.authMode || "").trim().toLowerCase();
+    const mappedLiveMode = rawLiveMode === "consumer" ? "oauth-personal"
+      : (rawLiveMode === "enterprise" || rawLiveMode === "business") ? "oauth-business"
+      : (rawLiveMode && rawLiveMode !== "none" ? rawLiveMode : "oauth-personal");
     const hasApiKey = Boolean(env.GEMINI_API_KEY || env.GOOGLE_API_KEY);
     const hasGateway = Boolean(env.AGY_LLM_GATEWAY_URL);
-    const authMethod = hasGateway ? "llm-gateway" : hasOauthFile ? "oauth-personal" : hasApiKey ? "gemini-api-key" : (agySettings?.selectedAuthType || "none");
+    const authMethod = hasGateway ? "llm-gateway" : hasOauthFile ? mappedLiveMode : hasApiKey ? "gemini-api-key" : (agySettings?.selectedAuthType || "none");
     const loggedIn = hasOauthFile || hasApiKey || hasGateway;
     return {
       agentId,
       loggedIn,
       authMethod,
-      email,
+      email: cleanEmail,
       hasOauthFile,
       hasApiKey,
       hasGateway,
+      tokenExpiresAt: liveCred.tokenExpiresAt || null,
+      tokenExpired: Boolean(liveCred.tokenExpired),
       selectedAuthType: agySettings?.selectedAuthType || null,
     };
   }
@@ -1086,24 +1194,28 @@ async function logoutAuth(agentId) {
     await fs.rm(path.join(HOME, ".claude", ".credentials.json"), {force: true}).catch(() => {});
     return {ok: true};
   }
-  if (agentId === "antigravity") {
-    stopDriver("antigravity");
+  if (isAgyEngine(agentId)) {
+    const agentHome = homeForAgent(agentId);
+    stopDriver(agentId);
     const targets = [
-      path.join(HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-      path.join(HOME, ".gemini", "antigravity", "oauth_creds.json"),
-      path.join(HOME, ".gemini", "oauth_creds.json"),
-      path.join(HOME, ".gemini", "antigravity-cli", "auth.json"),
-      path.join(HOME, ".config", "antigravity", "auth.json"),
+      path.join(agentHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      path.join(agentHome, ".gemini", "jetski-standalone-oauth-token"),
+      path.join(agentHome, ".config", "antigravity", "credential-user-scope"),
+      path.join(agentHome, ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"),
+      path.join(agentHome, ".gemini", "antigravity", "oauth_creds.json"),
+      path.join(agentHome, ".gemini", "oauth_creds.json"),
+      path.join(agentHome, ".gemini", "antigravity-cli", "auth.json"),
+      path.join(agentHome, ".config", "antigravity", "auth.json"),
     ];
     for (const f of targets) await fs.rm(f, {force: true}).catch(() => {});
-    const settingsPath = path.join(HOME, ".gemini", "antigravity-cli", "settings.json");
+    const settingsPath = path.join(agentHome, ".gemini", "antigravity-cli", "settings.json");
     const cur = await fs.readFile(settingsPath, "utf8").then(JSON.parse).catch(() => null);
     if (cur && typeof cur === "object") {
       delete cur.selectedAuthType;
       await fs.writeFile(settingsPath, JSON.stringify(cur, null, 2) + "\n", {mode: 0o600}).catch(() => {});
     }
-    invalidateAgyQuotaCache({clearLsEndpoints: true});
-    notify("accounts/changed", {agentId: "antigravity", activeKey: null, t: Date.now()});
+    if (agentId === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
+    notify("accounts/changed", {agentId, activeKey: null, t: Date.now()});
     return {ok: true};
   }
   return {ok: true};
@@ -1130,7 +1242,8 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   const userEnv = await envSsh.loadEffectiveUserEnv(cwd, process.env.PATH || "").catch(() => ({}));
   const effectiveKey = extraApiKey ?? sessionApiKeys.get(key) ?? null;
   const effectiveKeyHash = effectiveKey ? createHash("sha256").update(String(effectiveKey)).digest("hex").slice(0, 16) : "";
-  const forceHttp1 = id === "antigravity" && !providerInfo?.id && (launchOverrides?.forceHttp1 !== false || sessionForceHttp1.get(key) === true);
+  const isAgy = isAgyEngine(manifest);
+  const forceHttp1 = isAgy && !providerInfo?.id && (launchOverrides?.forceHttp1 !== false || sessionForceHttp1.get(key) === true);
   let activeAgyRemote = null;
   if (id === "antigravity" && !providerInfo?.id) {
       const explicitId = typeof launchOverrides?.remoteEndpointId === "string" ? launchOverrides.remoteEndpointId.trim() : "";
@@ -1154,7 +1267,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     ...(launchOverrides || {}),
     ...(forceHttp1 ? {forceHttp1: true} : {}),
     ...(activeAgyRemote ? {remoteEndpointId: activeAgyRemote.id} : {}),
-    ...(id === "antigravity" && process.env.SOLBRAID_AGY_PERSISTENT_STREAM_JSON !== "0" && launchOverrides?.persistentStreamJson !== false
+    ...(isAgy && process.env.SOLBRAID_AGY_PERSISTENT_STREAM_JSON !== "0" && launchOverrides?.persistentStreamJson !== false
       ? {persistentStreamJson: true}
       : {}),
   };
@@ -1179,8 +1292,12 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   }
   let effectiveManifest = manifest;
   let agyLogFile = null;
-  const useAgyStreamJson = id === "antigravity" && (launchOpts.transport === "stream-json" || Boolean(providerInfo?.id));
-  if (id === "antigravity" && !useAgyStreamJson) {
+  const isAgyClone = id !== "antigravity" && (manifest?.baseEngineId === "antigravity" || id.startsWith("ag_"));
+  const isAgyFamily = id === "antigravity" || isAgyClone;
+  const profilePaths = isAgyClone ? profileMgr.resolveProfilePaths(id, {baseHome: HOME}) : null;
+  const agyGeminiDir = profilePaths ? profilePaths.geminiDir : path.join(HOME, ".gemini");
+  const useAgyStreamJson = isAgyFamily && (launchOpts.transport === "stream-json" || Boolean(providerInfo?.id));
+  if (isAgyFamily && !useAgyStreamJson) {
     if (!providerInfo?.id) {
       if (isHiddenRouterEnabled()) {
         await agyHiddenRouter.ensureStarted().catch(() => null);
@@ -1189,21 +1306,21 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       }
     }
     const baseArgs = Array.isArray(manifest?.launch?.args) ? [...manifest.launch.args] : ["acp"];
-    const logDir = path.join(HOME, ".gemini", "antigravity-cli", "log");
+    const logDir = path.join(agyGeminiDir, "antigravity-cli", "log");
     await fs.mkdir(logDir, {recursive: true}).catch(() => {});
     void pruneAgyLogs(logDir, 20);
     const safeSid = String(sessionId || "sess").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 16);
     agyLogFile = path.join(logDir, `solbraid-acp-${safeSid}-${Date.now()}.log`);
     if (!baseArgs.includes("--disable-telemetry")) baseArgs.push("--disable-telemetry");
-    if (!baseArgs.includes("--gemini-dir")) baseArgs.push("--gemini-dir", path.join(HOME, ".gemini"));
+    if (!baseArgs.includes("--gemini-dir")) baseArgs.push("--gemini-dir", agyGeminiDir);
     if (!baseArgs.includes("--log-file")) baseArgs.push("--log-file", agyLogFile);
     if (launchOpts.bypassPermissions === true) baseArgs.push("--dangerously-skip-permissions");
     if (launchOpts.sandbox === true) baseArgs.push("--sandbox");
     if (typeof launchOpts.agentName === "string" && launchOpts.agentName.trim()) {
       baseArgs.push("--agent", launchOpts.agentName.trim());
     }
-    if (activeAgyRemote) {
-      const remoteExtraArgs = baseArgs.filter(a => a !== "acp" && a !== "--log-file" && a !== agyLogFile && a !== "--gemini-dir" && a !== path.join(HOME, ".gemini"));
+    if (activeAgyRemote && !isAgyClone) {
+      const remoteExtraArgs = baseArgs.filter(a => a !== "acp" && a !== "--log-file" && a !== agyLogFile && a !== "--gemini-dir" && a !== agyGeminiDir);
       const remoteSpec = buildAntigravityRemoteSpawnSpec(activeAgyRemote, {transport: "acp", extraArgs: remoteExtraArgs});
       agyLogFile = null;
       effectiveManifest = {
@@ -1627,15 +1744,18 @@ async function prepareNativeCli(cwd, options) {
   const {agentId, sessionId, model} = options;
   sessionFile(agentId, sessionId);
   const userEnv = await envSsh.loadEffectiveUserEnv(cwd, process.env.PATH || "");
-  if (agentId === "antigravity") {
+  if (isAgyEngine(agentId)) {
     const record = await loadStoredSession(agentId, sessionId);
     if (!record?.remoteSessionId) throw new Error("请先发送一条消息，待 Antigravity 保存会话后再打开原生 CLI");
     if ((options.provider?.id || null) !== (record.providerId || null)) throw new Error("会话配置已更新，请重新打开");
     const env = baseEnv(requireManifest(agentId), options.provider, networkConfig, userEnv, options.apiKey, sessionId);
-    const {args, effectiveModel} = agyConversationArgs(record, options.provider);
+    const mergedRecord = Array.isArray(options.additionalDirectories) && options.additionalDirectories.length
+      ? {...record, additionalDirectories: [...new Set([...(record.additionalDirectories || []), ...options.additionalDirectories])]}
+      : record;
+    const {args, effectiveModel} = agyConversationArgs(mergedRecord, options.provider);
     if (options.provider?.id && !effectiveModel) throw new Error("请填写目标服务商的模型 ID");
     // 与 stream-json 驱动写入同一会话的 settings 文件，原生终端按相同的自定义模型键解析 --model。
-    const settingsFile = options.provider?.id ? await writeAgyCustomSettings(options.provider, effectiveModel, sessionId) : null;
+    const settingsFile = options.provider?.id ? await writeAgyCustomSettings(options.provider, effectiveModel, sessionId, env.HOME || HOME) : null;
     const modelOptions = agyModelOptions(env, record.effort, Boolean(options.provider?.id));
     return {argv: [antigravityInstallation.binary, ...(settingsFile ? ["--settings", settingsFile] : []), ...args, ...modelOptions.args],
       env: modelOptions.env};
@@ -1979,7 +2099,9 @@ function validateAndResolveDelegateRequest(req, {allowUntokenized = false} = {})
   const targetAgent = rawTarget === "inherit" || rawTarget === "self" ? "" : rawTarget;
   const description = typeof req.description === "string" && req.description.trim() ? req.description.trim().slice(0, 120) : undefined;
   const model = typeof req.model === "string" && req.model.trim() ? req.model.trim().slice(0, 120) : undefined;
-  const effort = typeof req.effort === "string" && req.effort.trim() ? req.effort.trim().toLowerCase().slice(0, 16) : undefined;
+  const effort = typeof req.effort === "string" && req.effort.trim() ? req.effort.trim().slice(0, 48) : undefined;
+  const rawTier = typeof req.serviceTier === "string" ? req.serviceTier : (typeof req.service_tier === "string" ? req.service_tier : "");
+  const serviceTier = rawTier.trim() ? rawTier.trim().slice(0, 48) : undefined;
   const resumeSessionId = typeof req.resumeSessionId === "string" && req.resumeSessionId.trim() ? req.resumeSessionId.trim().slice(0, 128) : undefined;
   return {
     ctx,
@@ -1993,6 +2115,7 @@ function validateAndResolveDelegateRequest(req, {allowUntokenized = false} = {})
       ...(description ? {description} : {}),
       ...(model ? {model} : {}),
       ...(effort ? {effort} : {}),
+      ...(serviceTier ? {serviceTier} : {}),
       ...(resumeSessionId ? {resumeSessionId} : {}),
     },
   };
@@ -2012,6 +2135,7 @@ function startDelegationJob(req, options = {}) {
     description: delegateParams.description || "",
     model: delegateParams.model || "",
     effort: delegateParams.effort || "",
+    serviceTier: delegateParams.serviceTier || "",
     resumeSessionId: delegateParams.resumeSessionId || "",
     status: "running",
     startedAt: Date.now(),
@@ -2139,6 +2263,35 @@ async function handleUnifiedDelegateAction(action, params = {}) {
   throw new Error(`未知委派控制动作：${action}`);
 }
 
+async function handleUnifiedSessionControl(action, params = {}) {
+  if (action === "sessionList") {
+    return await listCrossEngineSessions({
+      home: HOME,
+      engine: params.engine || params.agent || "",
+      query: params.query || "",
+      limit: params.limit,
+      liveHubSessions: sessions,
+    });
+  }
+  if (action === "sessionRead") {
+    return await readCrossEngineSession({
+      home: HOME,
+      ref: params.ref || params.link || params.sessionLink || "",
+      engine: params.engine || params.agent || "",
+      sessionId: params.sessionId || params.id || "",
+      tail: params.tail,
+      offset: params.offset,
+      limit: params.limit,
+      maxChars: params.maxChars ?? params.max_chars,
+      includeTools: params.includeTools === true || params.include_tools === true,
+      includeThoughts: params.includeThoughts === true || params.include_thoughts === true,
+      query: params.query || "",
+      liveHubSessions: sessions,
+    });
+  }
+  throw new Error(`未知会话控制动作：${action}`);
+}
+
 function ensureHubDelegateServer() {
   if (hubDelegateServer && hubDelegateSockPath) return Promise.resolve(hubDelegateSockPath);
   if (!hubDelegateOpening) hubDelegateOpening = startHubDelegateServer().finally(() => { hubDelegateOpening = null; });
@@ -2218,8 +2371,8 @@ async function mcpServersForSession(agentId, sessionId, cwd, allowDelegation) {
   try {
     let managed = await extSync.loadMcpServersForAcp(agentId, cwd);
     // Antigravity 已自动读取 ~/.gemini/config/mcp_config.json，去除全局重复项避免每次会话重复预热同名 stdio MCP 进程
-    if (agentId === "antigravity" && Array.isArray(managed) && managed.length) {
-      const agyMcpPath = path.join(HOME, ".gemini", "config", "mcp_config.json");
+    if (isAgyEngine(agentId) && Array.isArray(managed) && managed.length) {
+      const agyMcpPath = path.join(geminiDirForAgent(agentId), "config", "mcp_config.json");
       const rawCfg = await fs.readFile(agyMcpPath, "utf8").then(JSON.parse).catch(() => null);
       const globalNames = rawCfg?.mcpServers && typeof rawCfg.mcpServers === "object" ? Object.keys(rawCfg.mcpServers) : [];
       managed = filterDuplicateAcpMcpServers(managed, globalNames);
@@ -2264,7 +2417,7 @@ function missingNativeConversation(message) {
 async function attachAcpSession(driver, record, options = {}) {
   await driver.start();
   if (driver._attachedSessionId === record.remoteSessionId && record.remoteSessionId) {
-    if (record.agentId !== "antigravity" || driver._modelCatalogLoaded !== false) return;
+    if (!isAgyEngine(record.agentId) || driver._modelCatalogLoaded !== false) return;
   }
   const servers = await mcpServersForSession(record.agentId, record.id, record.cwd, record.allowDelegation === true);
   const extraDirs = Array.isArray(record.additionalDirectories) ? record.additionalDirectories : [];
@@ -2317,7 +2470,7 @@ async function attachAcpSession(driver, record, options = {}) {
   // 但后端 loadCodeAssist/fetchAvailableModels 因 EPERM 失败导致内存模型表为空，继续发 prompt 必然触发
   // "failed to construct executor: unknown model key MODEL_PLACEHOLDER_...: model not found"。
   // 此处直接拦截并交由上层等待网络恢复后干净重建。
-  if (record.agentId === "antigravity" && options.requireModelCatalog !== false && !hasModelCatalog) {
+  if (isAgyEngine(record.agentId) && options.requireModelCatalog !== false && !hasModelCatalog) {
     const err = new Error("Antigravity 模型目录初始化失败（后台网络受限，模型配置未加载）");
     err.code = "ACP_MODEL_CATALOG_UNAVAILABLE";
     err.retryable = true;
@@ -2325,7 +2478,7 @@ async function attachAcpSession(driver, record, options = {}) {
     throw err;
   }
   if (loadedModelCount > 0) {
-    if (record.agentId === "antigravity") {
+    if (isAgyEngine(record.agentId)) {
       cachedAgyRawModels = meta.models.availableModels;
       record.availableModels = groupAgyModelsList(meta.models.availableModels);
     } else {
@@ -2344,7 +2497,7 @@ async function attachAcpSession(driver, record, options = {}) {
   let activeRemoteModel = remoteModel;
   let modelSwitchedToTarget = false;
   if (record.model) {
-    const concrete = record.agentId === "antigravity"
+    const concrete = isAgyEngine(record.agentId)
       ? resolveAgyConcreteModel(record.model, record.effort, null, record.availableModels)
       : record.model;
     const targetModel = concrete || record.model;
@@ -2356,7 +2509,7 @@ async function attachAcpSession(driver, record, options = {}) {
       if (setOk) {
         activeRemoteModel = targetModel;
         modelSwitchedToTarget = true;
-        if (record.agentId === "antigravity") {
+        if (isAgyEngine(record.agentId)) {
           const targetSplit = splitAgyModelEffort(targetModel);
           record.configOptions = updateConfigOptionValues(record.configOptions, {
             model: targetSplit.baseId || record.model,
@@ -2366,7 +2519,7 @@ async function attachAcpSession(driver, record, options = {}) {
           record.configOptions = updateConfigOptionValues(record.configOptions, {model: targetModel});
         }
       } else if (typeof driver.setConfigOption === "function") {
-        const fallbackVal = record.agentId === "antigravity"
+        const fallbackVal = isAgyEngine(record.agentId)
           ? (splitAgyModelEffort(targetModel).baseId || record.model)
           : targetModel;
         const cfgRes = await driver.setConfigOption(record.remoteSessionId, "model", fallbackVal).catch(() => null);
@@ -2427,7 +2580,7 @@ function updateConfigOptionValues(configOptions, patch) {
 }
 
 function agyConcreteModelCoversEffort(agentId, concreteModel, desiredEffort) {
-  if (agentId !== "antigravity" || !concreteModel || !desiredEffort) return false;
+  if (!isAgyEngine(agentId) || !concreteModel || !desiredEffort) return false;
   const {effort} = splitAgyModelEffort(concreteModel);
   return Boolean(effort) && effort === String(desiredEffort).trim().toLowerCase();
 }
@@ -2511,9 +2664,9 @@ function resolveAgyConcreteModel(modelId, effort, knownModels = null, fallbackGr
 }
 
 /** 为每个自定义服务商会话生成独立隔离 settings 文件，消除多并发会话竞争同一文件，且不污染用户 settings.json。 */
-async function writeAgyCustomSettings(providerInfo, model, sessionId = "default") {
+async function writeAgyCustomSettings(providerInfo, model, sessionId = "default", targetHome = HOME) {
   if (!providerInfo?.id) return null;
-  const dir = path.join(HOME, ".gemini", "antigravity-cli", "solbraid-sessions");
+  const dir = path.join(targetHome || HOME, ".gemini", "antigravity-cli", "solbraid-sessions");
   await fs.mkdir(dir, {recursive: true, mode: 0o700});
   const safeSid = String(sessionId || "default").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "default";
   const settingsPath = path.join(dir, `settings-${safeSid}.json`);
@@ -2538,7 +2691,9 @@ function inferModelContextWindow(model, isCustomProvider = false) {
   if (m.includes("[1m]") || m.includes("1m-context")) return 1_000_000;
   if (m.startsWith("gemini") || m.includes("gemini-")) return 1_048_576;
   if (m.startsWith("gpt-4.1")) return 1_047_576;
-  if (m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.includes("codex")) return 272_000;
+  if (m.startsWith("gpt-6.2-sol") || m.startsWith("gpt-6.1-sol") || m.startsWith("gpt-6.1-terra")) return 500_000;
+  if (m.startsWith("gpt-daybreak-red")) return 372_000;
+  if (m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.includes("codex") || m.startsWith("gpt-daybreak")) return 272_000;
   if (m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) return 200_000;
   if (m.startsWith("claude") || m.includes("claude-")) return 200_000;
   if (m.includes("qwen3") || m.includes("qwen-3")) return 262_144;
@@ -2591,7 +2746,7 @@ function stepContextTokensOf(u, exclusiveByDefault = false) {
  * stream-json 与原生终端共用的会话参数。推理强度（agyModelOptions）与自定义模型注册
  * （writeAgyCustomSettings 生成 --settings）由调用方处理，两条路径因此保持同一模型、档位与服务商配置。
  */
-function agyConversationArgs({model, effort, mode, remoteSessionId, availableModels, launchOpts = {}}, provider) {
+function agyConversationArgs({model, effort, mode, remoteSessionId, availableModels, additionalDirectories = [], launchOpts = {}}, provider) {
   const effectiveModel = provider?.id ? (model || provider.model) : resolveAgyConcreteModel(model, effort, null, availableModels);
   const args = [];
   if (effectiveModel) args.push("--model", effectiveModel);
@@ -2599,11 +2754,18 @@ function agyConversationArgs({model, effort, mode, remoteSessionId, availableMod
   else if (["accept-edits", "auto", "plan"].includes(mode)) args.push("--mode", mode);
   if (launchOpts?.sandbox) args.push("--sandbox");
   if (launchOpts?.agentName) args.push("--agent", launchOpts.agentName);
+  const dirs = Array.isArray(additionalDirectories) && additionalDirectories.length
+    ? additionalDirectories
+    : (Array.isArray(launchOpts?.additionalDirectories) ? launchOpts.additionalDirectories : []);
+  for (const rawDir of dirs.slice(0, 16)) {
+    const clean = typeof rawDir === "string" ? rawDir.trim() : "";
+    if (clean && path.isAbsolute(clean)) args.push("--add-dir", clean);
+  }
   if (remoteSessionId) args.push("--conversation", remoteSessionId);
   return {args, effectiveModel};
 }
 
-const AGY_CLI_ONLY_SLASH_RE = /^\/(?:help|model|models|usage|agents|skills|hooks|plugins|permissions|effort)\b/i;
+const AGY_CLI_ONLY_SLASH_RE = /^\/(?:help|model|models|usage|credits|changelog|config|btw|agents|skills|hooks|plugins|permissions|effort)\b/i;
 
 /** Antigravity 自定义服务商通过官方网关环境变量配置，stream-json 支持双向长驻管道（--input-format stream-json）与单轮回退。 */
 class AgyStreamJsonDriver {
@@ -2650,9 +2812,23 @@ class AgyStreamJsonDriver {
     }
   }
 
-  async _promptPersistent(sessionId, text, {cwd, model, effort, mode, remoteSessionId, availableModels, allowDelegation, timeoutMs, generation, sessionArgs, effectiveModel, settingsFile, modelOptions, env}) {
+  async _promptPersistent(sessionId, text, {cwd, model, effort, mode, remoteSessionId, availableModels, additionalDirectories = [], allowDelegation, timeoutMs, generation, sessionArgs, effectiveModel, settingsFile, modelOptions, env}) {
     const targetCwd = cwd || this.cwd || path.join(HOME, "workspace");
-    const pKey = JSON.stringify([targetCwd, effectiveModel || "", effort || "", mode || "", Boolean(allowDelegation), settingsFile || ""]);
+    const extraDirs = Array.isArray(additionalDirectories) && additionalDirectories.length
+      ? [...additionalDirectories].sort()
+      : (Array.isArray(this.launchOpts?.additionalDirectories) ? [...this.launchOpts.additionalDirectories].sort() : []);
+    const pKey = JSON.stringify([
+      targetCwd,
+      effectiveModel || "",
+      effort || "",
+      mode || "",
+      Boolean(allowDelegation),
+      settingsFile || "",
+      Boolean(this.launchOpts?.sandbox),
+      Boolean(this.launchOpts?.bypassPermissions),
+      this.launchOpts?.agentName || "",
+      extraDirs,
+    ]);
     const canReuse = Boolean(this.persistent
       && !this.persistent.busy
       && this.persistent.key === pKey
@@ -2763,11 +2939,13 @@ class AgyStreamJsonDriver {
       let lastProgressAt = Date.now();
       let timedOutError = null;
       let stalledError = null;
+      let errorGraceTimer = null;
 
       const finish = (ok, val) => {
         if (settled) return;
         settled = true;
         if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (errorGraceTimer) clearTimeout(errorGraceTimer);
         clearInterval(stallTimer);
         state.currentTurn = null;
         state.busy = false;
@@ -2810,6 +2988,15 @@ class AgyStreamJsonDriver {
           if (obj.event === "error" || (obj.event !== "result" && (obj.result?.is_error || obj.result?.error))) {
             const detail = obj.error || obj.result?.error || obj.result?.response || obj.message;
             cliError = typeof detail === "string" ? detail : String(detail?.message || "Antigravity 请求失败");
+            if (!errorGraceTimer) {
+              errorGraceTimer = setTimeout(() => {
+                if (!settled) {
+                  this._killPersistent();
+                  finish(false, new Error(cliError || "Antigravity 请求失败"));
+                }
+              }, 2500);
+              errorGraceTimer.unref?.();
+            }
             return;
           }
           if (obj.event === "step_update" && obj.step_update) {
@@ -2953,12 +3140,12 @@ class AgyStreamJsonDriver {
     });
   }
 
-  async prompt(sessionId, text, {cwd, model, effort, mode, remoteSessionId, availableModels, allowDelegation = false, timeoutMs = 0} = {}) {
+  async prompt(sessionId, text, {cwd, model, effort, mode, remoteSessionId, availableModels, additionalDirectories = [], allowDelegation = false, timeoutMs = 0} = {}) {
     const generation = this.cancelGeneration;
     this.lastActivity = Date.now();
     const {args: sessionArgs, effectiveModel} = agyConversationArgs(
-      {model, effort, mode, remoteSessionId, availableModels, launchOpts: this.launchOpts}, this.providerInfo);
-    const settingsFile = this.providerInfo?.id ? await writeAgyCustomSettings(this.providerInfo, effectiveModel, sessionId) : null;
+      {model, effort, mode, remoteSessionId, availableModels, additionalDirectories, launchOpts: this.launchOpts}, this.providerInfo);
+    const settingsFile = this.providerInfo?.id ? await writeAgyCustomSettings(this.providerInfo, effectiveModel, sessionId, this.env?.HOME || HOME) : null;
     if (settingsFile) this.settingsFiles.add(settingsFile);
     const modelOptions = agyModelOptions(this.env, effort, Boolean(this.providerInfo?.id));
     const env = modelOptions.env;
@@ -2984,7 +3171,7 @@ class AgyStreamJsonDriver {
     if (!this.persistentDisabled && !AGY_CLI_ONLY_SLASH_RE.test(String(text || "").trim())) {
       try {
         return await this._promptPersistent(sessionId, text, {
-          cwd, model, effort, mode, remoteSessionId, availableModels, allowDelegation, timeoutMs,
+          cwd, model, effort, mode, remoteSessionId, availableModels, additionalDirectories, allowDelegation, timeoutMs,
           generation, sessionArgs, effectiveModel, settingsFile, modelOptions, env,
         });
       } catch (err) {
@@ -3429,12 +3616,13 @@ function extractHubPlanTitle(markdown, fallbackPath = "") {
   return base ? base.slice(0, 40) : "执行计划";
 }
 
-function getBrainDirsForSession(remoteSessionId) {
+function getBrainDirsForSession(remoteSessionId, agentId = "antigravity") {
   const sid = String(remoteSessionId || "").trim();
   if (!sid || !/^[a-zA-Z0-9._-]{4,120}$/.test(sid)) return [];
+  const gDir = geminiDirForAgent(agentId);
   return [
-    path.join(HOME, ".gemini", "antigravity-cli", "brain", sid),
-    path.join(HOME, ".gemini", "antigravity", "brain", sid),
+    path.join(gDir, "antigravity-cli", "brain", sid),
+    path.join(gDir, "antigravity", "brain", sid),
   ];
 }
 
@@ -3462,25 +3650,26 @@ function inferBrainArtifactMeta(fileName, content, companionMeta = null) {
   };
 }
 
-async function snapshotBrainArtifacts(remoteSessionId) {
+async function snapshotBrainArtifacts(remoteSessionId, agentId = "antigravity") {
   const mtimes = new Map();
-  for (const dir of getBrainDirsForSession(remoteSessionId)) {
+  for (const dir of getBrainDirsForSession(remoteSessionId, agentId)) {
     const entries = await fs.readdir(dir, {withFileTypes: true}).catch(() => []);
     for (const ent of entries) {
       if (!ent.isFile() || ent.name.startsWith(".") || BRAIN_IGNORE_FILE_RE.test(ent.name)) continue;
       if (!BRAIN_MD_EXT_RE.test(ent.name)) continue;
       const fullPath = path.join(dir, ent.name);
       const st = await fs.stat(fullPath).catch(() => null);
-      if (st) mtimes.set(fullPath, st.mtimeMs);
+      const metaSt = await fs.stat(`${fullPath}.metadata.json`).catch(() => null);
+      if (st) mtimes.set(fullPath, Math.max(st.mtimeMs, metaSt?.mtimeMs || 0));
     }
   }
   return mtimes;
 }
 
-async function collectSessionBrainPlans(remoteSessionId, baselineMtimes = null) {
+async function collectSessionBrainPlans(remoteSessionId, baselineMtimes = null, agentId = "antigravity") {
   const results = [];
   const seen = new Set();
-  for (const dir of getBrainDirsForSession(remoteSessionId)) {
+  for (const dir of getBrainDirsForSession(remoteSessionId, agentId)) {
     const entries = await fs.readdir(dir, {withFileTypes: true}).catch(() => []);
     for (const ent of entries) {
       if (!ent.isFile() || ent.name.startsWith(".") || BRAIN_IGNORE_FILE_RE.test(ent.name)) continue;
@@ -3490,10 +3679,12 @@ async function collectSessionBrainPlans(remoteSessionId, baselineMtimes = null) 
       seen.add(fullPath);
       const st = await fs.stat(fullPath).catch(() => null);
       if (!st || st.size === 0 || st.size > 262_144) continue;
-      if (baselineMtimes && st.mtimeMs <= (baselineMtimes.get(fullPath) || 0)) continue;
+      const metaSt = await fs.stat(`${fullPath}.metadata.json`).catch(() => null);
+      const effectiveMtime = Math.max(st.mtimeMs, metaSt?.mtimeMs || 0);
+      if (baselineMtimes && effectiveMtime <= (baselineMtimes.get(fullPath) || 0)) continue;
       const content = await fs.readFile(fullPath, "utf8").catch(() => "");
       if (!content.trim()) continue;
-      if (baselineMtimes) baselineMtimes.set(fullPath, st.mtimeMs);
+      if (baselineMtimes) baselineMtimes.set(fullPath, effectiveMtime);
       let companionMeta = null;
       const metaRaw = await fs.readFile(`${fullPath}.metadata.json`, "utf8").catch(() => "");
       if (metaRaw) {
@@ -3508,7 +3699,7 @@ async function collectSessionBrainPlans(remoteSessionId, baselineMtimes = null) 
         requestFeedback: meta.requestFeedback,
         summary: meta.summary,
         artifactType: meta.artifactType,
-        updatedAt: st.mtimeMs,
+        updatedAt: effectiveMtime,
       });
     }
   }
@@ -3704,6 +3895,16 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
     turn.toolMap.set(tid, rec);
     turn.timelineOrder.push({type: "tool", ref: rec});
   }
+}
+
+function isSyntheticHubContinuation(text) {
+  const s = String(text || "").trim();
+  return s.startsWith("上一轮请求因网络波动中断，请直接从中断处继续完成上一条用户请求") ||
+    s.startsWith("上一轮请求在流式传输或生成大工具调用时连接中断");
+}
+
+function isVisibleHubUserMessage(msg) {
+  return msg?.role === "user" && !isSyntheticHubContinuation(msg?.text);
 }
 
 function buildContextBridgedPrompt(record, text, userMsgId) {
@@ -4078,6 +4279,7 @@ async function dispatchRequest(method, params = {}) {
           onHostStatus: () => askClient("selfBuild/hostStatus", {}),
           onHostRollbackRequest: () => askClient("selfBuild/requestRollback", {}),
           onDelegate: (action, actionParams = {}) => handleUnifiedDelegateAction(action, actionParams),
+          onSessionControl: (action, actionParams = {}) => handleUnifiedSessionControl(action, actionParams),
           onHealth: async () => ({
             runningDelegations: [...delegationJobs.values()].filter(j => j.status === "running").length,
             activeDrivers: drivers.size,
@@ -4102,9 +4304,10 @@ async function dispatchRequest(method, params = {}) {
     case "agentConfig/write": return await agentConfigStore.write(params);
     case "agentConfig/restore": return await agentConfigStore.write(params, true);
     case "agentConfig/reload": {
-      if (params.agentId !== "antigravity") throw new Error("请使用原生引擎重载入口");
-      if ([...activeTurns.keys()].some(key => key.startsWith("antigravity:"))) throw new Error("Antigravity 正在执行任务，请结束本轮后重新加载");
-      stopDriver("antigravity");
+      if (!isAgyEngine(params.agentId)) throw new Error("请使用原生引擎重载入口");
+      const targetId = String(params.agentId);
+      if ([...activeTurns.keys()].some(key => key.startsWith(`${targetId}:`))) throw new Error("Antigravity 正在执行任务，请结束本轮后重新加载");
+      stopDriver(targetId);
       return {ok: true};
     }
     case "hub/configure": {
@@ -4115,12 +4318,13 @@ async function dispatchRequest(method, params = {}) {
         await updateNetworkConfig(params.network);
       }
       if (Array.isArray(params.manifests)) {
-        if (params.manifests.some(manifest => manifest?.id !== "antigravity")) throw new Error("仅支持内置的 Antigravity");
+        const isAllowedAgy = m => m?.id === "antigravity" || m?.baseEngineId === "antigravity" || /^ag_[a-z0-9_-]+$/i.test(String(m?.id || ""));
+        if (params.manifests.some(manifest => !isAllowedAgy(manifest))) throw new Error("仅支持内置 Antigravity 及其隔离克隆分身");
         manifests.clear();
         for (const m of params.manifests) {
           manifests.set(m.id, {...m, protocol: "acp", preinstalled: true,
             install: {...m.install, strategy: "builtin", binaryPath: antigravityInstallation.binary},
-            launch: {...m.launch, command: antigravityInstallation.binary, args: ["acp"],
+            launch: {...m.launch, command: antigravityInstallation.binary, args: Array.isArray(m.launch?.args) && m.launch.args.length ? m.launch.args : ["acp"],
               authLoginCommand: "'" + antigravityInstallation.binary.replace(/'/g, "'\\''") + "' acp --login"}});
         }
       }
@@ -4274,6 +4478,8 @@ async function dispatchRequest(method, params = {}) {
             driverName: s.driverName || resolved?.name || null,
             driverAvailable: Boolean(resolved),
             id: s.id,
+            sessionLink: buildSessionLink(s.agentId, s.id),
+            shortLink: buildShortSessionLink(s.agentId, s.id),
             remoteSessionId: s.remoteSessionId || null,
             archived: Boolean(s.archived),
             title: sessionTitle(s),
@@ -4284,6 +4490,8 @@ async function dispatchRequest(method, params = {}) {
             mode: s.mode || null,
             providerId: s.providerId || null,
             allowDelegation: s.allowDelegation !== false,
+            parentSessionId: s.parentSessionId || null,
+            parentKind: s.parentKind || null,
             running: activeTurns.has(`${s.agentId}:${s.id}`),
           };
         }),
@@ -4307,7 +4515,8 @@ async function dispatchRequest(method, params = {}) {
       const key = `${m.id}:${id}`;
       const requestedMode = typeof params.mode === "string" && params.mode.trim() ? params.mode.trim() : null;
       const requestedEffort = typeof params.effort === "string" && params.effort.trim() ? params.effort.trim() : null;
-      const parsedParamModel = (m.id === "antigravity" && !params.provider?.id && params.model) ? splitAgyModelEffort(params.model) : null;
+      const isAgyM = isAgyEngine(m);
+      const parsedParamModel = (isAgyM && !params.provider?.id && params.model) ? splitAgyModelEffort(params.model) : null;
       const explicitEffort = requestedEffort || parsedParamModel?.effort || null;
       const launchOpts = {
         bypassPermissions: requestedMode === "bypass" || params.bypassPermissions === true,
@@ -4315,7 +4524,7 @@ async function dispatchRequest(method, params = {}) {
         agentName: typeof params.agentName === "string" ? params.agentName.trim() : "",
         transport: typeof params.transport === "string" ? params.transport.trim() : "acp",
       };
-      const useAgyStreamJson = m.id === "antigravity" && (launchOpts.transport === "stream-json" || Boolean(params.provider?.id));
+      const useAgyStreamJson = isAgyM && (launchOpts.transport === "stream-json" || Boolean(params.provider?.id));
       if (typeof params.apiKey === "string" && params.apiKey.trim()) sessionApiKeys.set(key, params.apiKey.trim());
       try {
         if (m.protocol === "acp" && !useAgyStreamJson) {
@@ -4331,14 +4540,14 @@ async function dispatchRequest(method, params = {}) {
             : 0;
           drv._modelCatalogLoaded = createdModelCount > 0 || createdModelCfgCount > 0;
           if (createdModelCount > 0) {
-            if (m.id === "antigravity") {
+            if (isAgyM) {
               const merged = mergeHiddenModelsIntoRawList(created.models.availableModels);
               cachedAgyRawModels = merged;
               availableModels = groupAgyModelsList(merged);
             } else {
               availableModels = created.models.availableModels;
             }
-          } else if (m.id === "antigravity" && isHiddenRouterEnabled()) {
+          } else if (isAgyM && isHiddenRouterEnabled()) {
             const merged = mergeHiddenModelsIntoRawList(cachedAgyRawModels);
             cachedAgyRawModels = merged;
             availableModels = groupAgyModelsList(merged);
@@ -4350,7 +4559,7 @@ async function dispatchRequest(method, params = {}) {
           let remoteCurrentEffort = Array.isArray(configOptions)
             ? (configOptions.find(opt => opt?.id === "thought_level")?.currentValue || null)
             : null;
-          if (m.id === "antigravity" && rawCurrentModel) {
+          if (isAgyM && rawCurrentModel) {
             const split = splitAgyModelEffort(rawCurrentModel);
             currentModel = split.baseId;
             if (!remoteCurrentEffort && split.effort) remoteCurrentEffort = split.effort;
@@ -4363,13 +4572,13 @@ async function dispatchRequest(method, params = {}) {
           let activeRemoteModel = rawCurrentModel;
           let modelAppliedEffort = false;
           if (params.model) {
-            const concrete = m.id === "antigravity" ? resolveAgyConcreteModel(params.model, desiredEffort, null, availableModels) : params.model;
+            const concrete = isAgyM ? resolveAgyConcreteModel(params.model, desiredEffort, null, availableModels) : params.model;
             const targetModel = concrete || params.model;
             if (targetModel !== activeRemoteModel) {
               const setOk = await drv.setModel(remoteSessionId, targetModel).then(() => true, () => false);
               if (setOk) {
                 activeRemoteModel = targetModel;
-                if (m.id === "antigravity") {
+                if (isAgyM) {
                   const targetSplit = splitAgyModelEffort(targetModel);
                   configOptions = updateConfigOptionValues(configOptions, {
                     model: targetSplit.baseId || parsedParamModel.baseId,
@@ -4380,7 +4589,7 @@ async function dispatchRequest(method, params = {}) {
                   configOptions = updateConfigOptionValues(configOptions, {model: targetModel});
                 }
               } else {
-                const fallbackVal = m.id === "antigravity"
+                const fallbackVal = isAgyM
                   ? (splitAgyModelEffort(targetModel).baseId || parsedParamModel.baseId)
                   : targetModel;
                 const cfgRes = await drv.setConfigOption(remoteSessionId, "model", fallbackVal).catch(() => null);
@@ -4393,7 +4602,7 @@ async function dispatchRequest(method, params = {}) {
                 }
               }
             }
-            currentModel = m.id === "antigravity" ? parsedParamModel.baseId : params.model;
+            currentModel = isAgyM ? (parsedParamModel?.baseId || params.model) : params.model;
           }
           if (requestedMode && requestedMode !== "bypass" && requestedMode !== currentMode) {
             const modeOk = await drv.setMode(remoteSessionId, requestedMode).then(() => true, () => false);
@@ -4411,7 +4620,7 @@ async function dispatchRequest(method, params = {}) {
             else if (cfgRes) configOptions = updateConfigOptionValues(configOptions, {thought_level: desiredEffort});
           }
           // 若新建会话时因断网导致 Antigravity 未拉取到模型目录，立即回收该 0 模型进程，避免首条消息触发 unknown model key
-          if (m.id === "antigravity" && !params.provider?.id && !drv._modelCatalogLoaded) {
+          if (isAgyM && !params.provider?.id && !drv._modelCatalogLoaded) {
             stopSessionDriver(key);
           }
         } else if (m.protocol === "plugin-driver") {
@@ -4431,7 +4640,7 @@ async function dispatchRequest(method, params = {}) {
           driverName: m.name || m.id,
           id,
           remoteSessionId,
-          title: m.id === "antigravity" ? null : "新会话",
+          title: isAgyM ? null : "新会话",
           preview: "",
           cwd,
           updatedAt: Date.now(),
@@ -4466,18 +4675,18 @@ async function dispatchRequest(method, params = {}) {
       const record = await loadStoredSession(agentId, params.sessionId);
       if (!record) throw new Error("会话不存在");
       const page = params.turnLimit == null ? null : historyWindow(record.messages, params.cursor, params.turnLimit,
-        msg => msg.role === "user", msg => msg.id);
+        msg => isVisibleHubUserMessage(msg), msg => msg.id);
       const messages = page ? record.messages.slice(page.start, page.end) : record.messages;
       if (params.cursor != null && page) return historyResponse(owner, {session: {messages}, nextCursor: page.nextCursor});
       let brainPlans = [];
       let telemetrySummary = null;
-      if (agentId === "antigravity" && (record.remoteSessionId || record.id)) {
+      if (isAgyEngine(agentId) && (record.remoteSessionId || record.id)) {
         const reconciled = await reconcileSessionTelemetryToLedger({
-          agentId: "antigravity",
+          agentId,
           sessionId: record.id,
           remoteSessionId: record.remoteSessionId || record.id,
           localRecord: record,
-          home: HOME,
+          home: homeForAgent(agentId),
           recordUsageEvent: usageLedger.recordUsageEvent,
         }).catch(() => null);
         if (reconciled?.telemetry) {
@@ -4519,11 +4728,11 @@ async function dispatchRequest(method, params = {}) {
           };
         }
       }
-      if (agentId === "antigravity" && record.remoteSessionId) {
+      if (isAgyEngine(agentId) && record.remoteSessionId) {
         const existingPaths = new Set(
           (record.messages || []).filter(msg => msg.role === "plan" && msg.filePath).map(msg => msg.filePath),
         );
-        const found = await collectSessionBrainPlans(record.remoteSessionId).catch(() => []);
+        const found = await collectSessionBrainPlans(record.remoteSessionId, null, agentId).catch(() => []);
         brainPlans = found.filter(p => !existingPaths.has(p.path));
       }
       const result = {
@@ -4539,7 +4748,7 @@ async function dispatchRequest(method, params = {}) {
         },
       };
       if (record.firstPromptPreview) refreshNativeTitle(record, m);
-      return page ? historyResponse(owner, {...result, nextCursor: page.nextCursor}) : result;
+      return historyResponse(owner, page ? {...result, nextCursor: page.nextCursor} : result);
     }
 
     case "sessions/prompt": {
@@ -4557,20 +4766,21 @@ async function dispatchRequest(method, params = {}) {
       const sessKey = `${m.id}:${record.id}`;
       if (typeof params.apiKey === "string" && params.apiKey.trim()) sessionApiKeys.set(sessKey, params.apiKey.trim());
       let drv = null;
-      const promptLaunchOpts = images.length && m.id === "antigravity" && !params.provider?.id
+      const isAgyPrompt = isAgyEngine(m);
+      const promptLaunchOpts = images.length && isAgyPrompt && !params.provider?.id
         ? {...record.launchOpts, transport: "acp"} : record.launchOpts;
-      let isAgyStreamJson = m.id === "antigravity" && (promptLaunchOpts?.transport === "stream-json" || Boolean(params.provider?.id));
+      let isAgyStreamJson = isAgyPrompt && (promptLaunchOpts?.transport === "stream-json" || Boolean(params.provider?.id));
       const now = Date.now();
       const userMsgId = (typeof params.clientMessageId === "string" && params.clientMessageId.trim())
         ? params.clientMessageId.trim().slice(0, 128)
         : `user-${now}`;
-      const savedImages = await persistSessionImages(SESSIONS_ROOT, images);
+      const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
       record.messages.push({id: userMsgId, role: "user", text, imageCount: savedImages.length, images: savedImages, ts: now});
       // Antigravity 由原生会话生成标题，这里只保留首条消息预览；其它 Agent 仍用首行作为临时标题。
-      const firstPreview = m.id === "antigravity" && !record.firstPromptPreview && !record.title;
+      const firstPreview = isAgyPrompt && !record.firstPromptPreview && !record.title;
       if (firstPreview) {
         record.firstPromptPreview = text.trim().split(/\r?\n/)[0].slice(0, 80) || "[图片]";
-      } else if (m.id !== "antigravity" && record.title === "新会话" && text.trim()) {
+      } else if (!isAgyPrompt && record.title === "新会话" && text.trim()) {
         record.title = text.trim().split(/\r?\n/)[0].slice(0, 60);
       }
       record.preview = text.trim().slice(0, 120);
@@ -4578,8 +4788,8 @@ async function dispatchRequest(method, params = {}) {
       await saveSession(record);
       if (firstPreview) notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "session-title", title: sessionTitle(record)});
       const key = `${m.id}:${record.id}`;
-      const brainBaseline = m.id === "antigravity" && record.remoteSessionId
-        ? await snapshotBrainArtifacts(record.remoteSessionId).catch(() => new Map())
+      const brainBaseline = isAgyPrompt && record.remoteSessionId
+        ? await snapshotBrainArtifacts(record.remoteSessionId, m.id).catch(() => new Map())
         : null;
       const isAsync = params.async === true;
       const turnId = `turn-${randomUUID()}`;
@@ -4632,17 +4842,17 @@ async function dispatchRequest(method, params = {}) {
       };
       if (!params.provider?.id) {
         const provisionalPrefix = `live:${m.id}:${record.id}:${turnId}:`;
-        if (m.id === "antigravity") {
+        if (isAgyPrompt) {
           turn.syncAgyDbUsageLive = () => {
             if (!record.remoteSessionId || deletedSessions.has(key)) return Promise.resolve();
             turn.liveUsageQueue = turn.liveUsageQueue.then(async () => {
               if (!record.remoteSessionId || deletedSessions.has(key)) return;
               const rec = await reconcileSessionTelemetryToLedger({
-                agentId: "antigravity",
+                agentId: m.id,
                 sessionId: record.id,
                 remoteSessionId: record.remoteSessionId,
                 localRecord: record,
-                home: HOME,
+                home: homeForAgent(m.id),
                 replacesPrefix: turn.liveProvisionalPrefix || "",
                 recordUsageEvent: usageLedger.recordUsageEvent,
               }).catch(() => null);
@@ -4663,13 +4873,13 @@ async function dispatchRequest(method, params = {}) {
         turn.recordStepLive = (stepObj, stepIdx) => {
           turn.liveUsageQueue = turn.liveUsageQueue.then(async () => {
             if (deletedSessions.has(key)) return;
-            if (m.id === "antigravity" && record.remoteSessionId) {
+            if (isAgyPrompt && record.remoteSessionId) {
               const tryDb = async () => reconcileSessionTelemetryToLedger({
-                agentId: "antigravity",
+                agentId: m.id,
                 sessionId: record.id,
                 remoteSessionId: record.remoteSessionId,
                 localRecord: record,
-                home: HOME,
+                home: homeForAgent(m.id),
                 replacesPrefix: turn.liveProvisionalPrefix || "",
                 recordUsageEvent: usageLedger.recordUsageEvent,
               }).catch(() => null);
@@ -4700,7 +4910,7 @@ async function dispatchRequest(method, params = {}) {
               t: stepObj.endedAt || Date.now(),
               agent: m.id,
               providerId: `official_${m.id}`,
-              providerName: m.id === "antigravity" ? "Google 官方" : `${m.name} 官方`,
+              providerName: isAgyPrompt ? "Google 官方" : `${m.name} 官方`,
               model: record.model || m.id,
               in: estIn,
               out: estOut,
@@ -4723,13 +4933,13 @@ async function dispatchRequest(method, params = {}) {
           return turn.liveUsageQueue;
         };
       }
-      if (m.id === "antigravity") {
+      if (isAgyPrompt) {
         turn.scanBrainArtifacts = async () => {
           if (turn._scanningBrain || !record.remoteSessionId) return;
           turn._scanningBrain = true;
           try {
             if (!turn.brainBaseline) turn.brainBaseline = new Map();
-            const fresh = await collectSessionBrainPlans(record.remoteSessionId, turn.brainBaseline);
+            const fresh = await collectSessionBrainPlans(record.remoteSessionId, turn.brainBaseline, m.id);
             for (const plan of fresh) {
               const checklist = plan.artifactType === "task" ? parsePlanChecklist(plan.markdown) : null;
               if (checklist !== null) {
@@ -4789,6 +4999,11 @@ async function dispatchRequest(method, params = {}) {
             if (consumedContextBridge) {
               promptTextForDriver = buildContextBridgedPrompt(record, text, userMsgId);
               record.pendingContextBridge = false;
+            }
+            const linkedSessions = extractSessionLinks(text);
+            if (linkedSessions.length) {
+              const linkHint = linkedSessions.map(l => `\`solbraid session read "${l.shortLink || l.sessionLink}"\``).join("、");
+              promptTextForDriver = `${promptTextForDriver}\n\n[Solbraid 跨会话读取提示：用户引用了其他会话链接，可直接运行 ${linkHint} 读取对应会话上下文（支持 --tail N / --offset N --limit N / --query 关键词 / --include-tools）。]`;
             }
             const beforeHook = await pluginKernel.runBeforePromptHooks({
               agentId: m.id,
@@ -4890,9 +5105,9 @@ async function dispatchRequest(method, params = {}) {
                     }
                     if (m.protocol === "acp" && !isAgyStreamJson && drv) {
                       const prevRemoteId = record.remoteSessionId;
-                      await attachAcpSession(drv, record, {requireModelCatalog: m.id === "antigravity" && !params.provider?.id});
-                      if (m.id === "antigravity" && record.remoteSessionId && (!turn.brainBaseline || record.remoteSessionId !== prevRemoteId)) {
-                        turn.brainBaseline = await snapshotBrainArtifacts(record.remoteSessionId).catch(() => new Map());
+                      await attachAcpSession(drv, record, {requireModelCatalog: isAgyPrompt && !params.provider?.id});
+                      if (isAgyPrompt && record.remoteSessionId && (!turn.brainBaseline || record.remoteSessionId !== prevRemoteId)) {
+                        turn.brainBaseline = await snapshotBrainArtifacts(record.remoteSessionId, m.id).catch(() => new Map());
                       }
                       if (record.remoteSessionId && record.remoteSessionId !== prevRemoteId) {
                         await saveSession(record).catch(() => {});
@@ -4928,7 +5143,7 @@ async function dispatchRequest(method, params = {}) {
                     lastAttemptRemoteId = record.remoteSessionId;
                     if (turn.cancelled) { stopReason = "cancelled"; break; }
                     turn.serverAccepted = false;
-                    logMonitor = (!isAgyStreamJson && m.id === "antigravity" && drv?._agyLogFile)
+                    logMonitor = (!isAgyStreamJson && isAgyPrompt && drv?._agyLogFile)
                       ? startAgyLogMonitor(drv._agyLogFile, info => {
                         if (turn.cancelled) return;
                         const reasonLabel = formatAcpNetworkReason(info.reason);
@@ -4970,7 +5185,9 @@ async function dispatchRequest(method, params = {}) {
                       : {stop() {}};
                     if (isAgyStreamJson) {
                       const args = {cwd: record.cwd, model: record.model, effort: record.effort, mode: record.mode,
-                        remoteSessionId: record.remoteSessionId, availableModels: record.availableModels, allowDelegation:record.allowDelegation === true};
+                        remoteSessionId: record.remoteSessionId, availableModels: record.availableModels,
+                        allowDelegation: record.allowDelegation === true,
+                        additionalDirectories: Array.isArray(record.additionalDirectories) ? record.additionalDirectories : []};
                       const sessionImages = includeImages ? savedImages : [];
                       let res;
                       try {
@@ -5044,7 +5261,7 @@ async function dispatchRequest(method, params = {}) {
                       throw attemptErr;
                     }
                     // 若官方 Antigravity 遭遇 HTTP/2 / unexpected EOF 流中断，切至 HTTP/1.1 兼容模式（GODEBUG=http2client=0）避开 VPN/NAT 长连接断流
-                    const switchToHttp1 = m.id === "antigravity" && !params.provider?.id && !sessionForceHttp1.get(key) && isHttp2OrStreamEofError(attemptErr);
+                    const switchToHttp1 = isAgyPrompt && !params.provider?.id && !sessionForceHttp1.get(key) && isHttp2OrStreamEofError(attemptErr);
                     if (switchToHttp1) {
                       sessionForceHttp1.set(key, true);
                       if (sessionForceHttp1.size > 128) sessionForceHttp1.delete(sessionForceHttp1.keys().next().value);
@@ -5055,7 +5272,7 @@ async function dispatchRequest(method, params = {}) {
                       void usageLedger.recordUsageEvent({
                         agent: m.id,
                         providerId: `official_${m.id}`,
-                        providerName: m.id === "antigravity" ? "Google 官方" : `${m.name} 官方`,
+                        providerName: isAgyPrompt ? "Google 官方" : `${m.name} 官方`,
                         model: record.model || m.id,
                         ms: retryFailMs,
                         status: 502,
@@ -5078,7 +5295,7 @@ async function dispatchRequest(method, params = {}) {
                     );
                     lastAttemptWasStreamEof = isHttp2OrStreamEofError(attemptErr);
                     rollbackUncommittedTurnStep(turn);
-                    const needsNetworkWait = m.id === "antigravity" && !params.provider?.id && isSocketPermissionOrNetworkBlocked(attemptErr);
+                    const needsNetworkWait = isAgyPrompt && !params.provider?.id && isSocketPermissionOrNetworkBlocked(attemptErr);
                     const delayMs = switchToHttp1 ? 1200 : computeRetryDelayMs(attempt);
                     const reasonLabel = formatAcpNetworkReason(attemptErr.message);
                     const delaySec = Math.max(1, Math.round(delayMs / 1000));
@@ -5199,11 +5416,10 @@ async function dispatchRequest(method, params = {}) {
           if (effectiveWindow > 0) record.lastContextWindow = effectiveWindow;
           const effectiveContextUsed = turn.usageEnd ?? driverContextUsage?.used ?? null;
           const isCompactCommand = text.trim().toLowerCase().startsWith("/compact");
-          // Antigravity 在自定义服务商或 Stream-JSON 模式下达到 85% 真实上下文窗口时自动触发 /compact，防止后续请求超窗；
-          // 官方 agy acp 已有内置上下文管理，且 ACP session/prompt 会把 "/compact" 当普通文本处理，故仅限 Stream-JSON/自定义服务商。
+          // Antigravity 1.5.15+ 在 ACP 与 Stream-JSON/自定义服务商下均原生支持前导 /compact，上下文占用达到 85% 自动触发压缩。
           if (
-            m.id === "antigravity" &&
-            (isAgyStreamJson || Boolean(params.provider?.id)) &&
+            isAgyPrompt &&
+            (isAgyStreamJson || m.protocol === "acp" || Boolean(params.provider?.id)) &&
             stopReason === "end_turn" &&
             !isCompactCommand &&
             effectiveContextUsed !== null &&
@@ -5361,7 +5577,7 @@ async function dispatchRequest(method, params = {}) {
           const rawTotal = exactUsage?.total_tokens ?? exactUsage?.totalTokens ?? exactUsage?.totalTokenCount ?? 0;
           // Antigravity (agy) 返回的 inputTokens 为未命中缓存的增量输入，需合并 cacheRead + cacheWrite 为统一总输入口径。
           const inTok = hasExactUsage
-            ? resolveNormalizedTotalInput(rawInTok, outTok, cacheRead, cacheWrite, rawTotal, m.id === "antigravity", reasoning)
+            ? resolveNormalizedTotalInput(rawInTok, outTok, cacheRead, cacheWrite, rawTotal, isAgyPrompt, reasoning)
             : Math.max(rawInTok, cacheRead + cacheWrite);
           const normalizedUsage = {
             inputTokens: inTok,
@@ -5376,13 +5592,13 @@ async function dispatchRequest(method, params = {}) {
             await turn.liveUsageQueue?.catch(() => {});
             const isTurnCancelled = Boolean(turn.cancelled || stopReason === "cancelled");
             let dbReconciledCount = 0;
-            if (m.id === "antigravity" && record.remoteSessionId) {
+            if (isAgyPrompt && record.remoteSessionId) {
               const reconciled = await reconcileSessionTelemetryToLedger({
-                agentId: "antigravity",
+                agentId: m.id,
                 sessionId: record.id,
                 remoteSessionId: record.remoteSessionId,
                 localRecord: record,
-                home: HOME,
+                home: homeForAgent(m.id),
                 replacesPrefix: turn.liveProvisionalPrefix || "",
                 recordUsageEvent: usageLedger.recordUsageEvent,
               }).catch(() => null);
@@ -5424,7 +5640,7 @@ async function dispatchRequest(method, params = {}) {
                   t: row.t,
                   agent: m.id,
                   providerId: `official_${m.id}`,
-                  providerName: m.id === "antigravity" ? "Google 官方" : `${m.name} 官方`,
+                  providerName: isAgyPrompt ? "Google 官方" : `${m.name} 官方`,
                   model: record.model || m.id,
                   in: row.in,
                   out: row.out,
@@ -5504,7 +5720,7 @@ async function dispatchRequest(method, params = {}) {
                   t: st.endedAt || Date.now(),
                   agent: m.id,
                   providerId: `official_${m.id}`,
-                  providerName: m.id === "antigravity" ? "Google 官方" : `${m.name} 官方`,
+                  providerName: isAgyPrompt ? "Google 官方" : `${m.name} 官方`,
                   model: record.model || m.id,
                   in: estInStep,
                   out: estOutStep,
@@ -5528,7 +5744,7 @@ async function dispatchRequest(method, params = {}) {
             void usageLedger.recordUsageEvent({
               agent: m.id,
               providerId: `official_${m.id}`,
-              providerName: m.id === "antigravity" ? "Google 官方" : `${m.name} 官方`,
+              providerName: isAgyPrompt ? "Google 官方" : `${m.name} 官方`,
               model: record.model || m.id,
               ms: Math.max(1, Date.now() - (turn.stepStartedAt || turnStartMs)),
               status: isCancelledErr ? 499 : 500,
@@ -5590,27 +5806,89 @@ async function dispatchRequest(method, params = {}) {
       const record = await loadStoredSession(agentId, params.sessionId);
       if (!record) throw new Error("会话不存在");
       const key = `${agentId}:${record.id}`;
-      if (activeTurns.has(key)) throw new Error("当前会话正在运行任务，请先停止后再编辑重发");
+      let activeTurn = activeTurns.get(key);
+      if (activeTurn?.cancelled) {
+        const deadline = Date.now() + 1500;
+        while (activeTurns.get(key) === activeTurn && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 25));
+        }
+        activeTurn = activeTurns.get(key);
+      }
+      if (activeTurn) throw new Error("当前会话正在运行任务，请先停止后再编辑重发");
       const targetId = typeof params.messageId === "string" && params.messageId.trim() ? params.messageId.trim() : null;
       const userTurnIndex = Number.isInteger(params.userTurnIndex) && params.userTurnIndex >= 0 ? params.userTurnIndex : -1;
-      if (!targetId && userTurnIndex < 0) throw new Error("缺少待回退的用户消息标识");
+      const userTurnIndexFromTail = Number.isInteger(params.userTurnIndexFromTail) && params.userTurnIndexFromTail >= 0
+        ? params.userTurnIndexFromTail : -1;
+      const beforeText = typeof params.beforeText === "string" ? params.beforeText.trim() : "";
+      const allowLocalFallback = params.allowLocalFallback === true;
+      const inputCursor = typeof params.cursor === "string" && params.cursor.includes(":") ? params.cursor : null;
+      if (!targetId && userTurnIndex < 0 && userTurnIndexFromTail < 0) {
+        throw new Error("缺少待回退的用户消息标识");
+      }
       const msgs = Array.isArray(record.messages) ? record.messages : [];
+      const visibleUserIndices = [];
+      for (let i = 0; i < msgs.length; i++) {
+        if (isVisibleHubUserMessage(msgs[i])) visibleUserIndices.push(i);
+      }
       let idx = targetId ? msgs.findIndex(msg => msg?.role === "user" && msg?.id === targetId) : -1;
+      let localOnlyUnpersisted = false;
       if (idx < 0 && userTurnIndex >= 0) {
-        let seen = 0;
-        for (let i = 0; i < msgs.length; i++) {
-          if (msgs[i]?.role === "user") {
-            if (seen === userTurnIndex) {
-              if (!targetId || !msgs[i].id) idx = i;
-              break;
-            }
-            seen++;
-          }
+        if (userTurnIndex >= visibleUserIndices.length) {
+          localOnlyUnpersisted = true;
+        } else {
+          const cand = visibleUserIndices[userTurnIndex];
+          const candText = String(msgs[cand]?.text || "").trim();
+          if (!beforeText || candText === beforeText) idx = cand;
         }
+      }
+      if (idx < 0 && !localOnlyUnpersisted && userTurnIndexFromTail >= 0) {
+        if (visibleUserIndices.length === 0) {
+          if (allowLocalFallback) localOnlyUnpersisted = true;
+        } else if (userTurnIndexFromTail < visibleUserIndices.length) {
+          const cand = visibleUserIndices[visibleUserIndices.length - 1 - userTurnIndexFromTail];
+          const candText = String(msgs[cand]?.text || "").trim();
+          if (!beforeText || candText === beforeText) {
+            idx = cand;
+          } else if (userTurnIndexFromTail === 0 && allowLocalFallback) {
+            localOnlyUnpersisted = true;
+          }
+        } else if (allowLocalFallback) {
+          localOnlyUnpersisted = true;
+        }
+      }
+      if (idx < 0 && !localOnlyUnpersisted && msgs.length === 0 && allowLocalFallback) {
+        localOnlyUnpersisted = true;
+      }
+      if (localOnlyUnpersisted) {
+        return {
+          ok: true,
+          mode: "local",
+          retainedCount: msgs.length,
+          hasContextBridge: Boolean(record.pendingContextBridge),
+          remappedCursor: inputCursor,
+        };
       }
       if (idx < 0) throw new Error("未找到待回退的消息，请重新打开会话");
       record.messages = msgs.slice(0, idx);
-      stopSessionDriver(key);
+      const manifest = resolveManifestOrNull(agentId);
+      const existingDrv = drivers.get(key);
+      const prevRemoteId = record.remoteSessionId;
+      for (const waiter of pendingClientReqs.values()) {
+        if (`${waiter.params.agentId}:${waiter.params.sessionId}` === key) waiter.reject(new Error("会话已回退"));
+      }
+      if (existingDrv && !existingDrv.closed && manifest?.protocol === "acp" && !(existingDrv instanceof AgyStreamJsonDriver)) {
+        // 复用已启动并完成鉴权的热 ACP 进程，仅解除旧远端会话绑定并在后台关闭旧远端会话，避免下次重试/编辑重发重新冷启动 3-6 秒。
+        existingDrv._attachedSessionId = null;
+        existingDrv.lastActivity = Date.now();
+        if (prevRemoteId && typeof existingDrv.closeSession === "function") {
+          void existingDrv.closeSession(prevRemoteId).catch(() => {});
+        }
+      } else if (existingDrv && !existingDrv.closed && existingDrv instanceof AgyStreamJsonDriver) {
+        existingDrv._killPersistent();
+        existingDrv.lastActivity = Date.now();
+      } else {
+        stopSessionDriver(key);
+      }
       record.remoteSessionId = null;
       record.plan = [];
       record.planExplanation = null;
@@ -5621,14 +5899,26 @@ async function dispatchRequest(method, params = {}) {
       record.preview = lastTextMsg ? lastTextMsg.text.trim().slice(0, 120) : "";
       if (record.messages.length === 0) {
         record.firstPromptPreview = null;
-        if (agentId !== "antigravity") record.title = "新会话";
+        if (!isAgyEngine(agentId)) record.title = "新会话";
+      }
+      let remappedCursor = null;
+      if (inputCursor) {
+        const sep = inputCursor.indexOf(":");
+        const endIdx = sep > 0 ? Number(inputCursor.slice(0, sep)) : -1;
+        const expectedId = sep > 0 ? inputCursor.slice(sep + 1) : "";
+        if (Number.isSafeInteger(endIdx) && endIdx >= 1 && endIdx < record.messages.length &&
+            String(record.messages[endIdx]?.id ?? "") === expectedId) {
+          remappedCursor = inputCursor;
+        }
       }
       record.updatedAt = Date.now();
       await saveSession(record);
       return {
         ok: true,
+        mode: "reverted",
         retainedCount: (record.messages || []).length,
         hasContextBridge: Boolean(record.pendingContextBridge),
+        remappedCursor,
       };
     }
 
@@ -5672,15 +5962,16 @@ async function dispatchRequest(method, params = {}) {
       await fs.rm(path.join(indexDir, params.sessionId + ".json"), {force:true}).catch(error => console.error("清理会话摘要失败", error.code));
       await fs.rmdir(indexDir).catch(error => { if (!["ENOTEMPTY","ENOENT","EEXIST"].includes(error.code)) console.error("清理摘要目录失败", error.code); });
       sessions.delete(key);
-      if (agentId === "antigravity") {
+      if (isAgyEngine(agentId)) {
+        const agentHome = homeForAgent(agentId);
         const safeSid = String(params.sessionId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
         if (safeSid) {
-          await fs.rm(path.join(HOME, ".gemini", "antigravity-cli", "solbraid-sessions", `settings-${safeSid}.json`), {force: true}).catch(() => {});
+          await fs.rm(path.join(agentHome, ".gemini", "antigravity-cli", "solbraid-sessions", `settings-${safeSid}.json`), {force: true}).catch(() => {});
         }
         const remoteId = String(existingRec?.remoteSessionId || "").trim();
         if (/^[a-zA-Z0-9_-]{8,128}$/.test(remoteId)) {
           execFileAsync(antigravityInstallation.binary, ["conversations", "clean", "--yes", remoteId], {
-            env: baseEnv(manifests.get("antigravity") || null, null),
+            env: baseEnv(manifests.get(agentId) || manifests.get("antigravity") || null, null),
             timeout: 10_000,
             maxBuffer: 64 * 1024,
           }).catch(() => {});
@@ -5719,21 +6010,43 @@ async function dispatchRequest(method, params = {}) {
       const hasHistory = clonedMsgs.some(m => (m?.role === "user" || m?.role === "agent") && typeof m.text === "string" && m.text.trim());
       const firstUser = clonedMsgs.find(message => message.role === "user");
       const firstPromptPreview = firstUser?.text?.trim().split(/\r?\n/)[0].slice(0, 80) || (firstUser?.imageCount ? "[图片]" : "");
-      const defaultTitle = agentId === "antigravity" ? null : `${source.title || "会话"}（分支）`.slice(0, 120);
+      const baseSourceTitle = sessionTitle(source).replace(/（分支）$/, "").trim();
+      const defaultTitle = baseSourceTitle && baseSourceTitle !== "新会话"
+        ? `${baseSourceTitle}（分支）`.slice(0, 120)
+        : "分支会话";
       let nativeForkRemoteId = null;
       let nativeForkMeta = null;
       const manifest = manifests.get(agentId);
+      const isAgyFork = isAgyEngine(manifest || agentId);
+      const sourceUsesStreamJson = isAgyFork && source.launchOpts?.transport === "stream-json";
       if (!hasTruncation && manifest?.protocol === "acp" && source.remoteSessionId && !source.providerId) {
         const forkKey = `${agentId}:${newId}`;
         try {
-          const drv = await getDriver(manifest, source.cwd || path.join(HOME, "workspace"), null, newId, null, source.launchOpts || null);
+          // 即使是 Antigravity Headless (stream-json) 会话，底层会话存储与 ACP 互通，统一借 ACP 原生 session/fork 完整克隆历史
+          const forkLaunchOpts = sourceUsesStreamJson
+            ? {...(source.launchOpts || {}), transport: "acp"}
+            : (source.launchOpts || null);
+          const drv = await getDriver(manifest, source.cwd || path.join(HOME, "workspace"), null, newId, null, forkLaunchOpts);
           const servers = await mcpServersForSession(agentId, newId, source.cwd || path.join(HOME, "workspace"), source.allowDelegation === true);
           const extraDirs = Array.isArray(source.additionalDirectories) ? source.additionalDirectories : [];
-          const forked = await drv.forkSession(source.remoteSessionId, source.cwd || path.join(HOME, "workspace"), servers, extraDirs);
+          const forked = typeof drv.forkSession === "function"
+            ? await drv.forkSession(source.remoteSessionId, source.cwd || path.join(HOME, "workspace"), servers, extraDirs)
+            : null;
           if (forked?.sessionId) {
             nativeForkRemoteId = forked.sessionId;
             nativeForkMeta = forked;
-            drv._attachedSessionId = forked.sessionId;
+            const loadedModels = Array.isArray(forked?.models?.availableModels) ? forked.models.availableModels.length : 0;
+            const loadedCfgModels = Array.isArray(forked?.configOptions)
+              ? (forked.configOptions.find(opt => opt?.id === "model")?.options?.length || 0)
+              : 0;
+            const hasModelCatalog = loadedModels > 0 || loadedCfgModels > 0;
+            drv._modelCatalogLoaded = hasModelCatalog;
+            if (sourceUsesStreamJson || (isAgyFork && !hasModelCatalog)) {
+              stopSessionDriver(forkKey);
+            } else {
+              // 留空 _attachedSessionId，使分支首次发言由 attachAcpSession 统一校验/同步模型、模式与推理强度
+              drv._attachedSessionId = null;
+            }
           } else {
             stopSessionDriver(forkKey);
           }
@@ -5741,10 +6054,21 @@ async function dispatchRequest(method, params = {}) {
           stopSessionDriver(forkKey);
         }
       }
+      const forkedAvailableModels = Array.isArray(nativeForkMeta?.models?.availableModels) && nativeForkMeta.models.availableModels.length > 0
+        ? (isAgyFork ? groupAgyModelsList(nativeForkMeta.models.availableModels) : nativeForkMeta.models.availableModels)
+        : source.availableModels;
+      const forkedAvailableModes = Array.isArray(nativeForkMeta?.modes?.availableModes) && nativeForkMeta.modes.availableModes.length > 0
+        ? nativeForkMeta.modes.availableModes
+        : source.availableModes;
+      const forkedConfigOptions = Array.isArray(nativeForkMeta?.configOptions) && nativeForkMeta.configOptions.length > 0
+        ? nativeForkMeta.configOptions
+        : source.configOptions;
       const cloned = {
         ...source,
         id: newId,
         remoteSessionId: nativeForkRemoteId,
+        parentSessionId: source.id,
+        parentKind: "fork",
         archived: false,
         title: (typeof params.title === "string" && params.title.trim())
           ? params.title.trim().slice(0, 120)
@@ -5755,11 +6079,23 @@ async function dispatchRequest(method, params = {}) {
         messages: clonedMsgs,
         pendingContextBridge: nativeForkRemoteId ? false : hasHistory,
         additionalDirectories: Array.isArray(source.additionalDirectories) ? [...source.additionalDirectories] : [],
-        ...(Array.isArray(nativeForkMeta?.configOptions) ? {configOptions: nativeForkMeta.configOptions} : {}),
+        availableModels: forkedAvailableModels,
+        availableModes: forkedAvailableModes,
+        configOptions: forkedConfigOptions,
       };
       sessions.set(`${agentId}:${newId}`, cloned);
       await saveSession(cloned);
-      return {session: {...cloned, title: sessionTitle(cloned)}, nativeForked: Boolean(nativeForkRemoteId)};
+      const {messages: _omittedMessages, ...clonedMeta} = cloned;
+      return {
+        session: {
+          ...clonedMeta,
+          title: sessionTitle(cloned),
+          messageCount: clonedMsgs.length,
+          sessionLink: buildSessionLink(agentId, newId),
+          shortLink: buildShortSessionLink(agentId, newId),
+        },
+        nativeForked: Boolean(nativeForkRemoteId),
+      };
     }
 
     case "sessions/addDir": {
@@ -5832,7 +6168,8 @@ async function dispatchRequest(method, params = {}) {
     case "agy/changelog": {
       const bin = antigravityInstallation.binary;
       const env = baseEnv(manifests.get("antigravity") || null, null);
-      const {stdout, stderr} = await execFileAsync(bin, ["changelog"], {env, timeout: 20_000, maxBuffer: 512 * 1024}).catch(e => ({stdout: e.stdout || "", stderr: e.stderr || e.message}));
+      const {stdout, stderr} = await execFileAsync(bin, ["-p", "/changelog", "--output-format", "text"], {env, timeout: 20_000, maxBuffer: 512 * 1024})
+        .catch(e => ({stdout: e.stdout || "", stderr: e.stderr || e.message}));
       return {text: String(stdout || stderr || "").trim().slice(0, 64_000), version: antigravityInstallation.version};
     }
 
@@ -5892,6 +6229,9 @@ async function dispatchRequest(method, params = {}) {
       try {
         await drv.start();
         const result = await drv.authenticate(methodId);
+        const pool = accountPoolStore.reconcileAgent("antigravity");
+        invalidateAgyQuotaCache({clearLsEndpoints: true});
+        notify("accounts/changed", {agentId: "antigravity", activeKey: pool?.activeKey || null, t: Date.now()});
         return {ok: true, methodId, authMethods: drv.authMethods || [], result: result ?? {}};
       } finally {
         stopSessionDriver(probeKey);
@@ -5907,8 +6247,9 @@ async function dispatchRequest(method, params = {}) {
       const previousEffort = record.effort;
       const rawSelected = params.model || (m.protocol === "acp" ? record.defaultModel : null);
       if (m.protocol === "acp" && !rawSelected) throw new Error("此会话未记录默认模型，请选择具体模型");
-      const normalizedModel = m.id === "antigravity" && !record.providerId && rawSelected ? splitAgyModelEffort(rawSelected).baseId : rawSelected;
-      const concreteModel = m.id === "antigravity" && !record.providerId && normalizedModel
+      const isAgyM = isAgyEngine(m);
+      const normalizedModel = isAgyM && !record.providerId && rawSelected ? splitAgyModelEffort(rawSelected).baseId : rawSelected;
+      const concreteModel = isAgyM && !record.providerId && normalizedModel
         ? (resolveAgyConcreteModel(normalizedModel, record.effort, null, record.availableModels) || normalizedModel)
         : normalizedModel;
       let appliedLive = false;
@@ -5922,7 +6263,7 @@ async function dispatchRequest(method, params = {}) {
           } else if (setOk) {
             appliedLive = true;
           } else if (typeof drv.setConfigOption === "function") {
-            const fallbackVal = m.id === "antigravity" ? normalizedModel : concreteModel;
+            const fallbackVal = isAgyM ? normalizedModel : concreteModel;
             const cfgRes = await drv.setConfigOption(record.remoteSessionId, "model", fallbackVal).catch((err) => {
               if (err?.code === -32002) drv._attachedSessionId = null;
               return null;
@@ -5937,7 +6278,7 @@ async function dispatchRequest(method, params = {}) {
       record.model = normalizedModel;
       if (record.providerId && normalizedModel !== previousModel) record.effort = null;
       if (Array.isArray(record.configOptions) && record.configOptions.length && normalizedModel) {
-        const concreteSplit = m.id === "antigravity" && !record.providerId ? splitAgyModelEffort(concreteModel) : {baseId: normalizedModel, effort: null};
+        const concreteSplit = isAgyM && !record.providerId ? splitAgyModelEffort(concreteModel) : {baseId: normalizedModel, effort: null};
         record.configOptions = updateConfigOptionValues(record.configOptions, {
           model: concreteSplit.baseId || normalizedModel,
           ...(concreteSplit.effort ? {thought_level: concreteSplit.effort} : {}),
@@ -5961,7 +6302,7 @@ async function dispatchRequest(method, params = {}) {
       const wantBypass = nextMode === "bypass";
       const wasBypass = Boolean(record.launchOpts?.bypassPermissions);
       let appliedLive = false;
-      if (m.protocol === "acp" && m.id === "antigravity" && wantBypass !== wasBypass) {
+      if (m.protocol === "acp" && isAgyEngine(m) && wantBypass !== wasBypass) {
         record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: wantBypass};
         stopSessionDriver(`${m.id}:${record.id}`);
       } else if (m.protocol === "acp" && record.remoteSessionId && nextMode && !wantBypass) {
@@ -6031,7 +6372,8 @@ async function dispatchRequest(method, params = {}) {
             const thoughtAlreadyApplied = Boolean(res)
               && confirmedThought === value
               && (!confirmedModel || !expectedBaseModel || confirmedModel === expectedBaseModel);
-            if (m.id === "antigravity" && configId === "thought_level" && record.model && typeof drv.setModel === "function" && !thoughtAlreadyApplied) {
+            const isAgyCfg = isAgyEngine(m);
+            if (isAgyCfg && configId === "thought_level" && record.model && typeof drv.setModel === "function" && !thoughtAlreadyApplied) {
               const concrete = resolveAgyConcreteModel(record.model, value, null, record.availableModels);
               const setOk = concrete ? await drv.setModel(record.remoteSessionId, concrete).then(() => true, (err) => {
                 if (err?.code === -32002) drv._attachedSessionId = null;
@@ -6054,12 +6396,12 @@ async function dispatchRequest(method, params = {}) {
           if (appliedLive) delete record._pendingEffortSync;
           else {
             record._pendingEffortSync = true;
-            if (m.id === "antigravity" && record.model) record._pendingModelSync = true;
+            if (isAgyEngine(m) && record.model) record._pendingModelSync = true;
           }
         }
       }
       if (configId === "model") {
-        record.model = m.id === "antigravity" && !record.providerId ? (splitAgyModelEffort(value).baseId || value) : value;
+        record.model = isAgyEngine(m) && !record.providerId ? (splitAgyModelEffort(value).baseId || value) : value;
         if (m.protocol === "acp") {
           if (appliedLive) delete record._pendingModelSync;
           else record._pendingModelSync = true;
@@ -6105,15 +6447,16 @@ async function dispatchRequest(method, params = {}) {
       const agentId = String(params.agentId || "").trim().toLowerCase();
       const sessionId = String(params.sessionId || "").trim();
       if (!agentId || !sessionId) throw new Error("缺少 agentId 或 sessionId");
-      const localRecord = agentId === "antigravity"
-        ? await loadStoredSession("antigravity", sessionId).catch(() => null)
+      const isAgyTel = isAgyEngine(agentId);
+      const localRecord = isAgyTel
+        ? await loadStoredSession(agentId, sessionId).catch(() => null)
         : {id: sessionId, model: params.model || "", providerId: params.providerId || null};
       const reconciled = await reconcileSessionTelemetryToLedger({
         agentId,
         sessionId: localRecord?.id || sessionId,
         remoteSessionId: localRecord?.remoteSessionId || sessionId,
         localRecord,
-        home: HOME,
+        home: isAgyTel ? homeForAgent(agentId) : HOME,
         recordUsageEvent: params.reconcile !== false ? usageLedger.recordUsageEvent : null,
       }).catch(() => null);
       let telemetry = reconciled?.telemetry || null;
@@ -6151,6 +6494,7 @@ async function dispatchRequest(method, params = {}) {
     }
     case "accounts/prepareAdd": {
       const targetAgent = String(params.agentId || "").trim().toLowerCase();
+      stopDriver(targetAgent);
       const pool = accountPoolStore.prepareAdd(targetAgent, params);
       if (targetAgent === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
       notify("accounts/changed", {agentId: targetAgent, activeKey: pool.activeKey || null, t: Date.now()});
@@ -6160,14 +6504,35 @@ async function dispatchRequest(method, params = {}) {
       const targetAgent = String(params.agentId || "").trim().toLowerCase();
       const res = accountPoolStore.completeAdd(targetAgent, params);
       if (res?.ok) {
+        stopDriver(targetAgent);
         if (targetAgent === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
+        notify("accounts/changed", {agentId: targetAgent, activeKey: res.key || res.pool?.activeKey || null, t: Date.now()});
+      }
+      return res;
+    }
+    case "accounts/saveCurrent": {
+      const targetAgent = String(params.agentId || "").trim().toLowerCase();
+      const res = accountPoolStore.saveCurrentSnapshot(targetAgent, params || {});
+      if (res?.ok) {
         notify("accounts/changed", {agentId: targetAgent, activeKey: res.key || res.pool?.activeKey || null, t: Date.now()});
       }
       return res;
     }
     case "accounts/rollbackAdd": {
       const targetAgent = String(params.agentId || "").trim().toLowerCase();
+      stopDriver(targetAgent);
       const res = accountPoolStore.rollbackAdd(targetAgent);
+      if (targetAgent === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
+      notify("accounts/changed", {agentId: targetAgent, activeKey: res.pool?.activeKey || null, t: Date.now()});
+      return res;
+    }
+    case "accounts/restoreBackup": {
+      const targetAgent = String(params.agentId || "").trim().toLowerCase();
+      if ([...activeTurns.keys()].some(k => k.startsWith(`${targetAgent}:`))) {
+        throw new Error("当前 Agent 有正在执行的会话，请先等待完成或停止后再恢复凭据");
+      }
+      const res = accountPoolStore.restoreLastBackup(targetAgent);
+      stopDriver(targetAgent);
       if (targetAgent === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
       notify("accounts/changed", {agentId: targetAgent, activeKey: res.pool?.activeKey || null, t: Date.now()});
       return res;
@@ -6185,14 +6550,52 @@ async function dispatchRequest(method, params = {}) {
       notify("accounts/changed", {agentId: targetAgent, activeKey: res.activeKey || null, t: Date.now()});
       return res;
     }
-    case "accounts/update":
-      return {pool: accountPoolStore.updateAccount(params.agentId, params.key, params)};
+    case "accounts/switchNext": {
+      const targetAgent = String(params.agentId || "").trim().toLowerCase();
+      if ([...activeTurns.keys()].some(k => k.startsWith(`${targetAgent}:`))) {
+        throw new Error("当前 Agent 有正在执行的会话，请先等待完成或停止后再轮换账号");
+      }
+      const res = accountPoolStore.switchToNextAvailable(targetAgent, params || {});
+      stopDriver(targetAgent);
+      if (targetAgent === "antigravity") {
+        invalidateAgyQuotaCache({clearLsEndpoints: true});
+      }
+      notify("accounts/changed", {agentId: targetAgent, activeKey: res.activeKey || null, t: Date.now()});
+      return res;
+    }
+    case "accounts/update": {
+      const targetAgent = String(params.agentId || "").trim().toLowerCase();
+      const pool = accountPoolStore.updateAccount(targetAgent, params.key, params);
+      notify("accounts/changed", {agentId: targetAgent, activeKey: pool.activeKey || null, t: Date.now()});
+      return {pool};
+    }
     case "accounts/remove": {
       const targetAgent = String(params.agentId || "").trim().toLowerCase();
       const pool = accountPoolStore.removeAccount(targetAgent, params.key);
+      stopDriver(targetAgent);
       if (targetAgent === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
       notify("accounts/changed", {agentId: targetAgent, activeKey: pool.activeKey || null, t: Date.now()});
       return {pool};
+    }
+    case "accounts/exportBackup": {
+      const backup = accountPoolStore.exportPoolBackup(params?.agentId || null);
+      return {ok: true, backup, json: JSON.stringify(backup, null, 2)};
+    }
+    case "accounts/importBackup": {
+      const res = accountPoolStore.importPoolBackup(params?.json ?? params?.backup ?? params?.raw, {
+        agentId: params?.agentId || null,
+        alias: params?.alias || "",
+        note: params?.note || "",
+        overwrite: params?.overwrite !== false,
+        activate: params?.activate === true,
+      });
+      const affectedAgent = String(params?.agentId || res?.agentId || "").trim().toLowerCase();
+      if (params?.activate === true && affectedAgent) {
+        stopDriver(affectedAgent);
+        if (affectedAgent === "antigravity") invalidateAgyQuotaCache({clearLsEndpoints: true});
+      }
+      notify("accounts/changed", {agentId: affectedAgent || "all", activeKey: res?.activeKey || res?.key || null, t: Date.now()});
+      return res;
     }
     case "accounts/quotaRefresh": {
       const targets = params?.agentId ? [String(params.agentId).toLowerCase()] : ["antigravity", "claude", "codex"];
@@ -6350,6 +6753,102 @@ async function dispatchRequest(method, params = {}) {
 
     case "ports/list":
       return await devTools.listListeningPorts(gatewayConfig.port > 0 ? [gatewayConfig.port] : []);
+    case "debug/metrics":
+      return await debugHub.getMetrics();
+    case "debug/processes":
+      return await debugHub.listProcesses(params || {});
+    case "debug/ports":
+      return await debugHub.listPorts();
+    case "debug/logs":
+      return await debugHub.readLogs(params || {});
+    case "debug/network":
+      return await debugHub.networkProbe(params || {});
+    case "debug/system":
+      return await debugHub.systemInfo();
+
+    case "profiles/clone":
+      return await profileMgr.cloneAgentProfile({...params, baseHome: HOME});
+    case "profiles/delete":
+      return await profileMgr.deleteAgentProfile(params || {});
+    case "profiles/readFile":
+      return await profileMgr.readProfileConfigFile(params.baseEngineId, params.profileId, params.relFile || params.relPath, {baseHome: HOME});
+    case "profiles/writeFile":
+      return await profileMgr.writeProfileConfigFile(params.baseEngineId, params.profileId, params.relFile || params.relPath, params.content, {baseHome: HOME});
+    case "profiles/copySession":
+      return await profileMgr.copySessionAcrossProfiles({...params, baseHome: HOME});
+    case "profiles/syncExtensions": {
+      const paths = profileMgr.resolveProfilePaths(params.profileId, {baseHome: HOME});
+      return await extSync.syncProfileExtensions({
+        baseEngineId: params.baseEngineId,
+        profilePaths: paths,
+        registry: params.registry || params.extensions || {},
+        secrets: params.secrets || {},
+      });
+    }
+    case "linux/detectDistro":
+      return await distroOps.detectDistro(params?.rootDir || params?.rootPrefix || "/");
+    case "linux/applyMirrors": {
+      const targetRoot = params?.rootDir || params?.rootPrefix || "/";
+      const distro = await distroOps.detectDistro(targetRoot);
+      const files = distroOps.buildMirrorFiles(distro, params?.preset || "tuna", params?.customUrl || "");
+      for (const f of files) {
+        const absFile = targetRoot === "/" ? f.file : path.join(targetRoot, f.file.replace(/^\/+/, ""));
+        await fs.mkdir(path.dirname(absFile), {recursive: true});
+        await fs.writeFile(absFile, f.content, "utf8");
+      }
+      return {ok: true, distro, written: files.map(f => f.file)};
+    }
+    case "linux/buildMirrorFiles": {
+      const files = distroOps.buildMirrorFiles(
+        {
+          id: params?.distroId || "ubuntu",
+          versionId: params?.version || "",
+          codename: params?.codename || "",
+          isMusl: Boolean(params?.isMusl),
+        },
+        params?.preset || "tuna",
+        params?.customUrl || "",
+      );
+      return {ok: true, files};
+    }
+    case "linux/extractArchive":
+      return await ociPull.extractRootfsArchiveInStage({
+        archivePath: params?.archivePath,
+        destDir: params?.destDir,
+      });
+    case "linux/pkgExec": {
+      const distro = await distroOps.detectDistro("/");
+      const cmd = distroOps.buildPackageCommand(params?.pkgManager || params?.pm || distro.pkgManager, params?.action, params?.packages || []);
+      const {stdout, stderr} = await execFileAsync(cmd[0], cmd.slice(1), {
+        timeout: Math.min(300_000, Number(params?.timeoutMs || 180_000)),
+        maxBuffer: 8 * 1024 * 1024,
+        env: {...process.env, DEBIAN_FRONTEND: "noninteractive"},
+      });
+      return {ok: true, pkgManager: distro.pkgManager, stdout, stderr};
+    }
+    case "linux/services": {
+      if (!globalThis.__solbraidSvcSupervisor) globalThis.__solbraidSvcSupervisor = distroOps.createServiceSupervisor();
+      const sup = globalThis.__solbraidSvcSupervisor;
+      const act = String(params?.action || "list");
+      if (act === "start") return await sup.startService(params.service, process.env);
+      if (act === "stop") return await sup.stopService(params.id);
+      if (act === "log" || act === "logs") {
+        const text = await sup.readServiceLog(params.id);
+        return {ok: true, log: text, logs: text};
+      }
+      return {ok: true, services: sup.listServices()};
+    }
+    case "linux/resolveLxcUrl":
+      return {ok: true, url: await ociPull.resolveLxcRootfsUrl(params?.url || params?.indexUrl)};
+    case "linux/listDistroVersions":
+      return await ociPull.listLxcDistroVersions(params || {});
+    case "linux/pullOci":
+      return await ociPull.pullOciImageToRootfs({
+        imageRef: params.imageRef || params.ref,
+        destDir: params.destDir || params.targetDir,
+        arch: params.arch || "arm64",
+        tempDir: params.tempDir || path.join(HOME, ".galiais", "tmp", `oci-${Date.now()}`),
+      });
     case "tcp/open":
       return await devTools.openTcp(params);
     case "tcp/write":
@@ -6420,6 +6919,8 @@ async function dispatchRequest(method, params = {}) {
     case "extensions/uninstallPlugin":
       return await extSync.uninstallPluginFiles(params);
 
+    case "worktree/probe":
+      return await worktreeMgr.probeWorkspaceGit(params);
     case "worktree/prepare":
       return await worktreeMgr.prepareWorktree(params);
     case "workspace/diff":
@@ -6579,7 +7080,9 @@ async function dispatchRequest(method, params = {}) {
         onHostStatus: () => askClient("selfBuild/hostStatus", {}),
       });
     case "selfBuild/bootstrap":
-      return await pluginKernel.manageSelfBuild({...(params || {}), action: "bootstrap", source: "ui"});
+      return await pluginKernel.manageSelfBuild({...(params || {}), action: "bootstrap", source: "ui",
+        onHostStatus: () => askClient("selfBuild/hostStatus", {}),
+      });
     case "selfBuild/build":
       return await pluginKernel.manageSelfBuild({...(params || {}), action: "build", source: "ui"});
     case "selfBuild/buildAndApply":
@@ -6791,13 +7294,37 @@ async function dispatchRequest(method, params = {}) {
     case "remote/controlStatus":
       return nativeRemoteControlDaemons.status(params?.engine ? String(params.engine) : null);
 
-    case "history/search":
-      return await searchAllEnginesHistory({
+    case "history/search": {
+      const result = await searchAllEnginesHistory({
         query: String(params?.query || ""),
         engines: Array.isArray(params?.engines) ? params.engines : ["antigravity", "claude", "codex"],
         limit: Number(params?.limit) || 30,
         home: HOME,
       });
+      if (Array.isArray(result?.results) && result.results.some(r => r?.engine === "antigravity")) {
+        const agyStored = await listStoredSessions("antigravity").catch(() => []);
+        const byRemote = new Map();
+        const byLocal = new Map();
+        for (const s of agyStored) {
+          if (s?.id) byLocal.set(s.id, s);
+          if (s?.remoteSessionId) byRemote.set(s.remoteSessionId, s);
+        }
+        result.results = result.results.map(r => {
+          if (r?.engine !== "antigravity") return r;
+          const matched = byLocal.get(r.sessionId) || byRemote.get(r.sessionId);
+          if (!matched) return {...r, remoteSessionId: r.sessionId, localMatched: false};
+          return {
+            ...r,
+            sessionId: matched.id,
+            remoteSessionId: matched.remoteSessionId || r.sessionId,
+            title: matched.title && matched.title !== "新会话" ? matched.title : r.title,
+            cwd: matched.cwd || r.cwd,
+            localMatched: true,
+          };
+        });
+      }
+      return result;
+    }
 
     case "agy/compactDb": {
       const args = ["conversations", "compact"];
@@ -6811,9 +7338,83 @@ async function dispatchRequest(method, params = {}) {
           if (/^[a-zA-Z0-9._-]{1,128}$/.test(s)) args.push(s);
         }
       }
-      const env = baseEnv(manifests.get("antigravity") || null, null, networkConfig, userGlobalEnv);
+      const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
+      const env = baseEnv(manifests.get(targetAgent) || manifests.get("antigravity") || null, null, networkConfig, userGlobalEnv);
       const {stdout, stderr} = await execFileAsync(antigravityInstallation.binary, args, {timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env});
       return {ok: true, output: stripAnsi((stdout || "") + "\n" + (stderr || "")).trim()};
+    }
+
+    case "agy/conversationsClean": {
+      const args = ["conversations", "clean"];
+      if (params?.dryRun === true) args.push("--dry-run");
+      else args.push("--yes");
+      const olderThan = String(params?.olderThan || "").trim();
+      if (olderThan && /^\d+[dhwm]$/i.test(olderThan)) args.push("--older-than", olderThan);
+      const keepRecent = Number(params?.keepRecent);
+      if (Number.isInteger(keepRecent) && keepRecent > 0) args.push("--keep-recent", String(keepRecent));
+      const minSize = String(params?.minSize || "").trim();
+      if (minSize && /^\d+(?:KB|MB|GB|B)$/i.test(minSize)) args.push("--min-size", minSize);
+      if (Array.isArray(params?.ids)) {
+        for (const cid of params.ids.slice(0, 32)) {
+          const s = String(cid || "").trim();
+          if (/^[a-zA-Z0-9._-]{1,128}$/.test(s)) args.push(s);
+        }
+      }
+      const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
+      const env = baseEnv(manifests.get(targetAgent) || manifests.get("antigravity") || null, null, networkConfig, userGlobalEnv);
+      const {stdout, stderr} = await execFileAsync(antigravityInstallation.binary, args, {timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env});
+      return {ok: true, output: stripAnsi((stdout || "") + "\n" + (stderr || "")).trim()};
+    }
+
+    case "agy/subagents": {
+      const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
+      let remoteId = String(params?.remoteSessionId || "").trim();
+      if (!remoteId && params?.sessionId) {
+        const rec = await loadStoredSession(targetAgent, String(params.sessionId)).catch(() => null);
+        remoteId = String(rec?.remoteSessionId || params.sessionId || "").trim();
+      }
+      const subagents = await listAntigravitySubagents({
+        home: homeForAgent(targetAgent),
+        parentId: remoteId || null,
+        limit: Number(params?.limit) || 60,
+      });
+      return {subagents};
+    }
+
+    case "agy/subagentMessages": {
+      const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
+      const subagentId = String(params?.subagentId || "").trim();
+      if (!subagentId || !/^[a-zA-Z0-9._-]{4,128}$/.test(subagentId)) throw new Error("子代理会话标识无效");
+      const res = await readAntigravityNativeTranscript(homeForAgent(targetAgent), subagentId, {
+        includeTools: true,
+        includeThoughts: params?.includeThoughts === true,
+        limit: Number(params?.limit) || 120,
+      });
+      return {
+        subagentId,
+        title: res?.title || null,
+        messages: Array.isArray(res?.messages) ? res.messages : [],
+      };
+    }
+
+    case "agy/grantsList": {
+      const rawAgent = params?.agentId == null ? "" : String(params.agentId).trim();
+      if (rawAgent && !isAgyEngine(rawAgent)) {
+        throw new Error(`不支持非 Antigravity Agent 的权限查询：${rawAgent}`);
+      }
+      const targetAgent = rawAgent || "antigravity";
+      const cfgPath = path.join(geminiDirForAgent(targetAgent), "config", "config.json");
+      return await listAgyGrants(cfgPath);
+    }
+
+    case "agy/grantsRevoke": {
+      const rawAgent = params?.agentId == null ? "" : String(params.agentId).trim();
+      if (rawAgent && !isAgyEngine(rawAgent)) {
+        throw new Error(`不支持非 Antigravity Agent 的权限撤销：${rawAgent}`);
+      }
+      const targetAgent = rawAgent || "antigravity";
+      const cfgPath = path.join(geminiDirForAgent(targetAgent), "config", "config.json");
+      return await revokeAgyGrant(cfgPath, params || {});
     }
 
     case "guardian/reviewAction":

@@ -11,9 +11,17 @@ export async function interruptClaudeTurn(session, {closeSession, onClosed, ackn
     finally { clearTimeout(timer); }
   };
   let acknowledged = false;
+  let stillQueued = [];
   try {
     if (session.query?.interrupt) {
-      acknowledged = await bounded(Promise.resolve().then(() => session.query.interrupt({cancelQueued: true})).then(() => true), acknowledgementMs);
+      const receipt = await bounded(
+        Promise.resolve().then(() => session.query.interrupt({cancelQueued: true})).then(res => ({ok: true, res})),
+        acknowledgementMs,
+      );
+      if (receipt && receipt.ok) {
+        acknowledged = true;
+        if (Array.isArray(receipt.res?.still_queued)) stillQueued = receipt.res.still_queued;
+      }
     } else if (session.remoteTransport?.interrupt) {
       acknowledged = await bounded(Promise.resolve().then(() => session.remoteTransport.interrupt()).then(Boolean), acknowledgementMs);
     }
@@ -22,7 +30,7 @@ export async function interruptClaudeTurn(session, {closeSession, onClosed, ackn
   if (stillRunning()) {
     closeSession(session);
     onClosed(session);
-    return {interrupted: true, closed: true};
+    return {interrupted: true, closed: true, stillQueued};
   }
-  return {interrupted: true};
+  return {interrupted: true, stillQueued};
 }

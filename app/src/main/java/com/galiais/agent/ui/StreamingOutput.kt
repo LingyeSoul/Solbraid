@@ -1304,9 +1304,14 @@ internal fun StreamingTailText(
     effectKey: Any,
     modifier: Modifier = Modifier,
     fontWeight: FontWeight? = null,
+    overrideTextColor: Color? = null,
 ) {
     val accentColor = G.accent
     val darkTheme = G.dark
+    val adjustedTextStyle = remember(textStyle) { textStyle.withInlinePillLineHeight() }
+    val baseSp = if (adjustedTextStyle.fontSize.value > 0f) adjustedTextStyle.fontSize.value else 15f
+    val pillSpec = rememberInlinePillDrawSpec(baseFontSizeSp = baseSp, overrideTextColor = overrideTextColor)
+    val hasPills = remember(annotated) { annotated.getStringAnnotations(INLINE_PILL_TAG, 0, annotated.length).isNotEmpty() }
     val spans = remember(effectKey, style) { ArrayDeque<RevealSpan>() }
     val layoutRef = remember(effectKey, style) { object { var value: TextLayoutResult? = null } }
     var prevText by remember(effectKey, style) {
@@ -1462,6 +1467,10 @@ internal fun StreamingTailText(
             }
         }
         .drawWithContent {
+            val pillLayout = layoutRef.value
+            if (hasPills && pillLayout != null) {
+                drawInlinePills(pillLayout, annotated, pillSpec)
+            }
             drawContent()
             if (!hasActiveSpans || fadeDurationNanos <= 0L) return@drawWithContent
             val tickNanos = frameClockNanos
@@ -1544,7 +1553,7 @@ internal fun StreamingTailText(
     Text(
         text = displayText,
         inlineContent = inlineContent,
-        style = textStyle,
+        style = adjustedTextStyle,
         color = baseColor,
         fontWeight = fontWeight,
         onTextLayout = { layoutRef.value = it },

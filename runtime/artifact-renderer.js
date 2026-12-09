@@ -71,6 +71,16 @@
       reportHeight(d.height + 12);
     } else if (d.type === "solbraid:console") {
       emitConsole(d.level, d.message);
+    } else if (d.type === "solbraid:widget_action" && d.action) {
+      const act = String(d.action || "");
+      const pl = String(d.payload || "");
+      try {
+        if (global.SolbraidStudioBridge && typeof global.SolbraidStudioBridge.onWidgetAction === "function") {
+          global.SolbraidStudioBridge.onWidgetAction(act, pl);
+        } else if (global.SolbraidInlineBridge && typeof global.SolbraidInlineBridge.onWidgetAction === "function") {
+          global.SolbraidInlineBridge.onWidgetAction(act, pl);
+        }
+      } catch {}
     } else if (d.type === "solbraid:plugin_rpc" && d.reqId && d.method) {
       try {
         if (global.SolbraidStudioBridge && typeof global.SolbraidStudioBridge.onPluginRpc === "function") {
@@ -95,6 +105,11 @@
     return `<script>(function(){
       function post(o){try{parent.postMessage(o,"*");}catch(e){}}
       function sendH(){var h=Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0);if(h>0)post({type:"solbraid:height",height:h});}
+      window.SolbraidWidget=Object.freeze({
+        sendPrompt:function(t){post({type:"solbraid:widget_action",action:"prompt",payload:String(t||"")});},
+        copy:function(t){post({type:"solbraid:widget_action",action:"copy",payload:String(t||"")});},
+        notify:function(m){post({type:"solbraid:widget_action",action:"notify",payload:String(m||"")});}
+      });
       ${pluginShim}
       ["log","warn","error","info"].forEach(function(lv){
         var orig=console[lv];
@@ -197,16 +212,77 @@
     return "";
   }
 
+  function mountZoomableSvg(svgMarkup) {
+    stage.innerHTML = "";
+    const wrap = document.createElement("div");
+    wrap.className = "svg-wrap";
+    wrap.style.cssText = "position:relative;overflow:hidden;touch-action:none;user-select:none;";
+    const viewport = document.createElement("div");
+    viewport.style.cssText = "transform-origin:center center;transition:transform 60ms linear;display:flex;justify-content:center;align-items:center;";
+    viewport.innerHTML = svgMarkup;
+    const bar = document.createElement("div");
+    bar.style.cssText = "position:absolute;top:6px;right:6px;display:flex;gap:4px;z-index:4;background:rgba(15,23,42,0.72);padding:3px 6px;border-radius:999px;font-size:11px;color:#fff;";
+    let scale = 1, tx = 0, ty = 0, dragging = false, sx = 0, sy = 0, pinchD = 0, pinchS = 1;
+    const lbl = document.createElement("span");
+    lbl.style.cssText = "min-width:34px;text-align:center;line-height:20px;font-family:monospace;";
+    const apply = () => {
+      viewport.style.transform = `translate(${tx.toFixed(1)}px,${ty.toFixed(1)}px) scale(${scale.toFixed(2)})`;
+      lbl.textContent = Math.round(scale * 100) + "%";
+    };
+    const mkBtn = (txt, fn) => {
+      const b = document.createElement("button");
+      b.textContent = txt;
+      b.style.cssText = "border:0;background:transparent;color:#fff;cursor:pointer;padding:0 5px;font-size:12px;line-height:20px;";
+      b.onclick = e => { e.stopPropagation(); fn(); };
+      return b;
+    };
+    bar.appendChild(mkBtn("−", () => { scale = Math.max(0.6, scale - 0.25); if (scale <= 1) { tx = 0; ty = 0; } apply(); }));
+    bar.appendChild(lbl);
+    bar.appendChild(mkBtn("+", () => { scale = Math.min(4, scale + 0.25); apply(); }));
+    bar.appendChild(mkBtn("复位", () => { scale = 1; tx = 0; ty = 0; apply(); }));
+    wrap.addEventListener("pointerdown", e => {
+      if (e.target && e.target.tagName === "BUTTON") return;
+      if (scale > 1.02) { dragging = true; sx = e.clientX - tx; sy = e.clientY - ty; }
+    });
+    wrap.addEventListener("pointermove", e => {
+      if (!dragging) return;
+      tx = e.clientX - sx; ty = e.clientY - sy; apply();
+    });
+    const endDrag = () => { dragging = false; };
+    wrap.addEventListener("pointerup", endDrag);
+    wrap.addEventListener("pointercancel", endDrag);
+    wrap.addEventListener("touchstart", e => {
+      if (e.touches.length === 2) {
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        pinchD = Math.hypot(dx, dy) || 1;
+        pinchS = scale;
+      }
+    }, {passive: true});
+    wrap.addEventListener("touchmove", e => {
+      if (e.touches.length === 2 && pinchD > 0) {
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        scale = Math.min(4, Math.max(0.6, pinchS * (Math.hypot(dx, dy) / pinchD)));
+        apply();
+      }
+    }, {passive: true});
+    wrap.appendChild(viewport);
+    wrap.appendChild(bar);
+    stage.appendChild(wrap);
+    apply();
+  }
+
   function renderSvg(content) {
     stage.classList.add("pad");
     const clean = sanitizeSvgMarkup(content);
-    stage.innerHTML = `<div class="svg-wrap">${clean}</div>`;
+    mountZoomableSvg(clean);
   }
 
   function renderMermaid(content, dark) {
     stage.classList.add("pad");
     const svg = global.SolbraidMermaid.render(content, dark);
-    stage.innerHTML = `<div class="svg-wrap">${svg}</div>`;
+    mountZoomableSvg(svg);
   }
 
   function renderLatex(content, inlineMode) {
@@ -546,6 +622,8 @@ ${safeCompiled}
         type: String(raw.type || raw.series[0].type || "bar").toLowerCase(),
         title: raw.title && typeof raw.title === "object" ? (raw.title.text || "") : String(raw.title || ""),
         unit: String(raw.unit || ""),
+        stacked: Boolean(raw.stacked),
+        max: raw.max,
         labels: labels.map(String),
         series: raw.series.map((s, idx) => ({
           name: String(s.name || `系列 ${idx + 1}`),
@@ -580,6 +658,16 @@ ${safeCompiled}
         series: [{name: String(raw.seriesName || "数值"), color: PALETTE[0], values}],
       };
     }
+    if (typeof raw.value === "number") {
+      return {
+        type: String(raw.type || "gauge").toLowerCase(),
+        title: String(raw.title || raw.label || ""),
+        unit: String(raw.unit || ""),
+        max: raw.max,
+        labels: [String(raw.label || raw.title || "指标")],
+        series: [{name: String(raw.label || "数值"), color: raw.color || PALETTE[0], values: [raw.value]}],
+      };
+    }
     return null;
   }
 
@@ -599,6 +687,52 @@ ${safeCompiled}
     const type = spec.type;
     if (!activeSeries.length) {
       return `<svg viewBox="0 0 420 120" width="100%" height="120"><text x="210" y="64" text-anchor="middle" font-size="13" fill="${muted}">点击上方图例重新显示数据系列</text></svg>`;
+    }
+
+    if (type === "gauge") {
+      const rawV = Number(activeSeries[0].values[0]) || 0;
+      const maxG = Number(spec.max) > 0 ? Number(spec.max) : (rawV > 1 ? 100 : 1);
+      const frac = Math.max(0, Math.min(1, rawV / maxG));
+      const cx = 210, cy = 152, r = 92;
+      const ang = Math.PI + frac * Math.PI;
+      const x2 = cx + r * Math.cos(ang), y2 = cy + r * Math.sin(ang);
+      const col = activeSeries[0].color || PALETTE[0];
+      const lbl = spec.labels[0] || activeSeries[0].name || "指标";
+      return `<svg viewBox="0 0 420 188" width="100%" style="max-height:220px"><path d="M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}" fill="none" stroke="${grid}" stroke-width="18" stroke-linecap="round"/><path class="chart-hit" data-tip="${esc(lbl + ": " + formatCompactNum(rawV) + spec.unit)}" d="M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${col}" stroke-width="18" stroke-linecap="round"/><text x="${cx}" y="${cy - 18}" text-anchor="middle" font-size="24" font-weight="700" fill="${fg}">${formatCompactNum(rawV)}${esc(spec.unit)}</text><text x="${cx}" y="${cy + 6}" text-anchor="middle" font-size="12" fill="${muted}">${esc(lbl)}</text></svg>`;
+    }
+
+    if (type === "funnel") {
+      const vals = activeSeries[0].values.map(v => Math.max(0, Number(v) || 0));
+      const maxF = Math.max(1, ...vals);
+      const rowH = 34, gap = 6, topY = 16, maxW = 300, cx = 210;
+      const totalH = topY * 2 + vals.length * (rowH + gap);
+      const parts = vals.map((v, i) => {
+        const w1 = Math.max(36, (v / maxF) * maxW);
+        const w2 = i < vals.length - 1 ? Math.max(28, (vals[i + 1] / maxF) * maxW) : w1 * 0.78;
+        const y1 = topY + i * (rowH + gap), y2 = y1 + rowH;
+        const col = PALETTE[i % PALETTE.length];
+        const lbl = spec.labels[i] || `阶段 ${i + 1}`;
+        const pct = ((v / maxF) * 100).toFixed(0) + "%";
+        const tip = `${lbl}: ${formatCompactNum(v)}${spec.unit} (${pct})`;
+        return `<polygon class="chart-hit" data-tip="${esc(tip)}" points="${(cx - w1 / 2).toFixed(1)},${y1} ${(cx + w1 / 2).toFixed(1)},${y1} ${(cx + w2 / 2).toFixed(1)},${y2} ${(cx - w2 / 2).toFixed(1)},${y2}" fill="${col}" fill-opacity="0.86"/><text x="${cx}" y="${y1 + rowH / 2 + 4}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#ffffff">${esc(lbl.slice(0, 14))} · ${formatCompactNum(v)}${esc(spec.unit)}</text>`;
+      });
+      return `<svg viewBox="0 0 420 ${Math.max(120, totalH)}" width="100%" style="max-height:280px">${parts.join("")}</svg>`;
+    }
+
+    if (type === "hbar" || type === "horizontal_bar") {
+      const vals = activeSeries[0].values.map(v => Math.max(0, Number(v) || 0));
+      const maxHVal = Math.max(1, ...vals);
+      const rowH = 28, padL = 96, padR = 54, barMaxW = 460 - padL - padR;
+      const totalH = 20 + vals.length * rowH;
+      const parts = vals.map((v, i) => {
+        const y = 12 + i * rowH;
+        const bw = Math.max(3, (v / maxHVal) * barMaxW);
+        const lbl = spec.labels[i] || `#${i + 1}`;
+        const col = PALETTE[i % PALETTE.length];
+        const tip = `${lbl}: ${formatCompactNum(v)}${spec.unit}`;
+        return `<text x="${padL - 8}" y="${y + 14}" text-anchor="end" font-size="11" fill="${fg}">${esc(lbl.slice(0, 12))}</text><rect class="chart-hit" data-tip="${esc(tip)}" x="${padL}" y="${y + 2}" width="${bw.toFixed(1)}" height="16" rx="4" fill="${col}" fill-opacity="0.88"/><text x="${(padL + bw + 6).toFixed(1)}" y="${y + 14}" font-size="10.5" fill="${muted}">${formatCompactNum(v)}${esc(spec.unit)}</text>`;
+      });
+      return `<svg viewBox="0 0 460 ${Math.max(100, totalH)}" width="100%" style="max-height:280px">${parts.join("")}</svg>`;
     }
 
     if (type === "pie" || type === "donut" || type === "doughnut") {
@@ -681,7 +815,12 @@ ${safeCompiled}
 
     const W = 480, H = 236, padL = 46, padR = 16, padT = 18, padB = 34;
     const plotW = W - padL - padR, plotH = H - padT - padB;
-    const allVals = activeSeries.flatMap(s => s.values.filter(Number.isFinite));
+    const isStackedBar = type === "stacked_bar" || (type === "bar" && Boolean(spec.stacked));
+    const stackedTotals = isStackedBar
+      ? Array.from({length: Math.max(spec.labels.length, ...activeSeries.map(s => s.values.length), 1)}, (_, i) =>
+          activeSeries.reduce((acc, s) => acc + Math.max(0, Number(s.values[i]) || 0), 0))
+      : [];
+    const allVals = isStackedBar ? stackedTotals : activeSeries.flatMap(s => s.values.filter(Number.isFinite));
     const minV = Math.min(0, ...(allVals.length ? allVals : [0]));
     const maxV = Math.max(1, ...(allVals.length ? allVals : [1]));
     const range = (maxV - minV) || 1;
@@ -695,15 +834,31 @@ ${safeCompiled}
       parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${grid}" stroke-dasharray="${t === 0 ? "" : "3,3"}"/>`);
       parts.push(`<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${muted}">${formatCompactNum(val)}</text>`);
     }
-    const stepX = plotW / Math.max(1, type === "bar" ? count : Math.max(1, count - 1));
+    const barLike = type === "bar" || type === "stacked_bar";
+    const stepX = plotW / Math.max(1, barLike ? count : Math.max(1, count - 1));
     const labelStep = count > 8 ? Math.ceil(count / 7) : 1;
     for (let i = 0; i < count; i += labelStep) {
-      const x = type === "bar" ? padL + (i + 0.5) * (plotW / count) : padL + (count === 1 ? plotW / 2 : i * stepX);
+      const x = barLike ? padL + (i + 0.5) * (plotW / count) : padL + (count === 1 ? plotW / 2 : i * stepX);
       const lbl = (spec.labels[i] || `#${i + 1}`).slice(0, 10);
       parts.push(`<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="10.5" fill="${muted}">${esc(lbl)}</text>`);
     }
 
-    if (type === "bar") {
+    if (isStackedBar) {
+      const barW = Math.max(8, (plotW / count) * 0.62);
+      for (let i = 0; i < count; i++) {
+        let acc = 0;
+        const x = padL + i * (plotW / count) + ((plotW / count) - barW) / 2;
+        activeSeries.forEach(s => {
+          const v = Math.max(0, Number(s.values[i]) || 0);
+          const yBottom = yOf(acc);
+          acc += v;
+          const yTop = yOf(acc);
+          const bh = Math.max(1, yBottom - yTop);
+          const tip = `${spec.labels[i] || `#${i + 1}`} · ${s.name}: ${formatCompactNum(v)}${spec.unit} (累计 ${formatCompactNum(acc)}${spec.unit})`;
+          parts.push(`<rect class="chart-hit" data-tip="${esc(tip)}" x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${s.color}" fill-opacity="0.9"/>`);
+        });
+      }
+    } else if (type === "bar") {
       const groupW = (plotW / count) * 0.74;
       const barW = Math.max(4, groupW / activeSeries.length - 2);
       const baseY = yOf(0);

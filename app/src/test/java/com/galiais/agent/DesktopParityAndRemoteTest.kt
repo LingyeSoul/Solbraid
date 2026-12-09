@@ -4,22 +4,31 @@ import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.DesktopDiscoverySnapshot
 import com.galiais.agent.engine.EngineDiscoveryState
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.ParsedRemoteQr
 import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.engine.RemoteEndpointConfig
 import com.galiais.agent.engine.RemoteEndpointKind
 import com.galiais.agent.engine.RemoteQrParser
 import com.galiais.agent.ui.searchSettingsDestinations
+import com.galiais.agent.engine.TimelineItem
+import com.galiais.agent.engine.buildCodexGuardianAssessmentEvent
 import com.galiais.agent.engine.formatClaudeCacheBreakReason
 import com.galiais.agent.engine.formatClaudeCompactResultNotice
 import com.galiais.agent.engine.formatClaudeRateLimitEventNotice
+import com.galiais.agent.engine.formatClaudeRefusalNoFallbackNotice
 import com.galiais.agent.engine.formatCodexAuthRecoveryNotice
 import com.galiais.agent.engine.formatCodexAutoApprovalStartedFocus
 import com.galiais.agent.engine.formatCodexHookCompletedNotice
+import com.galiais.agent.engine.inferModelContextWindow
+import com.galiais.agent.engine.parseCodexHookCompleted
+import com.galiais.agent.engine.parseRecommendedLabel
 import com.galiais.agent.engine.mobile.MobileUiTreeDiff
 import com.galiais.agent.engine.mobile.MobileUseLogic
 import com.galiais.agent.engine.mobile.UiTreeNode
+import com.galiais.agent.ui.describeToolCall
 import com.galiais.agent.ui.isHighRiskApprovalRequest
+import com.galiais.agent.ui.isNativeSubagentToolCall
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -145,5 +154,85 @@ class DesktopParityAndRemoteTest {
 
         assertTrue(searchSettingsDestinations("扫码").any { it.route == "settings/remote" })
         assertTrue(searchSettingsDestinations("桌面").any { it.route == "settings/remote" })
+    }
+
+    @Test
+    fun threeAgentProtocolAndUiParityFixesWorkEndToEnd() {
+        // 1. Codex 0.174.0 Guardian snake_case enum normalization + timestamps + authRecovery + nested hook/completed
+        val guardianEv = buildCodexGuardianAssessmentEvent(JSONObject("""{
+            "reviewId": "rev-1",
+            "status": "approved",
+            "riskScore": 0.12,
+            "riskLevel": "low",
+            "startedAtMs": 1700000001000,
+            "completedAtMs": 1700000002500,
+            "reviewReason": "safe command",
+            "action": {
+                "type": "commandExecution",
+                "source": "unifiedExec",
+                "protocol": "socks5Tcp",
+                "command": "ls"
+            }
+        }"""))
+        assertEquals(1700000001000L, guardianEv.getLong("started_at_ms"))
+        assertEquals(1700000002500L, guardianEv.getLong("completed_at_ms"))
+        assertEquals("safe command", guardianEv.getString("review_reason"))
+        val actionObj = guardianEv.getJSONObject("action")
+        assertEquals("unified_exec", actionObj.getString("source"))
+        assertEquals("socks5_tcp", actionObj.getString("protocol"))
+
+        val authStart = formatCodexAuthRecoveryNotice("modelProvider/authRecoveryStarted", JSONObject("""{"providerId":"openai"}"""))
+        assertNotNull(authStart)
+        assertFalse(authStart!!.second)
+        val authFail = formatCodexAuthRecoveryNotice("modelProvider/authRecoveryCompleted", JSONObject("""{"status":"failed","error":"invalid grant"}"""))
+        assertNotNull(authFail)
+        assertTrue(authFail!!.second)
+
+        val hookDone = parseCodexHookCompleted(JSONObject("""{"run":{"id":"run-9","eventName":"PostToolUse","status":"failed","statusMessage":"lint failed"}}"""))
+        assertNotNull(hookDone)
+        assertEquals("run-9", hookDone!!.first)
+        assertTrue(hookDone.third)
+
+        // 2. Claude Code 2.1.336 rate_limit_event overage + group_pool + compact_result + refusal_no_fallback
+        val claudeOverage = formatClaudeRateLimitEventNotice(JSONObject("""{
+            "rate_limit_info": {
+                "status": "allowed",
+                "overageStatus": "allowed_warning",
+                "overageResetsAt": 1760000000,
+                "limitScope": "group_pool",
+                "rateLimitType": "five_hour"
+            }
+        }"""))
+        assertNotNull(claudeOverage)
+        assertFalse(claudeOverage!!.second)
+        assertTrue(claudeOverage.first.contains("团队共享配额池"))
+
+        val claudeCompactFail = formatClaudeCompactResultNotice(JSONObject("""{"compact_result":"failed","compact_error":"context locked"}"""))
+        assertNotNull(claudeCompactFail)
+        assertTrue(claudeCompactFail!!.second)
+        assertTrue(claudeCompactFail.first.contains("context locked"))
+
+        val refusal = formatClaudeRefusalNoFallbackNotice(JSONObject("""{"api_refusal_category":"policy","api_refusal_explanation":"blocked by policy","original_model":"claude-opus-4-6"}"""))
+        assertTrue(refusal.contains("blocked by policy"))
+
+        // 3. Context windows & parseRecommendedLabel precision
+        assertEquals(500_000L, inferModelContextWindow("gpt-6.2-sol"))
+        assertEquals(372_000L, inferModelContextWindow("gpt-daybreak-red-latest"))
+        assertEquals(200_000L, inferModelContextWindow("fable"))
+        assertEquals(1_000_000L, inferModelContextWindow("sonnet[1m]"))
+        assertFalse(parseRecommendedLabel("这是我的推荐方案说明").second)
+        val (cleanRec, isRec) = parseRecommendedLabel("Option A (Recommended)")
+        assertTrue(isRec)
+        assertEquals("Option A", cleanRec)
+
+        // 4. Tool classification & swarm management filter
+        assertEquals("加载工具", describeToolCall("ToolSearch", """{"query":"select:Read"}""").badge)
+        assertEquals("子代理交接", describeToolCall("SubagentHandback", """{"summary":"done"}""").badge)
+        val agySub = describeToolCall("invoke_subagent", """{"Role":"Codebase Researcher","TypeName":"research","Prompt":"inspect"}""")
+        assertEquals("子代理", agySub.badge)
+        assertEquals("Codebase Researcher", agySub.summary)
+
+        assertFalse(isNativeSubagentToolCall(TimelineItem.ToolCall("t1", "swarm", """{"action":"status"}""", null, ItemStatus.COMPLETED)))
+        assertTrue(isNativeSubagentToolCall(TimelineItem.ToolCall("t2", "swarm", """{"action":"add","name":"worker"}""", null, ItemStatus.RUNNING)))
     }
 }

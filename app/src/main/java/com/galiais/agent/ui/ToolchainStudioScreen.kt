@@ -16,8 +16,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,6 +47,7 @@ fun ToolchainStudioScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
     val settings by app.settings.state.collectAsState()
     val tcSnap by app.toolchains.snapshot.collectAsState()
     val progress by app.toolchains.progress.collectAsState()
+    val lastInstallSpec by app.toolchains.lastInstallSpec.collectAsState()
     val logLines by app.toolchains.logLines.collectAsState()
     val projectScan by app.toolchains.projectScan.collectAsState()
     val aptPackages by app.toolchains.aptPackages.collectAsState()
@@ -88,12 +87,16 @@ fun ToolchainStudioScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
     val javaReady = tcSnap.toolchains.any { it.id == "java" && it.installed }
     val sdkCount = tcSnap.toolchains.count { it.category == "sdk" }
     val compilerCount = tcSnap.toolchains.size - sdkCount
-    val visibleToolchains = remember(tcSnap.toolchains, categoryFilter) {
-        when (categoryFilter) {
+    var toolchainSearch by rememberSaveable { mutableStateOf("") }
+    val visibleToolchains = remember(tcSnap.toolchains, categoryFilter, toolchainSearch) {
+        val byCat = when (categoryFilter) {
+            "installed" -> tcSnap.toolchains.filter { it.installed }
             "compiler" -> tcSnap.toolchains.filter { it.category != "sdk" }
             "sdk" -> tcSnap.toolchains.filter { it.category == "sdk" }
             else -> tcSnap.toolchains
         }
+        val q = toolchainSearch.trim().lowercase()
+        if (q.isEmpty()) byCat else byCat.filter { it.name.lowercase().contains(q) || it.id.lowercase().contains(q) || it.summary.lowercase().contains(q) }
     }
 
     SubPageScaffold(
@@ -144,25 +147,90 @@ fun ToolchainStudioScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                 }
             }
 
-            // 实时进度与中止控制
+            // 实时进度、下载速率/ETA 遥测、镜像源显示与一键终止/重试
             progress?.let { p ->
-                CrispCard(background = G.accentContainer.copy(alpha = 0.4f), borderColor = G.accent.copy(alpha = 0.35f), padding = PaddingValues(12.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val isError = p.stage == "error"
+                val isCancelled = p.stage == "cancelled"
+                val isDone = !busyOp && !isError && !isCancelled && p.percent >= 100
+                val toneFg = when {
+                    isError -> G.danger
+                    isCancelled -> G.inkMuted
+                    isDone -> G.success
+                    else -> G.accent
+                }
+                val toneBg = when {
+                    isError -> G.dangerTint.copy(alpha = 0.55f)
+                    isCancelled -> G.surfaceSubtle
+                    isDone -> G.successTint.copy(alpha = 0.5f)
+                    else -> G.accentContainer.copy(alpha = 0.42f)
+                }
+                val phaseLabel = when (p.phase) {
+                    "prepare" -> "准备"
+                    "download" -> "下载中"
+                    "verify" -> "校验中"
+                    "extract" -> "解压中"
+                    "install" -> "安装中"
+                    else -> ""
+                }
+                CrispCard(background = toneBg, borderColor = toneFg.copy(alpha = 0.35f), padding = PaddingValues(12.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(p.message.ifBlank { p.stage }, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = G.ink, modifier = Modifier.weight(1f))
-                            Text("${p.percent.coerceIn(0, 100)}%", fontFamily = Mono, style = MaterialTheme.typography.labelSmall, color = G.accent)
+                            if (phaseLabel.isNotEmpty() && busyOp) {
+                                TagPill(phaseLabel, fg = toneFg, bg = G.surface)
+                            }
+                            Text(
+                                p.message.ifBlank { p.stage },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = if (isError) G.danger else G.ink,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!isError && !isCancelled) {
+                                Text("${p.percent.coerceIn(0, 100)}%", fontFamily = Mono, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = toneFg)
+                            }
                             if (busyOp) {
                                 CompactActionButton(text = "终止", danger = true, onClick = { scope.launch { app.toolchains.cancelActive() } })
                             } else {
+                                if ((isError || isCancelled) && lastInstallSpec != null && runtime.ready) {
+                                    CompactActionButton(text = "重试", primary = true, onClick = {
+                                        val s = lastInstallSpec!!
+                                        app.toolchains.launchInstall(s.id, s.version, s.setDefault, s.extraTargets, s.aptComponents)
+                                    })
+                                }
                                 CompactActionButton(text = "收起", onClick = { app.toolchains.clearProgress() })
                             }
                         }
-                        LinearProgressIndicator(
-                            progress = { p.percent.coerceIn(0, 100) / 100f },
-                            modifier = Modifier.fillMaxWidth(),
-                            color = G.accent,
-                            trackColor = G.surface,
-                        )
+                        if (!isError && !isCancelled) {
+                            LinearProgressIndicator(
+                                progress = { p.percent.coerceIn(0, 100) / 100f },
+                                modifier = Modifier.fillMaxWidth().clip(D.chipShape),
+                                color = toneFg,
+                                trackColor = G.surface,
+                            )
+                        }
+                        val hasMetrics = p.downloadedBytes > 0L || p.speedBytesPerSec > 0L || p.mirror.isNotBlank()
+                        if (hasMetrics && !isError && !isCancelled) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (p.downloadedBytes > 0L) {
+                                    val dlMb = String.format("%.1f MB", p.downloadedBytes / 1048576.0)
+                                    val txt = if (p.totalBytes > 0L) "$dlMb / ${String.format("%.1f MB", p.totalBytes / 1048576.0)}" else "已下 $dlMb"
+                                    TagPill(txt, fg = G.ink, bg = G.surface)
+                                }
+                                if (p.speedBytesPerSec >= 1024L && busyOp) {
+                                    val spd = if (p.speedBytesPerSec >= 1048576L) String.format("%.2f MB/s", p.speedBytesPerSec / 1048576.0) else "${p.speedBytesPerSec / 1024L} KB/s"
+                                    TagPill(spd, fg = G.accent, bg = G.surface)
+                                }
+                                if (p.etaSeconds > 0 && busyOp) {
+                                    val eta = if (p.etaSeconds >= 60) "剩余 ${p.etaSeconds / 60}m${p.etaSeconds % 60}s" else "剩余 ${p.etaSeconds}s"
+                                    TagPill(eta, fg = G.inkMuted, bg = G.surface)
+                                }
+                                if (p.mirror.isNotBlank()) {
+                                    TagPill(p.mirror, fg = G.inkMuted, bg = G.surface)
+                                }
+                            }
+                        }
                         if (logLines.isNotEmpty()) {
                             Column(Modifier.fillMaxWidth().clip(D.shape(8.dp)).background(G.surfaceSubtle).padding(8.dp)) {
                                 Text(logLines.takeLast(6).joinToString("\n"), fontFamily = Mono, fontSize = 10.sp, lineHeight = 14.sp, color = G.inkMuted)
@@ -183,8 +251,17 @@ fun ToolchainStudioScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                             color = G.inkMuted,
                         )
                     }
+                    SearchBar(
+                        value = toolchainSearch,
+                        onValueChange = { toolchainSearch = it },
+                        placeholder = "搜索工具链（如 Go / Rust / Python / JDK / Android）",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         SelectableChip("全部 (${tcSnap.toolchains.size})", selected = categoryFilter == "all", onClick = { categoryFilter = "all" })
+                        if (installedCount > 0) {
+                            SelectableChip("已安装 ($installedCount)", selected = categoryFilter == "installed", onClick = { categoryFilter = "installed" })
+                        }
                         SelectableChip("编译器与运行时 ($compilerCount)", selected = categoryFilter == "compiler", onClick = { categoryFilter = "compiler" })
                         SelectableChip("SDK 与构建 ($sdkCount)", selected = categoryFilter == "sdk", onClick = { categoryFilter = "sdk" })
                     }
@@ -393,12 +470,10 @@ fun ToolchainStudioScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
             busy = busyOp,
             onInstall = { ver, setDef, targets, aptComps ->
                 manageTarget = null
-                localBusyOp = true
-                scope.launch {
-                    try { app.toolchains.installToolchain(freshItem.id, ver, setDef, targets, aptComps) }
-                    catch (e: Exception) { app.conversations.notify("安装失败：${e.message}") }
-                    finally { localBusyOp = false }
-                }
+                app.toolchains.launchInstall(freshItem.id, ver, setDef, targets, aptComps)
+            },
+            onJumpToToolchain = { targetId ->
+                tcSnap.toolchains.find { it.id == targetId }?.let { target -> manageTarget = target to "" }
             },
             onUseVersion = { ver ->
                 localBusyOp = true

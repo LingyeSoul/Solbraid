@@ -25,8 +25,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -97,6 +99,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     var sysSheetHost by remember { mutableStateOf<PcHostInfo?>(null) }
 
     var tapMode by rememberSaveable { mutableStateOf("click") } // "click" | "double_click" | "right_click" | "drag"
+    var showCoordGrid by rememberSaveable { mutableStateOf(false) }
     var refreshMode by rememberSaveable { mutableStateOf("manual") } // "manual" | "auto2s" | "stream"
     var selectedMonitor by rememberSaveable { mutableIntStateOf(0) } // 0..N or -1 (all)
     var zoom by remember { mutableFloatStateOf(1f) }
@@ -612,6 +615,17 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                             contentScale = ContentScale.FillBounds,
                                             modifier = Modifier.fillMaxSize(),
                                         )
+                                        if (showCoordGrid) {
+                                            Canvas(Modifier.fillMaxSize()) {
+                                                val lineCol = DarkOverlayTokens.pointerPrimary.copy(alpha = 0.28f)
+                                                for (k in 1..9) {
+                                                    val x = size.width * k / 10f
+                                                    val y = size.height * k / 10f
+                                                    drawLine(lineCol, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f / zoom)
+                                                    drawLine(lineCol, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f / zoom)
+                                                }
+                                            }
+                                        }
                                         lastTapMarker?.let { (nx, ny) ->
                                             Canvas(Modifier.fillMaxSize()) {
                                                 val c = Offset(nx * size.width, ny * size.height)
@@ -622,6 +636,22 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                                     drawCircle(DarkOverlayTokens.pointerSecondary, radius = 14f / zoom, center = s, style = Stroke(width = 3f / zoom))
                                                 }
                                             }
+                                        }
+                                    }
+                                    if (showCoordGrid && lastTapMarker != null) {
+                                        val (lx, ly) = lastTapMarker!!
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = DarkOverlayTokens.chrome.copy(alpha = 0.82f),
+                                            modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
+                                        ) {
+                                            Text(
+                                                "坐标 (${(lx * frameBitmap.width).toInt()}, ${(ly * frameBitmap.height).toInt()}) · ${(lx * 100).toInt()}%, ${(ly * 100).toInt()}%",
+                                                fontFamily = Mono,
+                                                fontSize = 10.sp,
+                                                color = DarkOverlayTokens.pointerPrimary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            )
                                         }
                                     }
                                 } else {
@@ -640,11 +670,16 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                     }
                                 }
                             }
-                            SegmentedPillBar(
-                                options = listOf("click" to "单击", "double_click" to "双击", "right_click" to "右键", "drag" to "拖拽"),
-                                selected = tapMode,
-                                onSelect = { tapMode = it; dragOrigin = null },
-                            )
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Box(Modifier.weight(1f)) {
+                                    SegmentedPillBar(
+                                        options = listOf("click" to "单击", "double_click" to "双击", "right_click" to "右键", "drag" to "拖拽"),
+                                        selected = tapMode,
+                                        onSelect = { tapMode = it; dragOrigin = null },
+                                    )
+                                }
+                                SelectableChip(text = "坐标网格", selected = showCoordGrid, onClick = { showCoordGrid = !showCoordGrid })
+                            }
                         }
                     }
 

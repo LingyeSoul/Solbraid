@@ -20,6 +20,8 @@ internal data class ConversationSnapshot(
     val updatedAtMs: Long,
     val model: String?,
     val items: List<TimelineItem>,
+    val turnDurations: Map<String, Long> = emptyMap(),
+    val historyCursor: String? = null,
 )
 
 internal class ConversationSnapshotCache(
@@ -56,7 +58,7 @@ internal class ConversationSnapshotCache(
             }
         }
         mixStr(model)
-        val slice = if (items.size > maxItemsPerSnapshot) items.takeLast(maxItemsPerSnapshot) else items
+        val slice = alignSnapshotSlice(items, maxItemsPerSnapshot)
         mix(slice.size.toLong())
         for (item in slice) {
             mixStr(item.id)
@@ -98,13 +100,19 @@ internal class ConversationSnapshotCache(
         return h
     }
 
-    /** 保存指纹快照并切分定长分块；基于实际持久化字节（含模型名与全部截断后内容）计算指纹，零漏检、指纹一致时跳过磁盘 IO 返回 false。 */
+    /** 保存指纹快照并切分定长分块；按用户提问轮次边界对齐切窗，确保末轮结构与权威加载完全一致，杜绝水合换页闪跳。 */
     fun save(key: ConversationKey, state: ConversationState): Boolean {
         if (state.items.isEmpty() || state.running) return false
-        val slice = if (state.items.size > maxItemsPerSnapshot) state.items.takeLast(maxItemsPerSnapshot) else state.items
+        val slice = alignSnapshotSlice(state.items, maxItemsPerSnapshot)
+        val sliceUserIds = slice.asSequence().filterIsInstance<TimelineItem.UserMessage>().mapTo(HashSet()) { it.id }
+        val filteredDurations = state.turnDurations.filterKeys { it in sliceUserIds }
         val payloadBytes = serializeItems(slice).toString().toByteArray(Charsets.UTF_8)
-        val modelBytes = (state.model ?: "").toByteArray(Charsets.UTF_8)
-        val fp = fnv1a64(payloadBytes, fnv1a64(modelBytes))
+        val metaJson = JSONObject()
+            .put("model", state.model ?: JSONObject.NULL)
+            .put("cursor", state.historyCursor ?: JSONObject.NULL)
+            .put("durations", JSONObject().apply { filteredDurations.forEach { (k, v) -> put(k, v) } })
+            .toString()
+        val fp = fnv1a64(payloadBytes, fnv1a64(metaJson.toByteArray(Charsets.UTF_8)))
         if (savedFingerprints[key.route] == fp) return false
 
         val dir = slotDir(key)
@@ -142,6 +150,7 @@ internal class ConversationSnapshotCache(
         }
 
         val now = System.currentTimeMillis()
+        val durationsObj = JSONObject().apply { filteredDurations.forEach { (k, v) -> put(k, v) } }
         val headerJson = JSONObject()
             .put("version", SCHEMA_VERSION)
             .put("route", key.route)
@@ -150,6 +159,8 @@ internal class ConversationSnapshotCache(
             .put("chunkCount", chunkCount)
             .put("updatedAtMs", now)
             .put("model", state.model ?: JSONObject.NULL)
+            .put("historyCursor", state.historyCursor ?: JSONObject.NULL)
+            .put("turnDurations", durationsObj)
             .toString()
         val tmpHeader = File(dir, "$HEADER_FILE.tmp")
         tmpHeader.writeText(headerJson, Charsets.UTF_8)
@@ -185,12 +196,25 @@ internal class ConversationSnapshotCache(
             val fp = header.optLong("fingerprint", computeFingerprint(items))
             savedFingerprints[key.route] = fp
             headerFile.setLastModified(System.currentTimeMillis())
+            val restoredDurations = buildMap<String, Long> {
+                val durObj = header.optJSONObject("turnDurations")
+                if (durObj != null) {
+                    val keys = durObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = durObj.optLong(k, -1L)
+                        if (v >= 0L) put(k, v)
+                    }
+                }
+            }
             ConversationSnapshot(
                 fingerprint = fp,
                 completeBlocks = header.optInt("completeBlocks", items.size),
                 updatedAtMs = header.optLong("updatedAtMs", 0L),
                 model = header.optString("model").takeIf { it.isNotBlank() && it != "null" },
                 items = items,
+                turnDurations = restoredDurations,
+                historyCursor = header.optString("historyCursor").takeIf { it.isNotBlank() && it != "null" },
             )
         }.getOrNull()
     }
@@ -198,6 +222,20 @@ internal class ConversationSnapshotCache(
     fun delete(key: ConversationKey) {
         savedFingerprints.remove(key.route)
         runCatching { slotDir(key).deleteRecursively() }
+    }
+
+    /** 彻底清理某个 Agent / 克隆体名下的全部快照缓存（零残留）。 */
+    fun purgeEngine(engineId: String) {
+        val prefix = "$engineId/"
+        savedFingerprints.keys.filter { it.startsWith(prefix) }.forEach { savedFingerprints.remove(it) }
+        val dirs = rootDir.listFiles { f -> f.isDirectory } ?: return
+        for (d in dirs) {
+            val route = runCatching {
+                val h = File(d, HEADER_FILE)
+                if (h.isFile) JSONObject(h.readText(Charsets.UTF_8)).optString("route", "") else ""
+            }.getOrDefault("")
+            if (route.startsWith(prefix)) runCatching { d.deleteRecursively() }
+        }
     }
 
     private fun slotDir(key: ConversationKey): File {
@@ -401,13 +439,38 @@ internal class ConversationSnapshotCache(
     }
 
     companion object {
-        private const val SCHEMA_VERSION = 1
+        private const val SCHEMA_VERSION = 2
         private const val HEADER_FILE = "header.json"
         private const val DEFAULT_CHUNK_BYTES = 256 * 1024
         private const val MAX_CHUNKS = 64
-        private const val DEFAULT_MAX_ITEMS = 48
+        private const val DEFAULT_MAX_ITEMS = 512
+        private const val MAX_SINGLE_TURN_ITEMS = 640
         private const val DEFAULT_MAX_CONVERSATIONS = 48
         private const val MAX_TEXT_FIELD = 64 * 1024
         private const val MAX_TOOL_FIELD = 16 * 1024
+
+        /**
+         * 将快照窗口起点对齐到最近的 `UserMessage` 轮次边界，避免腰斩轮次导致预水合阶段生成临时无头 TurnBlock ID，
+         * 在权威历史加载完成时因 key 突变引发整块重建与跳动。
+         */
+        internal fun alignSnapshotSlice(items: List<TimelineItem>, maxItems: Int = DEFAULT_MAX_ITEMS): List<TimelineItem> {
+            if (items.size <= maxItems) return items
+            val rawStart = (items.size - maxItems).coerceAtLeast(0)
+            if (items[rawStart] is TimelineItem.UserMessage) return items.subList(rawStart, items.size)
+            // 优先向后找窗口内第一个完整用户轮次起点，保证总条目严格 <= maxItems 且所有轮次都完整
+            for (i in (rawStart + 1) until items.size) {
+                if (items[i] is TimelineItem.UserMessage) {
+                    return items.subList(i, items.size)
+                }
+            }
+            // 若末轮本身极长（单轮超过 maxItems），在安全上限内向前追溯到该末轮的 UserMessage
+            val minBackStart = (items.size - maxOf(maxItems, MAX_SINGLE_TURN_ITEMS)).coerceAtLeast(0)
+            for (i in (rawStart - 1) downTo minBackStart) {
+                if (items[i] is TimelineItem.UserMessage) {
+                    return items.subList(i, items.size)
+                }
+            }
+            return items.subList(rawStart, items.size)
+        }
     }
 }

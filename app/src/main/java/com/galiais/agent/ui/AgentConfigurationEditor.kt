@@ -29,39 +29,148 @@ fun ProviderModelEffortsCard(app: GaliaisApplication, agentId: String) {
     if (provider.isRoutingGroup) return
     val model = settings.defaultModelFor(kind) ?: provider.models.firstOrNull() ?: return
     val runtime by app.runtime.snapshot.collectAsState()
-    var selected by remember(provider, model) { mutableStateOf(provider.reasoningEffortsFor(model)) }
-    var edited by remember(provider, model) { mutableStateOf(false) }
-    LaunchedEffect(provider, model, runtime.ready) {
+    var selectedEfforts by remember(provider.id, model) {
+        mutableStateOf(provider.reasoningEffortsFor(model, extraCustomEfforts = settings.customReasoningEfforts))
+    }
+    var selectedTiers by remember(provider.id, model) {
+        mutableStateOf(provider.serviceTiersFor(model, extraCustomTiers = settings.customServiceTiers).map { it.id })
+    }
+    var edited by remember(provider.id, model) { mutableStateOf(false) }
+    var showCustomEffortDialog by remember { mutableStateOf(false) }
+    var showCustomTierDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(provider.id, model, runtime.ready) {
         if (!runtime.ready) return@LaunchedEffect
         val reported = try { app.conversations.adapter(kind).models(null).selectedModel(model) }
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { null }
-        if (!edited && reported != null) selected = reported.reasoningEfforts()
+        if (!edited && reported != null) {
+            selectedEfforts = reported.reasoningEfforts()
+            if (kind.isCodexFamily) {
+                selectedTiers = reported.serviceTiers.map { it.id }
+            }
+        }
     }
+
+    val effortPool = remember(settings.customReasoningEfforts, selectedEfforts) {
+        (REASONING_EFFORT_VALUES + settings.customReasoningEfforts + selectedEfforts).distinct()
+    }
+    val tierPool = remember(settings.customServiceTiers, selectedTiers) {
+        (SERVICE_TIER_VALUES + settings.customServiceTiers + selectedTiers).distinct()
+    }
+
     CrispCard {
-        Text("服务商模型能力 · ${provider.name}", style = MaterialTheme.typography.titleSmall, color = G.ink)
-        Text(model, style = MaterialTheme.typography.bodyMedium, color = G.ink)
-        Text("保存后覆盖自动识别的推理档位，三端共用；全取消可隐藏选项。",
-            style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            REASONING_EFFORT_VALUES.filterNot { it == "none" || it == "minimal" }.forEach { value ->
-                SelectableChip(effortLabel(value), selected = value in selected, onClick = {
-                    edited = true
-                    selected = if (value in selected) selected - value else selected + value
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("服务商模型能力 · ${provider.name}", style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+                Text(model, style = MaterialTheme.typography.bodyMedium, color = G.ink, fontFamily = Mono)
+                Text(
+                    "自定义当前模型启用的推理强度与速度档位，支持新增或删除自定义项。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = G.inkMuted,
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text("推理强度", style = MaterialTheme.typography.labelMedium, color = G.inkMuted, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                TagPill("+ 自定义", fg = G.accent, bg = G.accentContainer, onClick = { showCustomEffortDialog = true })
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                effortPool.forEach { value ->
+                    SelectableChip(effortLabel(value), selected = value in selectedEfforts, onClick = {
+                        edited = true
+                        selectedEfforts = if (value in selectedEfforts) selectedEfforts - value else selectedEfforts + value
+                    })
+                }
+            }
+            if (kind.isCodexFamily) {
+                Hairline()
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("速度档位", style = MaterialTheme.typography.labelMedium, color = G.inkMuted, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    TagPill("+ 自定义", fg = G.accent, bg = G.accentContainer, onClick = { showCustomTierDialog = true })
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    tierPool.forEach { tierId ->
+                        SelectableChip(serviceTierLabel(tierId), selected = tierId in selectedTiers, onClick = {
+                            edited = true
+                            selectedTiers = if (tierId in selectedTiers) selectedTiers - tierId else selectedTiers + tierId
+                        })
+                    }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SecondaryPillButton("保存模型能力", onClick = {
+                    val updated = if (kind.isCodexFamily) {
+                        provider.copy(
+                            modelEfforts = provider.modelEfforts + (model to selectedEfforts),
+                            modelServiceTiers = provider.modelServiceTiers + (model to selectedTiers),
+                        )
+                    } else {
+                        provider.copy(modelEfforts = provider.modelEfforts + (model to selectedEfforts))
+                    }
+                    runCatching { app.settings.saveProvider(updated) }
+                        .onSuccess {
+                            edited = false
+                            app.conversations.notify("已保存 ${provider.name} / $model 的能力档位")
+                        }
+                        .onFailure { app.conversations.notify("保存失败：${it.message}") }
+                })
+                SecondaryPillButton("恢复默认", onClick = {
+                    val updated = provider.copy(
+                        modelEfforts = provider.modelEfforts - model,
+                        modelServiceTiers = provider.modelServiceTiers - model,
+                    )
+                    runCatching { app.settings.saveProvider(updated) }
+                        .onSuccess {
+                            edited = false
+                            app.conversations.notify("已恢复 ${provider.name} / $model 自动识别")
+                        }
+                        .onFailure { app.conversations.notify("保存失败：${it.message}") }
                 })
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SecondaryPillButton("保存模型能力", onClick = {
-                runCatching { app.settings.saveProvider(provider.copy(modelEfforts = provider.modelEfforts + (model to selected))) }
-                    .onSuccess { app.conversations.notify("已保存 ${provider.name} / $model 的推理档位") }
-                    .onFailure { app.conversations.notify("保存失败：${it.message}") }
-            })
-            SecondaryPillButton("恢复自动识别", onClick = {
-                runCatching { app.settings.saveProvider(provider.copy(modelEfforts = provider.modelEfforts - model)) }
-                    .onFailure { app.conversations.notify("保存失败：${it.message}") }
-            })
-        }
+    }
+
+    if (showCustomEffortDialog) {
+        CustomModelOptionDialog(
+            title = "自定义推理强度",
+            placeholder = "例如：deep、turbo、xhigh",
+            hint = "添加后将自动勾选并加入全局可选列表，点击已有标签可删除。",
+            customItems = settings.customReasoningEfforts,
+            onAdd = { raw ->
+                val added = app.settings.addCustomReasoningEffort(raw)
+                edited = true
+                if (added !in selectedEfforts) selectedEfforts = selectedEfforts + added
+                app.conversations.notify("已添加自定义推理强度：$added")
+            },
+            onDelete = { value ->
+                edited = true
+                selectedEfforts = selectedEfforts.filterNot { it.equals(value, ignoreCase = true) }
+                app.conversations.removeCustomReasoningEffort(value)
+                app.conversations.notify("已删除自定义推理强度：$value")
+            },
+            onDismiss = { showCustomEffortDialog = false },
+        )
+    }
+    if (showCustomTierDialog) {
+        CustomModelOptionDialog(
+            title = "自定义速度档位",
+            placeholder = "例如：ultrafast、turbo、batch",
+            hint = "已内置 Fast、Ultrafast、Flex；可继续添加服务商支持的自定义速度档位，点击已有标签可删除。",
+            customItems = settings.customServiceTiers,
+            onAdd = { raw ->
+                val added = app.settings.addCustomServiceTier(raw)
+                edited = true
+                if (added !in selectedTiers) selectedTiers = selectedTiers + added
+                app.conversations.notify("已添加自定义速度档位：${serviceTierLabel(added)}")
+            },
+            onDelete = { value ->
+                edited = true
+                selectedTiers = selectedTiers.filterNot { it.equals(value, ignoreCase = true) }
+                app.conversations.removeCustomServiceTier(value)
+                app.conversations.notify("已删除自定义速度档位：$value")
+            },
+            onDismiss = { showCustomTierDialog = false },
+        )
     }
 }
 

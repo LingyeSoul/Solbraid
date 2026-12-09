@@ -15,6 +15,7 @@ import com.galiais.agent.ui.AccentKind
 import com.galiais.agent.ui.AdaptiveStreamSmoother
 import com.galiais.agent.ui.AnalyticalShadowShaders
 import com.galiais.agent.ui.ChatAnchorSpacerMath
+import com.galiais.agent.ui.ChatHistoryPullMath
 import com.galiais.agent.ui.CodePalettes
 import com.galiais.agent.ui.GaliaisMotion
 import com.galiais.agent.ui.MarkdownGuards
@@ -466,5 +467,31 @@ class FlagshipUxBenchmarkTest {
         val uniqueStreamSnippet = "val streamOnlyUniqueMarker_${System.nanoTime()} = 42"
         SyntaxHighlight.highlight(uniqueStreamSnippet, "kotlin", CodePalettes.githubDark, cacheResult = false)
         assertNull("流式中间版本不应写入静态 LRU 缓存", SyntaxHighlight.peekCached(uniqueStreamSnippet, "kotlin", CodePalettes.githubDark))
+    }
+
+    @Test
+    fun historyPullMathMaintainsMonotonicDampingInverseAndPrefetchBounds() {
+        val maxPx = 264f
+        assertEquals(0f, ChatHistoryPullMath.dampedPullPx(0f, maxPx), 1e-4f)
+        assertEquals(0f, ChatHistoryPullMath.dampedPullPx(-10f, maxPx), 1e-4f)
+        val p1 = ChatHistoryPullMath.dampedPullPx(60f, maxPx)
+        val p2 = ChatHistoryPullMath.dampedPullPx(180f, maxPx)
+        val p3 = ChatHistoryPullMath.dampedPullPx(1000f, maxPx)
+        assertTrue("阻尼曲线应严格单调递增且受限于 maxPx", p1 > 0f && p2 > p1 && p3 > p2 && p3 < maxPx)
+
+        // 中途反算初值可无跳变还原原始拉动距离
+        val recovered = ChatHistoryPullMath.inverseDampedPullPx(p2, maxPx)
+        assertEquals(180f, recovered, 0.25f)
+        assertEquals(p2, ChatHistoryPullMath.dampedPullPx(recovered, maxPx), 0.1f)
+
+        // 预加载阈值动态放宽且上下界可控
+        assertEquals(-1, ChatHistoryPullMath.prefetchTriggerIndex(0))
+        assertEquals(6, ChatHistoryPullMath.prefetchTriggerIndex(12))
+        assertEquals(9, ChatHistoryPullMath.prefetchTriggerIndex(36))
+        assertEquals(14, ChatHistoryPullMath.prefetchTriggerIndex(120))
+
+        // 同步露头滚距满足最小露头与单调叠加
+        assertEquals(64f, ChatHistoryPullMath.computePeekScrollPx(0f, 42f, 64f), 1e-4f)
+        assertEquals(90f, ChatHistoryPullMath.computePeekScrollPx(48f, 42f, 64f), 1e-4f)
     }
 }

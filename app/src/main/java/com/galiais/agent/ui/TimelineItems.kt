@@ -46,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -118,18 +119,26 @@ fun TimelineItemView(
     onCancelDelegation: (String) -> Unit = {},
     onQuote: ((String) -> Unit)? = null,
     onEditResend: (() -> Unit)? = null,
+    onRegenerate: (() -> Unit)? = null,
     onRevert: ((String) -> Unit)? = null,
     onForkAt: (() -> Unit)? = null,
     isEditing: Boolean = false,
     expandThinking: Boolean = false,
     onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
     onInspectSubagent: ((String?) -> Unit)? = null,
+    onApprovePlan: ((TimelineItem.Plan) -> Unit)? = null,
+    onRevisePlan: ((TimelineItem.Plan, String) -> Unit)? = null,
 ) {
     when (item) {
-        is TimelineItem.UserMessage -> UserMessageBubble(item, onQuote, onEditResend, onRevert, onForkAt, isEditing)
+        is TimelineItem.UserMessage -> UserMessageBubble(item, onQuote, onEditResend, onRegenerate, onRevert, onForkAt, isEditing)
         is TimelineItem.AgentMessage -> AgentMessageView(item, onQuote, onOpenArtifact = onOpenArtifact)
         is TimelineItem.Reasoning -> ThinkingBlock(item, initiallyOpen = expandThinking)
-        is TimelineItem.Plan -> PlanArtifactCard(item = item, onOpenArtifact = onOpenArtifact)
+        is TimelineItem.Plan -> PlanArtifactCard(
+            item = item,
+            onOpenArtifact = onOpenArtifact,
+            onApprovePlan = onApprovePlan?.let { cb -> { cb(item) } },
+            onRevisePlan = onRevisePlan?.let { cb -> { fb -> cb(item, fb) } },
+        )
         is TimelineItem.CommandRun -> CommandCard(item)
         is TimelineItem.FileEdit -> FileEditCard(item)
         is TimelineItem.ToolCall -> SmartToolCallCard(item, onOpenArtifact = onOpenArtifact, onInspectSubagent = onInspectSubagent)
@@ -152,12 +161,13 @@ fun TimelineItemView(
                     tint = if (item.error) G.danger else G.inkMuted,
                     modifier = Modifier.size(15.dp),
                 )
-                Text(
-                    item.text,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (item.error) G.danger else G.inkMuted,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
+                SelectionContainer(modifier = Modifier.weight(1f, fill = false)) {
+                    Text(
+                        item.text,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (item.error) G.danger else G.inkMuted,
+                    )
+                }
             }
         }
     }
@@ -168,6 +178,7 @@ internal fun UserMessageBubble(
     item: TimelineItem.UserMessage,
     onQuote: ((String) -> Unit)?,
     onEditResend: (() -> Unit)? = null,
+    onRegenerate: (() -> Unit)? = null,
     onRevert: ((String) -> Unit)? = null,
     onForkAt: (() -> Unit)? = null,
     isEditing: Boolean = false,
@@ -221,6 +232,11 @@ internal fun UserMessageBubble(
                             onEditResend()
                             true
                         })
+                        if (onRegenerate != null) add(CustomAccessibilityAction("重新生成回复") {
+                            showActions = false
+                            onRegenerate()
+                            true
+                        })
                     }
                 }
                 .pointerInput(Unit) {
@@ -252,20 +268,69 @@ internal fun UserMessageBubble(
                     MessageImages(item.images, item.imageCount, onLongClick = { showActions = !showActions })
                 }
                 if (item.text.isNotEmpty()) {
-                    val prefs = RPrefs
-                    val shouldRender = remember(item.text, prefs.shouldRenderUserMessages, prefs.renderMathFormulas) {
-                        prefs.shouldRenderUserMessages && hasRichRenderableContent(item.text, prefs.renderMathFormulas)
+                    val sessionRefs = remember(item.text) { ConversationKey.extractSessionLinks(item.text) }
+                    val displayText = remember(item.text, sessionRefs) {
+                        if (sessionRefs.isEmpty()) item.text else ConversationKey.stripSessionLinksForDisplay(item.text)
                     }
-                    if (shouldRender) {
-                        Markdown(
-                            text = item.text,
-                            compact = false,
-                            sourceItemId = item.id,
-                            overrideTextColor = G.onUserBubble,
-                        )
-                    } else {
-                        SelectionContainer {
-                            Text(item.text, style = MaterialTheme.typography.bodyLarge, color = G.onUserBubble)
+                    if (displayText.isNotEmpty()) {
+                        val prefs = RPrefs
+                        val shouldRender = remember(displayText, prefs.shouldRenderUserMessages, prefs.renderMathFormulas) {
+                            prefs.shouldRenderUserMessages && hasRichRenderableContent(displayText, prefs.renderMathFormulas)
+                        }
+                        if (shouldRender) {
+                            Markdown(
+                                text = displayText,
+                                compact = false,
+                                sourceItemId = item.id,
+                                overrideTextColor = G.onUserBubble,
+                            )
+                        } else {
+                            SelectionContainer {
+                                Text(displayText, style = MaterialTheme.typography.bodyLarge, color = G.onUserBubble)
+                            }
+                        }
+                    }
+                    if (sessionRefs.isNotEmpty()) {
+                        val openSession = LocalSessionLinkHandler.current
+                        val resolveTitle = LocalSessionTitleResolver.current
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            sessionRefs.forEach { ref ->
+                                val chipLabel = remember(ref, resolveTitle) { ref.sessionBadgeLabel(resolveTitle?.invoke(ref)) }
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(D.shape(8.dp))
+                                        .clickable(enabled = openSession != null, role = Role.Button) {
+                                            openSession?.invoke(ref)
+                                        },
+                                    shape = D.shape(8.dp),
+                                    color = G.onUserBubble.copy(alpha = if (G.dark) 0.14f else 0.10f),
+                                    border = BorderStroke(0.6.dp, G.onUserBubble.copy(alpha = 0.22f)),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        AgentAppIcon(engine = ref.engine, size = 13.dp)
+                                        Text(
+                                            text = chipLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = G.onUserBubble,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "↗",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = G.onUserBubble.copy(alpha = 0.72f),
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -293,6 +358,24 @@ internal fun UserMessageBubble(
                     ) {
                         Icon(GaliaisIcons.Edit, contentDescription = null, tint = G.accent, modifier = Modifier.size(12.5.dp))
                         Text("编辑重发", style = MaterialTheme.typography.labelSmall, color = G.accent, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (onRegenerate != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(D.shape(7.dp))
+                            .background(G.surfaceSubtle)
+                            .clickable {
+                                haptics.clockTick()
+                                showActions = false
+                                onRegenerate()
+                            }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+                    ) {
+                        Icon(GaliaisIcons.Refresh, contentDescription = null, tint = G.ink, modifier = Modifier.size(12.5.dp))
+                        Text("重试", style = MaterialTheme.typography.labelSmall, color = G.ink, fontWeight = FontWeight.Medium)
                     }
                 }
                 if (item.text.isNotBlank()) {
@@ -432,6 +515,20 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall) {
     val input = item.input.takeUnless { it.isBlank() || it.trim() in setOf("{}", "null") }
     val output = item.result?.takeIf { it.isNotBlank() }
     var viewingInput by rememberSaveable(item.id) { mutableStateOf<Boolean?>(null) }
+    var inputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
+    var outputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
+    val inputIsJson = remember(input) {
+        val t = input?.trim().orEmpty()
+        (t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))
+    }
+    val outputIsJson = remember(output) {
+        val t = output?.trim().orEmpty()
+        (t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))
+    }
+    val grepHits = remember(item.name, output) { if (output != null) parseGrepHits(item.name, output) else emptyList() }
+    val webCitations = remember(item.name, output) { if (output != null) parseWebCitations(item.name, output) else emptyList() }
+    val dirEntries = remember(item.name, output) { if (output != null) parseDirectoryTree(item.name, output) else emptyList() }
+    val testReport = remember(item.name, output) { if (output != null) parseTestBuildReport(item.name, output, null) else null }
     val inputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, input) {
         input?.let { buildTruncationNotice(it, 12_000) }
     }
@@ -439,26 +536,48 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall) {
         output?.let { buildTruncationNotice(it, 24_000) }
     }
     Column(Modifier.fillMaxWidth().testTag("tool-details-${item.id}"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (testReport != null) TestBuildReportCard(testReport)
+        if (webCitations.isNotEmpty()) WebCitationVisualCard(webCitations)
+        if (grepHits.isNotEmpty()) GrepHitsVisualCard(grepHits)
+        if (dirEntries.isNotEmpty() && grepHits.isEmpty()) DirectoryTreeVisualCard(dirEntries)
         if (input != null) {
-            Text("参数", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
-            Box(Modifier.fillMaxWidth().heightIn(max = 170.dp).verticalScroll(rememberScrollState()).testTag("tool-input-${item.id}")) {
-                CodeBlock(
-                    input.take(12_000), "json",
-                    copyText = input,
-                    truncationNotice = inputNotice,
-                    onViewFull = { viewingInput = true },
-                )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("参数", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                if (inputIsJson) {
+                    CompactActionButton(if (inputTreeMode) "源码" else "树形", onClick = { inputTreeMode = !inputTreeMode })
+                }
+            }
+            if (inputTreeMode && inputIsJson) {
+                InlineJsonTreeCard(input)
+            } else {
+                Box(Modifier.fillMaxWidth().heightIn(max = 170.dp).verticalScroll(rememberScrollState()).testTag("tool-input-${item.id}")) {
+                    CodeBlock(
+                        input.take(12_000), "json",
+                        copyText = input,
+                        truncationNotice = inputNotice,
+                        onViewFull = { viewingInput = true },
+                    )
+                }
             }
         }
         if (output != null) {
-            Text("结果", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
-            Box(Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()).testTag("tool-output-${item.id}")) {
-                CodeBlock(
-                    output.take(24_000), "txt",
-                    copyText = output,
-                    truncationNotice = outputNotice,
-                    onViewFull = { viewingInput = false },
-                )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("结果", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                if (outputIsJson) {
+                    CompactActionButton(if (outputTreeMode) "源码" else "树形", onClick = { outputTreeMode = !outputTreeMode })
+                }
+            }
+            if (outputTreeMode && outputIsJson) {
+                InlineJsonTreeCard(output)
+            } else {
+                Box(Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()).testTag("tool-output-${item.id}")) {
+                    CodeBlock(
+                        output.take(24_000), "txt",
+                        copyText = output,
+                        truncationNotice = outputNotice,
+                        onViewFull = { viewingInput = false },
+                    )
+                }
             }
         }
         if (input == null && output == null) {
@@ -741,6 +860,34 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             ToolCallMeta("删除文件", pathSummary(), "warning", ToolCallKind.DELETE_FILE)
         lower == "edit" || lower == "write" || lower == "multiedit" || lower.startsWith("edit ") || lower.startsWith("write ") || lower.contains("edit_file") || lower.contains("write_file") || lower.contains("create_file") || lower.contains("replace") || lower.contains("patch") || lower.contains("notebookedit") ->
             ToolCallMeta("编辑文件", pathSummary(), "codex", ToolCallKind.EDIT_FILE)
+        lower == "toolsearch" || lower == "tool_search" ->
+            ToolCallMeta("加载工具", str("query", "name") ?: plainFallback ?: "按需发现工具", "accent", ToolCallKind.GENERIC)
+        lower == "subagenthandback" || lower == "subagent_handback" ->
+            ToolCallMeta("子代理交接", str("summary", "reason", "agentId") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
+        lower == "artifact" ->
+            ToolCallMeta("生成产物", str("title", "name", "id", "path") ?: plainFallback ?: cleanName, "claude", ToolCallKind.PLAN_TODO)
+        lower == "enterplanmode" || lower == "exitplanmode" ->
+            ToolCallMeta("计划模式", if (lower == "enterplanmode") "进入计划模式" else "提交方案审核", "accent", ToolCallKind.PLAN_TODO)
+        lower == "enterworktree" || lower == "exitworktree" ->
+            ToolCallMeta("工作树", str("name", "branch", "path") ?: if (lower == "enterworktree") "创建隔离工作树" else "退出工作树", "codex", ToolCallKind.LIST_DIR)
+        lower == "lsp" ->
+            ToolCallMeta("语言服务", str("operation", "symbol", "filePath", "file_path") ?: plainFallback ?: cleanName, "accent", ToolCallKind.SEARCH_CODE)
+        lower.startsWith("cron") || lower == "schedule" ->
+            ToolCallMeta("定时任务", str("Prompt", "prompt", "CronExpression", "cron", "DurationSeconds") ?: plainFallback ?: cleanName, "accent", ToolCallKind.TERMINAL)
+        lower == "sleep" ->
+            ToolCallMeta("等待休眠", str("duration", "seconds", "reason") ?: plainFallback ?: cleanName, "accent", ToolCallKind.GENERIC)
+        lower == "subagentactivity" || lower == "sub_agent_activity" ->
+            ToolCallMeta("子代理动态", str("summary", "status", "agent") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
+        lower == "run_workflow" ->
+            ToolCallMeta("工作流", str("Description", "description", "ScriptPath") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
+        lower == "swarm" ->
+            ToolCallMeta("多代理集群", str("action", "name", "title", "brief") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
+        lower == "manage_task" ->
+            ToolCallMeta("后台任务", str("Action", "action", "TaskId") ?: plainFallback ?: cleanName, "codex", ToolCallKind.TERMINAL)
+        lower == "send_message" ->
+            ToolCallMeta("代理通信", str("Recipient", "recipient", "Message", "message") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
+        lower == "ask_question" || lower == "askuserquestion" ->
+            ToolCallMeta("向用户提问", str("question", "header") ?: plainFallback ?: "等待用户确认", "accent", ToolCallKind.GENERIC)
         lower == "websearch" || lower.contains("web_search") || lower.contains("search_web") || lower.contains("google_search") || name == "网页搜索" ->
             ToolCallMeta("网页搜索", str("query", "q") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_SEARCH)
         lower == "webfetch" || lower.contains("web_fetch") || lower.contains("fetch") || lower.contains("read_url") || lower.contains("browser") ->
@@ -752,7 +899,7 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         lower == "bash" || lower == "shell" || lower.contains("exec") || lower.contains("terminal") || lower.contains("run_command") ->
             ToolCallMeta("执行命令", str("command", "cmd", "CommandLine") ?: plainFallback ?: cleanName, "codex", ToolCallKind.TERMINAL)
         lower == "agent" || lower == "task" || lower.contains("subagent") || lower.contains("collab") || name.startsWith("子代理") ->
-            ToolCallMeta("子代理", str("description", "subagent_type", "prompt") ?: plainFallback ?: cleanName.removePrefix("子代理").trim().ifBlank { cleanName }, "claude", ToolCallKind.SUBAGENT)
+            ToolCallMeta("子代理", str("Role", "Name", "Description", "TypeName", "description", "subagent_type", "Prompt", "prompt") ?: plainFallback ?: cleanName.removePrefix("子代理").trim().ifBlank { cleanName }, "claude", ToolCallKind.SUBAGENT)
         lower == "skill" || lower.contains("skill") ->
             ToolCallMeta("技能", str("skill", "name") ?: plainFallback ?: cleanName, "warning", ToolCallKind.SKILL)
         lower == "todowrite" || lower.contains("todo") || lower == "update_plan" || lower == "update_steps" || lower == "update_focus" || lower == "task_boundary" || lower == "plan" ->
@@ -826,6 +973,9 @@ internal fun AgentMessageView(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                if (item.aborted) {
+                    TagPill("输出已中止", fg = G.warning, bg = G.warningTint)
+                }
                 Row(
                     modifier = Modifier
                         .clip(D.shape(6.dp))
@@ -905,6 +1055,18 @@ fun PlanArtifactCard(
     var open by rememberSaveable(item.id) { mutableStateOf(true) }
     var revising by remember(item.id) { mutableStateOf(false) }
     var reviseText by remember(item.id) { mutableStateOf("") }
+    var selectedPlanSection by remember(item.id) { mutableStateOf<String?>(null) }
+    val sectionAnnotations = remember(item.id) { mutableStateMapOf<String, String>() }
+    val planSections = remember(item.text) {
+        item.text.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("#") || it.matches(Regex("^\\d+\\.\\s+\\S+.*")) || it.startsWith("- [") }
+            .map { it.trimStart('#', ' ', '-', '*', '[', ']', 'x', 'X').trim().take(42) }
+            .filter { it.length >= 2 }
+            .distinct()
+            .take(10)
+            .toList()
+    }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
@@ -1038,28 +1200,68 @@ fun PlanArtifactCard(
                                 modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                if (planSections.isNotEmpty()) {
+                                    Text("点击计划章节定向批注（可选）：", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        planSections.forEach { sec ->
+                                            val annotated = sec in sectionAnnotations
+                                            SelectableChip(
+                                                text = if (annotated) "$sec ✓" else sec,
+                                                selected = selectedPlanSection == sec || annotated,
+                                                onClick = {
+                                                    selectedPlanSection = if (selectedPlanSection == sec) null else sec
+                                                    reviseText = sectionAnnotations[sec].orEmpty()
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
                                 GaliaisTextField(
                                     value = reviseText,
                                     onValueChange = { reviseText = it.take(1000) },
-                                    label = { Text("输入希望调整的细节或修改建议") },
+                                    label = {
+                                        Text(selectedPlanSection?.let { "针对「$it」的修改建议" } ?: "输入希望调整的细节或修改建议")
+                                    },
                                     shape = D.fieldShape,
                                     colors = galiaisTextFieldColors(),
                                     modifier = Modifier.fillMaxWidth(),
                                 )
+                                if (sectionAnnotations.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        sectionAnnotations.forEach { (sec, note) ->
+                                            Text("• [$sec] $note", style = MaterialTheme.typography.labelSmall, color = G.accent, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (selectedPlanSection != null && reviseText.isNotBlank()) {
+                                        SecondaryPillButton("暂存本节批注", onClick = {
+                                            sectionAnnotations[selectedPlanSection!!] = reviseText.trim()
+                                            reviseText = ""
+                                            selectedPlanSection = null
+                                        })
+                                    }
                                     PrimaryPillButton(
-                                        text = "发送修改意见",
-                                        enabled = reviseText.isNotBlank(),
+                                        text = if (sectionAnnotations.isNotEmpty()) "发送全部批注 (${sectionAnnotations.size + if (reviseText.isNotBlank()) 1 else 0})" else "发送修改意见",
+                                        enabled = reviseText.isNotBlank() || sectionAnnotations.isNotEmpty(),
                                         onClick = {
-                                            val fb = reviseText.trim()
+                                            val parts = mutableListOf<String>()
+                                            sectionAnnotations.forEach { (sec, note) -> parts += "- [$sec] $note" }
+                                            val cur = reviseText.trim()
+                                            if (cur.isNotEmpty()) {
+                                                parts += selectedPlanSection?.let { "- [$it] $cur" } ?: cur
+                                            }
+                                            val fb = parts.joinToString("\n").trim()
                                             if (fb.isNotEmpty()) {
                                                 onRevisePlan?.invoke(fb)
                                                 reviseText = ""
+                                                selectedPlanSection = null
+                                                sectionAnnotations.clear()
                                                 revising = false
                                             }
                                         },
                                     )
-                                    SecondaryPillButton("取消", onClick = { revising = false })
+                                    SecondaryPillButton("取消", onClick = { revising = false; selectedPlanSection = null })
                                 }
                             }
                         }
@@ -1394,8 +1596,11 @@ fun PlanChecklistCard(
 
 /** 结构化提问、Elicitation 表单与方案审批的时间线回执卡：确保用户提交选择后在对话流中清晰留痕。 */
 @Composable
-fun InteractionReceiptCard(item: TimelineItem.InteractionReceipt) {
-    var open by rememberSaveable(item.id) { mutableStateOf(item.entries.size <= 3 && item.entries.isNotEmpty()) }
+fun InteractionReceiptCard(
+    item: TimelineItem.InteractionReceipt,
+    initiallyExpanded: Boolean = item.entries.size <= 3 && item.entries.isNotEmpty(),
+) {
+    var open by rememberSaveable(item.id) { mutableStateOf(initiallyExpanded) }
     val declined = item.status == ItemStatus.DECLINED
     val icon = when (item.kind) {
         "elicitation" -> GaliaisIcons.Plug

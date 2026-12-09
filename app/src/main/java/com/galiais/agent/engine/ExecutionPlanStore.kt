@@ -36,5 +36,25 @@ internal class ExecutionPlanStore(private val directory: File) {
         } finally { temporary.delete() }
     }
 
+    fun copyMappedPlans(source: ConversationKey, target: ConversationKey, idMap: Map<String, String>) {
+        for ((oldId, newId) in idMap) {
+            val src = file(source, oldId)
+            if (!src.isFile) continue
+            runCatching {
+                val dst = file(target, newId)
+                check(dst.parentFile!!.isDirectory || dst.parentFile!!.mkdirs()) { "Unable to create execution history directory" }
+                val temporary = File.createTempFile("plan-", ".tmp", dst.parentFile)
+                try {
+                    temporary.outputStream().use { it.write(src.readBytes()); it.fd.sync() }
+                    check(temporary.renameTo(dst)) { "Unable to copy execution history" }
+                } finally { temporary.delete() }
+            }
+        }
+    }
+
     fun delete(key: ConversationKey) { conversation(key).deleteRecursively() }
+
+    fun deleteAll(keys: Collection<ConversationKey>) {
+        keys.forEach { runCatching { delete(it) } }
+    }
 }

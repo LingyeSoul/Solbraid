@@ -744,6 +744,25 @@ class NativeTerminalManager(
     fun openLocal(cwd: String, cols: Int = 80, rows: Int = 24): LiveTerminalSession =
         startLocal(cwd, cols, rows, null, null, null)
 
+    /** 在指定非默认 Linux 发行版环境（通过本地回环 PTY 桥接器）内打开统一多标签原生终端。 */
+    fun openLocalEnv(
+        cwd: String,
+        linuxEnvId: String,
+        linuxEnvLabel: String,
+        bridgePort: Int,
+        bridgeToken: String,
+        cols: Int = 80,
+        rows: Int = 24,
+    ): LiveTerminalSession {
+        val meta = jsonOf(
+            "linuxEnvId" to linuxEnvId,
+            "linuxEnvLabel" to linuxEnvLabel,
+            "linuxBridgePort" to bridgePort,
+            "linuxBridgeToken" to bridgeToken,
+        )
+        return startLocal(cwd, cols, rows, null, null, null, envBridge = meta)
+    }
+
     suspend fun openConversation(cwd: String, key: ConversationKey, cols: Int = 80, rows: Int = 24,
                                  replacing: String? = null): LiveTerminalSession {
         val options = prepareNativeCli(key)
@@ -762,14 +781,17 @@ class NativeTerminalManager(
     }
 
     private fun startLocal(cwd: String, cols: Int, rows: Int, conversation: ConversationKey?,
-                           options: JSONObject?, fingerprint: ByteArray?): LiveTerminalSession {
+                           options: JSONObject?, fingerprint: ByteArray?,
+                           envBridge: JSONObject? = null): LiveTerminalSession {
         check(runtime.hubAvailable) { "请先启动本地 Linux 运行环境" }
         check(sessionsFlow.value.size < MAX_SESSIONS) { "最多同时保持 $MAX_SESSIONS 个终端会话，请先关闭不用的标签" }
         val id = "loc-${UUID.randomUUID().toString().take(8)}"
         val shortTitle = cwd.trimEnd('/').substringAfterLast('/').ifBlank { "本地终端" }
+        val envPrefix = envBridge?.optString("linuxEnvLabel")?.takeIf { it.isNotBlank() }
+        val title = if (envPrefix != null) "[$envPrefix] $shortTitle" else shortTitle
         val session = LiveTerminalSession(
             id = id,
-            title = shortTitle,
+            title = title,
             cwd = cwd,
             sshHost = null,
             remoteCwd = "",
@@ -786,20 +808,27 @@ class NativeTerminalManager(
         )
         sessionsFlow.value = sessionsFlow.value + session
         refreshActiveFlag()
-        connectLocalInto(session, cwd, options)
+        connectLocalInto(session, cwd, options, envBridge)
         return session
     }
 
-    private fun connectLocalInto(session: LiveTerminalSession, cwd: String, options: JSONObject?) {
+    private fun connectLocalInto(session: LiveTerminalSession, cwd: String, options: JSONObject?, envBridge: JSONObject? = null) {
         val job = scope.launch {
             var socket: Socket? = null
             try {
                 if (options != null) prepareLocalRuntime() else runCatching { prepareLocalRuntime() }
                 val (c, r) = session.dimensions.value
+                val params = jsonOf("cwd" to cwd, "cols" to c.coerceIn(10, 500), "rows" to r.coerceIn(2, 300),
+                    "streamOnly" to true, "nativeCli" to options)
+                if (envBridge != null) {
+                    params.put("linuxEnvId", envBridge.optString("linuxEnvId", "default"))
+                    params.put("linuxEnvLabel", envBridge.optString("linuxEnvLabel", ""))
+                    params.put("linuxBridgePort", envBridge.optInt("linuxBridgePort", 0))
+                    params.put("linuxBridgeToken", envBridge.optString("linuxBridgeToken", ""))
+                }
                 val res = runtime.hubRequest(
                     "pty/open",
-                    jsonOf("cwd" to cwd, "cols" to c.coerceIn(10, 500), "rows" to r.coerceIn(2, 300),
-                        "streamOnly" to true, "nativeCli" to options),
+                    params,
                     timeoutMs = 20_000,
                 )
                 val sessJson = res.getJSONObject("session")

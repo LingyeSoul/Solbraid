@@ -1,7 +1,9 @@
 package com.galiais.agent.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -20,6 +22,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -51,6 +55,10 @@ internal fun ProjectPathPickerCard(projectPaths: List<String>, selectedCwd: Stri
 
 @Composable
 internal fun ToolchainOutputCard(res: ToolchainCmdResult, onDismiss: () -> Unit) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var copied by remember(res) { mutableStateOf(false) }
+    val text = remember(res) { listOf(res.stdout.trim(), res.stderr.trim()).filter { it.isNotBlank() }.joinToString("\n").takeLast(2400) }
     CrispCard(
         background = if (res.ok) G.surfaceSubtle else G.dangerTint.copy(alpha = 0.55f),
         borderColor = if (res.ok) G.border else G.danger.copy(alpha = 0.5f),
@@ -60,12 +68,19 @@ internal fun ToolchainOutputCard(res: ToolchainCmdResult, onDismiss: () -> Unit)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TagPill(if (res.ok) "通过 ${res.ms}ms" else "失败 (${res.exitCode})", fg = if (res.ok) G.success else G.danger, bg = if (res.ok) G.successTint else G.dangerTint)
                 Text(res.command, fontFamily = Mono, fontSize = 11.sp, color = G.ink, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (text.isNotBlank()) {
+                    CompactActionButton(text = if (copied) "已复制" else "复制", onClick = {
+                        scope.launch {
+                            clipboard.setClipEntry(ClipData.newPlainText("toolchain-output", text).toClipEntry())
+                            copied = true
+                        }
+                    })
+                }
                 CompactActionButton(text = "关闭", onClick = onDismiss)
             }
             if (res.artifactPath.isNotBlank()) {
                 Text("产物：${res.artifactPath} (${String.format("%.2f MB", res.artifactSize / 1048576.0)})", fontFamily = Mono, fontSize = 11.sp, color = G.success)
             }
-            val text = listOf(res.stdout.trim(), res.stderr.trim()).filter { it.isNotBlank() }.joinToString("\n").takeLast(1400)
             if (text.isNotBlank()) {
                 Column(Modifier.fillMaxWidth().clip(D.shape(8.dp)).background(G.surface).padding(8.dp)) {
                     Text(text, fontFamily = Mono, fontSize = 10.sp, lineHeight = 14.sp, color = G.ink)
@@ -91,6 +106,7 @@ internal fun ToolchainAptTab(
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var searchMode by remember { mutableStateOf("installed") }
+    var querying by remember { mutableStateOf(false) }
     var pendingConfirm by remember { mutableStateOf<Pair<String, String>?>(null) } // action to pkgName
 
     val curatedLibs = listOf("build-essential", "cmake", "clang", "ninja-build", "pkg-config", "xz-utils", "libssl-dev", "sqlite3", "ffmpeg", "jq")
@@ -112,13 +128,23 @@ internal fun ToolchainAptTab(
                     placeholder = "过滤已装包或搜索软件源",
                     modifier = Modifier.weight(1f),
                 )
-                CompactActionButton("已装", primary = searchMode == "installed", enabled = runtimeReady && !busy, onClick = {
+                CompactActionButton(if (querying && searchMode == "installed") "查询中" else "已装", primary = searchMode == "installed", enabled = runtimeReady && !busy && !querying, onClick = {
                     searchMode = "installed"
-                    scope.launch { runCatching { app.toolchains.queryApt("list", query.trim()) }.onFailure { app.conversations.notify("查询失败：${it.message}") } }
+                    querying = true
+                    scope.launch {
+                        try { app.toolchains.queryApt("list", query.trim()) }
+                        catch (e: Exception) { app.conversations.notify("查询失败：${e.message}") }
+                        finally { querying = false }
+                    }
                 })
-                CompactActionButton("搜源", primary = searchMode == "repo", enabled = runtimeReady && !busy && query.isNotBlank(), onClick = {
+                CompactActionButton(if (querying && searchMode == "repo") "搜索中" else "搜源", primary = searchMode == "repo", enabled = runtimeReady && !busy && !querying && query.isNotBlank(), onClick = {
                     searchMode = "repo"
-                    scope.launch { runCatching { app.toolchains.queryApt("search", query.trim()) }.onFailure { app.conversations.notify("搜索失败：${it.message}") } }
+                    querying = true
+                    scope.launch {
+                        try { app.toolchains.queryApt("search", query.trim()) }
+                        catch (e: Exception) { app.conversations.notify("搜索失败：${e.message}") }
+                        finally { querying = false }
+                    }
                 })
             }
             if (aptWritable) {
@@ -225,7 +251,7 @@ internal fun ToolchainBuildAndMirrorTab(
     SectionHeader("构建与交叉编译")
     CrispCard(padding = PaddingValues(14.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("目标架构（Go / Zig 交叉编译生效；留空使用本机架构）", style = MaterialTheme.typography.labelMedium, color = G.inkMuted)
+            Text("目标架构（Go / Zig / Rust 交叉编译生效；留空使用本机架构）", style = MaterialTheme.typography.labelMedium, color = G.inkMuted)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("" to "本机架构", "linux" to "Linux", "windows" to "Windows", "darwin" to "macOS").forEach { (id, label) ->
                     SelectableChip(label, selected = crossOs == id, onClick = { crossOs = id })
@@ -262,7 +288,7 @@ internal fun ToolchainBuildAndMirrorTab(
                 GaliaisTextField(
                     value = singleFile,
                     onValueChange = { singleFile = it },
-                    label = { Text("单文件编译（如 main.c / app.go / main.rs / Main.kt / main.dart）") },
+                    label = { Text("单文件编译（如 main.c / app.go / main.rs / app.zig / Main.kt / app.ts）") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
@@ -315,6 +341,17 @@ internal fun ToolchainBuildAndMirrorTab(
         })
     }
     CrispCard(padding = PaddingValues(0.dp)) {
+        val cacheSlices = remember(cacheStats.entries) {
+            cacheStats.entries.filter { it.bytes > 0L }.map { c ->
+                NativePieSlice(id = c.id, label = c.label, value = c.bytes / 1048576.0)
+            }
+        }
+        if (cacheSlices.size >= 2) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+                NativeDonutChart(slices = cacheSlices, unit = "MB", centerLabel = "缓存", size = 108.dp)
+            }
+            Hairline()
+        }
         cacheStats.entries.forEachIndexed { idx, c ->
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp),

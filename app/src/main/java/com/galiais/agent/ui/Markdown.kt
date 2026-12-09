@@ -33,6 +33,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.engine.ArtifactKind
 import com.galiais.agent.engine.ChatArtifact
+import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.MessageSegment
 import com.galiais.agent.engine.MessageImage
@@ -88,6 +90,11 @@ private val parser: Parser get() = markdownParsers.get()!!
 
 /** Local Markdown links are routed by the chat screen to the file browser. */
 val LocalFileLinkHandler = staticCompositionLocalOf<((path: String, lineSpec: String?) -> Unit)?> { null }
+
+/** Solbraid session links (`sb://s/<eng>/<id>` or `solbraid://session/<engine>/<id>`) are routed in-app to the target conversation. */
+val LocalSessionLinkHandler = staticCompositionLocalOf<((ConversationKey) -> Unit)?> { null }
+/** Optional lookup from a session key (including short prefix keys) to its display title for compact inline chips. */
+val LocalSessionTitleResolver = staticCompositionLocalOf<((ConversationKey) -> String?)?> { null }
 
 /** 识别 GFM 任务列表项前缀 `[ ] ` / `[x] ` / `[X] `，返回 `(checked, prefixLength)`。 */
 internal fun extractTaskListMarker(item: ListItem): Pair<Boolean, Int>? {
@@ -146,7 +153,7 @@ internal fun parseInlineMarkdownFragment(fragment: String, renderMath: Boolean):
     return para to protected
 }
 
-private fun parseMarkdownCached(markdown: String, renderMath: Boolean, streaming: Boolean): ParsedMarkdownDoc {
+internal fun parseMarkdownCached(markdown: String, renderMath: Boolean, streaming: Boolean): ParsedMarkdownDoc {
     if (streaming || markdown.length > 64_000) return parseMarkdownDoc(markdown, renderMath)
     val key = ParsedMarkdownCacheKey(markdown, renderMath)
     synchronized(parsedMarkdownDocCache) {
@@ -487,11 +494,12 @@ private fun DetailsBlockView(
                 ) {
                     AnimatedChevron(expanded = expanded, tint = overrideTextColor?.copy(alpha = 0.78f) ?: G.inkMuted, size = 14.dp)
                     val summaryStyle = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium
-                    Text(
+                    MarkdownRichText(
                         text = inline(summaryNode, overrideTextColor, mathContext = summaryParsed.second, baseFontSizeSp = summaryStyle.fontSize.value),
                         style = summaryStyle,
                         fontWeight = FontWeight.Medium,
                         color = textColor,
+                        overrideTextColor = overrideTextColor,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -596,9 +604,9 @@ private fun Block(
                     )
                     if (content.text.isNotBlank()) {
                         if (isActiveStreamTail) {
-                            StreamingTailText(content, streamStyle, textColor, bodyStyle, streaming = true, effectKey = "$tailEffectKey:imgp")
+                            StreamingTailText(content, streamStyle, textColor, bodyStyle, streaming = true, effectKey = "$tailEffectKey:imgp", overrideTextColor = overrideTextColor)
                         } else {
-                            Text(content, style = bodyStyle, color = textColor)
+                            MarkdownRichText(content, style = bodyStyle, color = textColor, overrideTextColor = overrideTextColor)
                         }
                     }
                 }
@@ -615,9 +623,9 @@ private fun Block(
                                 )
                                 if (content.text.isNotBlank()) {
                                     if (isActiveStreamTail && idx == mathSegments.lastIndex) {
-                                        StreamingTailText(content, streamStyle, textColor, bodyStyle, streaming = true, effectKey = "$tailEffectKey:ms$idx")
+                                        StreamingTailText(content, streamStyle, textColor, bodyStyle, streaming = true, effectKey = "$tailEffectKey:ms$idx", overrideTextColor = overrideTextColor)
                                     } else {
-                                        Text(content, style = bodyStyle, color = textColor)
+                                        MarkdownRichText(content, style = bodyStyle, color = textColor, overrideTextColor = overrideTextColor)
                                     }
                                 }
                             }
@@ -677,9 +685,9 @@ private fun Block(
                     baseFontSizeSp = bodyStyle.fontSize.value,
                 )
                 if (isActiveStreamTail) {
-                    StreamingTailText(content, streamStyle, textColor, bodyStyle, streaming = true, effectKey = "$tailEffectKey:p")
+                    StreamingTailText(content, streamStyle, textColor, bodyStyle, streaming = true, effectKey = "$tailEffectKey:p", overrideTextColor = overrideTextColor)
                 } else {
-                    Text(content, style = bodyStyle, color = textColor)
+                    MarkdownRichText(content, style = bodyStyle, color = textColor, overrideTextColor = overrideTextColor)
                 }
             }
         }
@@ -717,13 +725,15 @@ private fun Block(
                     streaming = true,
                     effectKey = "$tailEffectKey:h${node.level}",
                     modifier = headingMod,
+                    overrideTextColor = overrideTextColor,
                 )
             } else {
-                Text(
-                    content,
+                MarkdownRichText(
+                    text = content,
                     style = headingStyle,
                     color = headingColor,
                     fontWeight = headingWeight,
+                    overrideTextColor = overrideTextColor,
                     modifier = headingMod,
                 )
             }
@@ -760,6 +770,7 @@ private fun Block(
                         "math", "katex" -> ArtifactKind.MATH
                         "latex", "tex" -> ArtifactKind.LATEX
                         "jsx", "tsx" -> if (code.length >= 50) ArtifactKind.REACT else null
+                        "sdui", "solbraid-sdui", "solbraid-ui", "ui-json" -> ArtifactKind.SDUI
                         else -> null
                     }
                 }
@@ -881,7 +892,7 @@ private fun Block(
                                 if (isActiveStreamTail && restBlocks.isEmpty()) {
                                     StreamingTailText(firstText, streamStyle, firstColor, bodyStyle, streaming = true, effectKey = "$tailEffectKey:co0")
                                 } else {
-                                    Text(firstText, style = bodyStyle, color = firstColor)
+                                    MarkdownRichText(firstText, style = bodyStyle, color = firstColor)
                                 }
                             }
                         }
@@ -993,18 +1004,19 @@ private fun HtmlBlockView(
                             parseInlineMarkdownFragment(classified.caption, renderMath)
                         }
                         val capStyle = MaterialTheme.typography.bodySmall
-                        Text(
+                        MarkdownRichText(
                             text = inline(capNode, overrideTextColor ?: G.inkMuted, mathContext = capMath, baseFontSizeSp = capStyle.fontSize.value),
                             style = capStyle,
                             color = overrideTextColor?.copy(alpha = 0.8f) ?: G.inkMuted,
                             textAlign = classified.align,
+                            overrideTextColor = overrideTextColor ?: G.inkMuted,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
             } else {
                 val label = classified.alt.ifBlank { "图片" }
-                Text("[$label]", style = bodyStyle, color = overrideTextColor ?: G.codex)
+                Text("[$label]", style = bodyStyle, color = overrideTextColor ?: G.link)
             }
         }
         is ParsedHtmlBlock.HtmlTable -> {
@@ -1063,21 +1075,23 @@ private fun HtmlBlockView(
                                 color = overrideTextColor?.copy(alpha = 0.1f) ?: G.surfaceSubtle.copy(alpha = if (G.dark) 0.55f else 0.68f),
                                 border = BorderStroke(D.borderWidth, overrideTextColor?.copy(alpha = 0.24f) ?: G.border.copy(alpha = 0.72f)),
                             ) {
-                                Text(
+                                MarkdownRichText(
                                     text = content,
                                     style = fragStyle,
                                     color = fragColor,
                                     textAlign = frag.align,
+                                    overrideTextColor = if (frag.isQuote) (overrideTextColor ?: G.inkMuted) else overrideTextColor,
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 9.dp),
                                 )
                             }
                         } else {
-                            Text(
+                            MarkdownRichText(
                                 text = content,
                                 style = fragStyle,
                                 fontWeight = fragWeight,
                                 color = fragColor,
                                 textAlign = frag.align,
+                                overrideTextColor = overrideTextColor,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -1163,10 +1177,11 @@ private fun ListBlock(
                             mathContext = mathContext,
                             baseFontSizeSp = taskStyle.fontSize.value,
                         )
+                        val taskOverride = if (checked) (overrideTextColor?.copy(alpha = 0.65f) ?: G.inkMuted) else overrideTextColor
                         if (childIsTail) {
-                            StreamingTailText(taskText, streamStyle, taskColor, taskStyle, streaming = true, effectKey = "$tailEffectKey:li$index:t")
+                            StreamingTailText(taskText, streamStyle, taskColor, taskStyle, streaming = true, effectKey = "$tailEffectKey:li$index:t", overrideTextColor = taskOverride)
                         } else {
-                            Text(text = taskText, style = taskStyle, color = taskColor)
+                            MarkdownRichText(text = taskText, style = taskStyle, color = taskColor, overrideTextColor = taskOverride)
                         }
                     } else {
                         RenderedBlockView(
@@ -1333,14 +1348,98 @@ private fun UnifiedTableView(
     val padV = if (compact) 6.dp else 9.dp
     val headerStyle = MaterialTheme.typography.labelMedium.copy(lineHeight = 18.sp)
     val bodyCellStyle = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp)
+    val headerRowCount = remember(rows) { rows.indexOfFirst { !it.isHeaderRow }.let { if (it < 0) rows.size else it } }
+    val dataRowCount = (rows.size - headerRowCount).coerceAtLeast(0)
+    val interactive = !compact && overrideTextColor == null && headerRowCount == 1 && dataRowCount >= 2
+    var sortCol by remember(rows) { mutableIntStateOf(-1) }
+    var sortAsc by remember(rows) { mutableStateOf(true) }
+    var filterOpen by remember(rows) { mutableStateOf(false) }
+    var filterQuery by remember(rows) { mutableStateOf("") }
+    var copiedCsv by remember(rows) { mutableStateOf(false) }
+    LaunchedEffect(copiedCsv) { if (copiedCsv) { delay(1300); copiedCsv = false } }
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+
+    val displayedIndices = remember(rows, interactive, sortCol, sortAsc, filterQuery, headerRowCount) {
+        if (!interactive) rows.indices.toList()
+        else {
+            val headerIndices = (0 until headerRowCount).toList()
+            val q = filterQuery.trim().lowercase()
+            var dataIndices = (headerRowCount until rows.size).filter { rIdx ->
+                q.isEmpty() || rows[rIdx].cells.any { extractRawText(it.node).lowercase().contains(q) }
+            }
+            if (sortCol >= 0) {
+                dataIndices = dataIndices.sortedWith { a, b ->
+                    val sa = rows[a].cells.getOrNull(sortCol)?.let { extractRawText(it.node).trim() }.orEmpty()
+                    val sb = rows[b].cells.getOrNull(sortCol)?.let { extractRawText(it.node).trim() }.orEmpty()
+                    val na = sa.replace(Regex("[^0-9.-]"), "").toDoubleOrNull()
+                    val nb = sb.replace(Regex("[^0-9.-]"), "").toDoubleOrNull()
+                    val cmp = if (na != null && nb != null) na.compareTo(nb) else sa.compareTo(sb, ignoreCase = true)
+                    if (sortAsc) cmp else -cmp
+                }
+            }
+            headerIndices + dataIndices
+        }
+    }
 
     Surface(shape = D.shape(12.dp), color = surfaceBg, border = BorderStroke(D.borderWidth, borderColor)) {
+        Column(Modifier.fillMaxWidth()) {
+            if (interactive) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(headerBg.copy(alpha = 0.65f))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        "表格 · ${(displayedIndices.size - headerRowCount).coerceAtLeast(0)} 行 × ${colWidths.size} 列",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = G.inkMuted,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (dataRowCount > 4) {
+                        CompactActionButton(if (filterOpen) "收起筛选" else "筛选", onClick = {
+                            filterOpen = !filterOpen
+                            if (!filterOpen) filterQuery = ""
+                        })
+                    }
+                    CompactActionButton(if (copiedCsv) "已复制" else "复制 CSV", onClick = {
+                        val csv = rows.joinToString("\n") { r ->
+                            r.cells.joinToString(",") { c ->
+                                val raw = extractRawText(c.node).trim()
+                                if (',' in raw || '"' in raw || '\n' in raw) "\"${raw.replace("\"", "\"\"")}\"" else raw
+                            }
+                        }
+                        scope.launch {
+                            clipboard.setClipEntry(ClipData.newPlainText("table.csv", csv).toClipEntry())
+                            copiedCsv = true
+                        }
+                    })
+                }
+                if (filterOpen) {
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp)) {
+                        GaliaisTextField(
+                            value = filterQuery,
+                            onValueChange = { filterQuery = it },
+                            placeholder = { Text("输入关键字筛选表格行…") },
+                            singleLine = true,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                HorizontalDivider(thickness = D.hairline, color = dividerColor)
+            }
         Box(Modifier.horizontalScroll(rememberScrollState())) {
-            val renderTableRow: @Composable (Int) -> Unit = { index ->
+            val renderTableRow: @Composable (Int) -> Unit = { displayPos ->
+                val index = displayedIndices[displayPos]
                 val row = rows[index]
                 val rowBg = when {
                     row.isHeaderRow -> headerBg
-                    index % 2 == 0 -> zebraBg
+                    displayPos % 2 == 0 -> zebraBg
                     else -> Color.Transparent
                 }
                 Row(Modifier.width(totalTableWidth).background(rowBg)) {
@@ -1348,22 +1447,39 @@ private fun UnifiedTableView(
                         val cellWidth = colWidths.getOrElse(colIdx) { (128f * fontScale).dp }
                         val cellStyle = if (cell.isHeader) headerStyle else bodyCellStyle
                         val cellMath = perCellMathContexts?.getOrNull(index)?.getOrNull(colIdx) ?: mathContext
-                        Text(
-                            inline(
-                                node = cell.node,
+                        val headerMod = if (interactive && row.isHeaderRow) {
+                            Modifier.clickable {
+                                if (sortCol == colIdx) sortAsc = !sortAsc else { sortCol = colIdx; sortAsc = true }
+                            }
+                        } else Modifier
+                        val sortMark = if (interactive && row.isHeaderRow && sortCol == colIdx) {
+                            if (sortAsc) " ▲" else " ▼"
+                        } else ""
+                        Row(
+                            modifier = Modifier.width(cellWidth).then(headerMod).padding(horizontal = padH, vertical = padV),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            MarkdownRichText(
+                                text = inline(
+                                    node = cell.node,
+                                    overrideTextColor = overrideTextColor,
+                                    mathContext = cellMath,
+                                    baseFontSizeSp = cellStyle.fontSize.value,
+                                ),
+                                modifier = Modifier.weight(1f, fill = false),
+                                style = cellStyle,
+                                fontWeight = if (cell.isHeader) FontWeight.SemiBold else null,
+                                textAlign = cell.alignment,
+                                color = if (interactive && row.isHeaderRow && sortCol == colIdx) G.accent else cellInk,
                                 overrideTextColor = overrideTextColor,
-                                mathContext = cellMath,
-                                baseFontSizeSp = cellStyle.fontSize.value,
-                            ),
-                            modifier = Modifier.width(cellWidth).padding(horizontal = padH, vertical = padV),
-                            style = cellStyle,
-                            fontWeight = if (cell.isHeader) FontWeight.SemiBold else null,
-                            textAlign = cell.alignment,
-                            color = cellInk,
-                        )
+                            )
+                            if (sortMark.isNotEmpty()) {
+                                Text(sortMark, fontSize = 10.sp, color = G.accent)
+                            }
+                        }
                     }
                 }
-                if (index < rows.lastIndex) {
+                if (displayPos < displayedIndices.lastIndex) {
                     HorizontalDivider(
                         modifier = Modifier.width(totalTableWidth),
                         thickness = D.hairline,
@@ -1371,15 +1487,16 @@ private fun UnifiedTableView(
                     )
                 }
             }
-            if (rows.size <= 25) {
+            if (displayedIndices.size <= 25) {
                 Column(Modifier.width(totalTableWidth)) {
-                    rows.indices.forEach { renderTableRow(it) }
+                    displayedIndices.indices.forEach { renderTableRow(it) }
                 }
             } else {
                 LazyColumn(Modifier.width(totalTableWidth).heightIn(max = 420.dp)) {
-                    items(rows.size, key = { it }, contentType = { if (rows[it].isHeaderRow) "header" else "row" }) { renderTableRow(it) }
+                    items(displayedIndices.size, key = { displayedIndices[it] }, contentType = { if (rows[displayedIndices[it]].isHeaderRow) "header" else "row" }) { renderTableRow(it) }
                 }
             }
+        }
         }
     }
 }
@@ -1550,24 +1667,27 @@ private fun inlineNodes(
 ): AnnotatedString {
     val renderMath = RPrefs.renderMathFormulas
     val fileLinkHandler = LocalFileLinkHandler.current
+    val sessionLinkHandler = LocalSessionLinkHandler.current
+    val sessionTitleResolver = LocalSessionTitleResolver.current
     val imagePreview = LocalMarkdownImagePreview.current
     val uriHandler = LocalUriHandler.current
     val dark = G.dark
     val surfaceBg = G.surface
-    val codeBg = overrideTextColor?.copy(alpha = 0.16f) ?: if (dark) G.surfaceElevated else G.surfaceSubtle
-    val codeFg = overrideTextColor ?: G.ink
+    val codeBg = overrideTextColor?.copy(alpha = 0.14f) ?: G.inlineCodeBg
+    val codeFg = overrideTextColor ?: G.inlineCodeFg
     val kbdBg = overrideTextColor?.copy(alpha = 0.22f) ?: if (dark) G.border.copy(alpha = 0.72f) else G.border.copy(alpha = 0.55f)
     val mathBg = overrideTextColor?.copy(alpha = 0.16f) ?: if (dark) G.claudeTint.copy(alpha = 0.25f) else G.claudeTint.copy(alpha = 0.45f)
     val mathFg = overrideTextColor ?: G.ink
     val markBg = overrideTextColor?.copy(alpha = 0.22f) ?: if (dark) G.warning.copy(alpha = 0.30f) else G.warningTint
     val markFg = overrideTextColor ?: G.ink
-    val linkColor = overrideTextColor ?: if (D.material) G.accent else G.codex
+    val linkColor = overrideTextColor ?: G.link
+    val linkStyle = D.linkStyle
     val mutedColor = G.inkMuted
     val subtleColor = G.inkSubtle
     return remember(
-        nodes, codeBg, codeFg, kbdBg, mathBg, mathFg, markBg, markFg, linkColor,
+        nodes, codeBg, codeFg, kbdBg, mathBg, mathFg, markBg, markFg, linkColor, linkStyle,
         mutedColor, subtleColor, surfaceBg, dark, overrideTextColor, baseFontSizeSp,
-        renderMath, mathContext, fileLinkHandler, imagePreview, uriHandler,
+        renderMath, mathContext, fileLinkHandler, sessionLinkHandler, sessionTitleResolver, imagePreview, uriHandler,
         stripLeadingChars, stripLeadingBreakAfterStrip, strikethrough, omitImages,
     ) {
         buildMarkdownInlineAnnotatedString(
@@ -1581,6 +1701,7 @@ private fun inlineNodes(
                 markBg = markBg,
                 markFg = markFg,
                 linkColor = linkColor,
+                linkStyle = linkStyle,
                 mutedColor = mutedColor,
                 subtleColor = subtleColor,
                 surfaceBg = surfaceBg,
@@ -1590,7 +1711,18 @@ private fun inlineNodes(
                 renderMath = renderMath,
                 mathContext = mathContext,
                 fileLinkHandler = fileLinkHandler,
-                openUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                resolveSessionLabel = { url ->
+                    val target = ConversationKey.parseSessionLink(url)
+                    target?.let { "↗ " + it.sessionBadgeLabel(sessionTitleResolver?.invoke(it)) }
+                },
+                openUrl = { url ->
+                    val targetSession = ConversationKey.parseSessionLink(url)
+                    if (targetSession != null && sessionLinkHandler != null) {
+                        sessionLinkHandler(targetSession)
+                    } else {
+                        runCatching { uriHandler.openUri(url) }
+                    }
+                },
                 openImage = imagePreview?.let { open -> { dest, alt -> open(MessageImage(dest, name = alt)) } },
             ),
             stripLeadingChars = stripLeadingChars,

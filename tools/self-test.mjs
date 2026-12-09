@@ -2944,10 +2944,15 @@ async function testEditAndResendRuntimeContracts() {
   assert.ok(claudeSrc.includes('case "session/revertBefore":'), "claude-host must expose session/revertBefore");
   assert.ok(claudeSrc.includes("sdk.forkSession(id, {...opts, upToMessageId: prevUuid"), "claude-host revertBefore must fork up to previous message uuid");
   assert.ok(claudeSrc.includes("userMessageUuids"), "claude-host revertBefore must return remapped userMessageUuids");
+  assert.ok(claudeSrc.includes("uuidMap") && claudeSrc.includes("remappedCursor"), "claude-host revertBefore must return uuidMap and remappedCursor for paginated fast revert");
+  assert.ok(claudeSrc.includes('mode: "local"'), "claude-host revertBefore must support local fallback for unpersisted failed turns");
+  assert.ok(claudeSrc.includes("scheduleAsyncDeleteSession"), "claude-host revertBefore must delete old session asynchronously without blocking response");
 
   const hubSrc = fs.readFileSync(agentHubPath, "utf8");
   assert.ok(hubSrc.includes('"sessions/revertBefore"'), "agent-hub must serialize sessions/revertBefore in SESSION_MUTATIONS");
   assert.ok(hubSrc.includes('case "sessions/revertBefore":'), "agent-hub must expose sessions/revertBefore");
+  assert.ok(hubSrc.includes("isVisibleHubUserMessage"), "agent-hub must exclude synthetic network continuation prompts when matching revert turns");
+  assert.ok(hubSrc.includes("existingDrv._attachedSessionId = null"), "agent-hub revertBefore must keep warm ACP driver alive instead of cold-restarting");
   assert.ok(hubSrc.includes("params.clientMessageId"), "agent-hub sessions/prompt must honor clientMessageId");
   assert.ok(hubSrc.includes("const consumedContextBridge = Boolean(record.pendingContextBridge);"), "agent-hub must bridge context independently of ACP remoteSessionId creation");
   assert.ok(!hubSrc.includes("if (record.pendingContextBridge && !record.remoteSessionId)"), "agent-hub must not skip ACP context bridge after attachAcpSession");

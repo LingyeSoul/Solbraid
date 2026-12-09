@@ -198,6 +198,7 @@ class TurnBlockIncrementalCache {
 
     private var previous: Map<String, CachedTurn> = emptyMap()
 
+    @Synchronized
     fun group(
         items: List<TimelineItem>,
         turnDurations: Map<String, Long>,
@@ -227,9 +228,13 @@ class TurnBlockIncrementalCache {
                 ?: items.getOrNull(start)?.id?.let { "turn-head-$it" }
                 ?: "turn-head-$idx"
             val prev = previous[stableId]
-            val turn = if (prev != null && prev.user == user && prev.inProgress == inProgress &&
+            val turn = if (prev != null && (prev.user === user || prev.user == user) && prev.inProgress == inProgress &&
                 prev.durationMs == durMs && prev.body.size == cursor - start &&
-                prev.body.indices.all { prev.body[it] == items[start + it] }
+                prev.body.indices.all {
+                    val cached = prev.body[it]
+                    val current = items[start + it]
+                    cached === current || cached == current
+                }
             ) {
                 prev
             } else {
@@ -275,16 +280,28 @@ private fun buildSingleTurnBlock(
 
     val trailingNotices = cleaned.filterIsInstance<TimelineItem.Notice>().filter { it.error }
     val planItems = cleaned.filterIsInstance<TimelineItem.Plan>().filter { it.text.isNotBlank() || it.streaming }
-    val receipts = cleaned.filterIsInstance<TimelineItem.InteractionReceipt>()
     val visualTools = cleaned.filter(::isVisualToolCallWithArtifact).filterIsInstance<TimelineItem.ToolCall>()
     val questionMessages = cleaned.filterIsInstance<TimelineItem.AgentMessage>().filter { it.questions.isNotEmpty() }
-    val excludedIds = buildSet {
+    val nonTraceIds = buildSet {
         questionMessages.forEach { add(it.id) }
         finalCandidate?.id?.let(::add)
         trailingNotices.forEach { add(it.id) }
         planItems.forEach { add(it.id) }
-        receipts.forEach { add(it.id) }
         visualTools.forEach { add(it.id) }
+    }
+    val lastTraceWorkIdx = cleaned.indexOfLast { it !is TimelineItem.InteractionReceipt && it.id !in nonTraceIds }
+    // 执行中或后续仍有思考/工具/编辑步骤的表单与提问回执，必须保留在 traceItems 原始时间位，
+    // 绝不能被提到整个执行轨迹之后导致提交后一直挂在最底部；仅在轮次结束且其后无更多执行步骤时浮出到折叠轨迹外。
+    val receipts = if (inProgress) {
+        emptyList()
+    } else {
+        cleaned.withIndex()
+            .filter { (idx, item) -> item is TimelineItem.InteractionReceipt && idx > lastTraceWorkIdx }
+            .map { it.value as TimelineItem.InteractionReceipt }
+    }
+    val excludedIds = buildSet {
+        addAll(nonTraceIds)
+        receipts.forEach { add(it.id) }
     }
     val traceItems = cleaned.filterNot { it.id in excludedIds }
 
@@ -386,9 +403,13 @@ fun LazyListScope.turnBlockItems(
     val editableUser = block.userMessage?.takeIf { !it.id.startsWith("steer-") }
     block.userMessage?.let { user ->
         val canEdit = editableUser != null
+        val canRetry = canEdit && (user.text.isNotBlank() || user.imageCount > 0 || user.images.isNotEmpty())
         item(key = "u-${block.id}-${user.id}", contentType = "user_msg") {
             val editCb = remember(canEdit, user, actions.onEditResend) {
                 if (canEdit && actions.onEditResend != null) ({ actions.onEditResend.invoke(user) }) else null
+            }
+            val retryCb = remember(canRetry, user, actions.onRegenerate) {
+                if (canRetry && actions.onRegenerate != null) ({ actions.onRegenerate.invoke(user) }) else null
             }
             val revertCb: ((String) -> Unit)? = remember(canEdit, user, actions.onUndoTurn) {
                 if (canEdit && actions.onUndoTurn != null) ({ _: String -> actions.onUndoTurn.invoke(user) }) else null
@@ -400,6 +421,7 @@ fun LazyListScope.turnBlockItems(
                 item = user,
                 onQuote = actions.onQuote,
                 onEditResend = editCb,
+                onRegenerate = retryCb,
                 onRevert = revertCb,
                 onForkAt = forkAtCb,
                 isEditing = editingUserMessageId == user.id,
@@ -566,7 +588,10 @@ fun LazyListScope.turnBlockItems(
 
     val answerText = block.finalMessage?.takeIf { !it.streaming && it.text.isNotBlank() }?.text
     val canEditUser = editableUser != null && actions.onEditResend != null
-    val canRegenUser = editableUser?.text?.isNotBlank() == true && actions.onRegenerate != null
+    val canRegenUser = editableUser != null &&
+        (editableUser.text.isNotBlank() || editableUser.imageCount > 0 || editableUser.images.isNotEmpty()) &&
+        actions.onRegenerate != null
+    val turnFailed = block.trailingNotices.any { it.error }
     val hasFooterTrigger = answerText != null || canEditUser || canRegenUser
     if (!block.inProgress && hasFooterTrigger) {
         item(key = "a-${block.id}", contentType = "turn_footer") {
@@ -579,14 +604,15 @@ fun LazyListScope.turnBlockItems(
             val editCb = remember(editableUser, actions.onEditResend) {
                 editableUser?.let { u -> actions.onEditResend?.let { cb -> ({ cb(u) }) } }
             }
-            val regenCb = remember(editableUser, actions.onRegenerate) {
-                editableUser?.takeIf { it.text.isNotBlank() }?.let { u -> actions.onRegenerate?.let { cb -> ({ cb(u) }) } }
+            val regenCb = remember(canRegenUser, editableUser, actions.onRegenerate) {
+                if (canRegenUser && editableUser != null) actions.onRegenerate?.let { cb -> ({ cb(editableUser) }) } else null
             }
             TurnFooterActionBar(
                 copyText = answerText,
                 onQuote = quoteCb,
                 onEditResend = editCb,
                 onRegenerate = regenCb,
+                emphasizeRetry = turnFailed,
             )
         }
     }
@@ -617,10 +643,12 @@ fun TurnBlockView(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(ChatTimelineItemSpacing)) {
         block.userMessage?.let { user ->
             val canEdit = editableUser != null
+            val canRetry = canEdit && (user.text.isNotBlank() || user.imageCount > 0 || user.images.isNotEmpty())
             UserMessageBubble(
                 item = user,
                 onQuote = onQuote,
                 onEditResend = if (canEdit && onEditResend != null) ({ onEditResend(user) }) else null,
+                onRegenerate = if (canRetry && onRegenerate != null) ({ onRegenerate(user) }) else null,
                 onRevert = if (canEdit && onUndoTurn != null) ({ onUndoTurn(user) }) else null,
                 isEditing = editingUserMessageId == user.id,
             )
@@ -686,7 +714,10 @@ fun TurnBlockView(
 
         val answerText = block.finalMessage?.takeIf { !it.streaming && it.text.isNotBlank() }?.text
         val canEditUser = editableUser != null && onEditResend != null
-        val canRegenUser = editableUser?.text?.isNotBlank() == true && onRegenerate != null
+        val canRegenUser = editableUser != null &&
+            (editableUser.text.isNotBlank() || editableUser.imageCount > 0 || editableUser.images.isNotEmpty()) &&
+            onRegenerate != null
+        val turnFailed = block.trailingNotices.any { it.error }
         val hasFooterTrigger = answerText != null || canEditUser || canRegenUser
         if (!block.inProgress && hasFooterTrigger) {
             TurnFooterActionBar(
@@ -696,7 +727,8 @@ fun TurnBlockView(
                     onQuote("> $snippet\n\n")
                 }) else null,
                 onEditResend = editableUser?.let { u -> onEditResend?.let { cb -> ({ cb(u) }) } },
-                onRegenerate = editableUser?.takeIf { it.text.isNotBlank() }?.let { u -> onRegenerate?.let { cb -> ({ cb(u) }) } },
+                onRegenerate = if (canRegenUser && editableUser != null) onRegenerate?.let { cb -> ({ cb(editableUser) }) } else null,
+                emphasizeRetry = turnFailed,
             )
         }
     }
@@ -853,6 +885,7 @@ private fun TraceItemRow(
                 initiallyOpen = expandThinking,
                 awaitingApproval = awaitingApproval,
             )
+            is TimelineItem.InteractionReceipt -> InteractionReceiptCard(item, initiallyExpanded = false)
             else -> TimelineItemView(item, onOpenConversation, onCancelDelegation, expandThinking = expandThinking,
                 onOpenArtifact = onOpenArtifact, onInspectSubagent = onInspectSubagent)
         }
@@ -1001,6 +1034,12 @@ private fun CompactCommandRow(item: TimelineItem.CommandRun, sessionCwd: String?
                                     }
                                 }
                             }
+                        }
+                        val testReport = remember(item.command, item.output, item.exitCode) {
+                            parseTestBuildReport(item.command, item.output, item.exitCode)
+                        }
+                        if (testReport != null) {
+                            TestBuildReportCard(testReport)
                         }
                         if (item.output.isNotBlank()) {
                             SelectionContainer {
@@ -1321,6 +1360,7 @@ private fun TurnFooterActionBar(
     onQuote: (() -> Unit)?,
     onEditResend: (() -> Unit)?,
     onRegenerate: (() -> Unit)?,
+    emphasizeRetry: Boolean = false,
 ) {
     val clipboard = LocalClipboard.current
     val haptics = rememberSolbraidHaptics()
@@ -1402,14 +1442,34 @@ private fun TurnFooterActionBar(
         }
 
         if (onRegenerate != null) {
-            TurnFooterIconButton(
-                icon = GaliaisIcons.Refresh,
-                contentDescription = "重新生成回复",
-                onClick = {
-                    haptics.clockTick()
-                    onRegenerate()
-                },
-            )
+            if (emphasizeRetry) {
+                Row(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(D.shape(9.dp))
+                        .background(G.accentContainer.copy(alpha = 0.78f))
+                        .semantics { contentDescription = "重试本轮请求" }
+                        .clickable(role = Role.Button) {
+                            haptics.confirm()
+                            onRegenerate()
+                        }
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(GaliaisIcons.Refresh, contentDescription = null, tint = G.accent, modifier = Modifier.size(14.dp))
+                    Text("重试", style = MaterialTheme.typography.labelSmall, color = G.accent, fontWeight = FontWeight.SemiBold)
+                }
+            } else {
+                TurnFooterIconButton(
+                    icon = GaliaisIcons.Refresh,
+                    contentDescription = "重新生成回复",
+                    onClick = {
+                        haptics.clockTick()
+                        onRegenerate()
+                    },
+                )
+            }
         }
 
         val pluginFooter = LocalPluginMessageFooter.current

@@ -6,7 +6,7 @@ import path from "node:path";
 import {execFile, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {createHash, randomUUID} from "node:crypto";
-import {downloadEnvironment, downloadCurlArgs, downloadText, aptDownloadArgs, githubDownloadUrl, readDownloadNetwork, saveDownloadNetwork, redactNetworkText} from "./download-network.mjs";
+import {downloadEnvironment, downloadCurlArgs, downloadCandidateUrls, downloadText, aptDownloadArgs, githubDownloadUrl, readDownloadNetwork, saveDownloadNetwork, redactNetworkText} from "./download-network.mjs";
 import {assertSafeVersion, fetchAvailableVersions, resolveVersionDownload, resolveAndroidPackages} from "./toolchain-versions.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -129,7 +129,15 @@ export const MIRROR_PRESETS = {
 };
 
 // 并发锁与活跃任务取消控制表（防止并发损坏 dpkg / 托管目录）
-const activeOps = new Map(); // opKey -> { token, abortController, child, startedAt, id }
+const activeOps = new Map(); // opKey -> { token, abortController, child, startedAt, id, lastProgress }
+
+export function getActiveToolchainOperation() {
+  for (const [, op] of activeOps) {
+    if (op.lastProgress) return {...op.lastProgress, startedAt: op.startedAt};
+    return {id: op.id, stage: "running", percent: 5, message: "任务执行中…", startedAt: op.startedAt};
+  }
+  return null;
+}
 
 function killProcessTree(child, signal) {
   if (!child?.pid) return;
@@ -589,9 +597,10 @@ export async function listToolchains(home, {hasHostAptBridge = false, baseEnv = 
     toolchainsRoot: root,
     mirrorPreset: isCnMirror ? "cn" : "official",
     mirrors: {...mirrorCfg, npmRegistry: dlNet.npmRegistry || "", pypiIndexUrl: dlNet.pypiIndexUrl || "", githubMirrorPrefix: dlNet.githubMirrorPrefix || ""},
+    activeOperation: getActiveToolchainOperation(),
     toolchains: items,
   };
-  toolchainListCache.set(cacheKey, {ts: Date.now(), sig: cacheSig, value: result});
+  if (!result.activeOperation) toolchainListCache.set(cacheKey, {ts: Date.now(), sig: cacheSig, value: result});
   return result;
 }
 
@@ -609,7 +618,7 @@ function runCommandStream(cmd, args, {env, cwd, opKey = "", stdinText = "", onLi
     const push = chunk => {
       const text = chunk.toString("utf8");
       output = (output + text).slice(-32_768);
-      for (const line of text.split(/\r?\n/)) { const t = line.trim(); if (t) onLine(redactNetworkText(t)); }
+      for (const line of text.split(/[\r\n]+/)) { const t = line.trim(); if (t) onLine(redactNetworkText(t)); }
     };
     const timer = setTimeout(() => {
       killProcessTree(child, "SIGKILL");
@@ -622,15 +631,138 @@ function runCommandStream(cmd, args, {env, cwd, opKey = "", stdinText = "", onLi
       clearTimeout(timer);
       if (op?.abortController?.signal?.aborted || sig === "SIGTERM") reject(new Error("操作已由用户终止"));
       else if (code === 0) resolve(output);
-      else reject(new Error(redactNetworkText(output.trim().slice(-4096) || `${cmd} exit ${code}`)));
+      else {
+        const err = new Error(redactNetworkText(output.trim().slice(-4096) || `${cmd} exit ${code}`));
+        err.exitCode = code ?? -1;
+        reject(err);
+      }
     });
   });
 }
 
-async function fetchChecksumFromUrl(checksumUrl, network, filename = "") {
-  const text = (await downloadText(checksumUrl, network)).trim();
+function parseContentLengthFromHeaders(headerFile) {
+  try {
+    const raw = fss.readFileSync(headerFile, "utf8");
+    const blocks = raw.split(/\r?\n\r?\n/).filter(b => b.trim());
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const statusLine = blocks[i].split(/\r?\n/, 1)[0] || "";
+      if (!/HTTP\/[\d.]+\s+20[06]\b/i.test(statusLine)) continue;
+      const m = /^content-length:\s*(\d+)/im.exec(blocks[i]);
+      if (m) return Number(m[1]) || 0;
+    }
+  } catch {}
+  return 0;
+}
+
+function formatBytesMb(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+
+/** 实时字节级进度 + 速度/ETA + 多镜像自动回退下载器（彻底解决进度卡在 20% 与单源卡死问题）。 */
+async function downloadFileWithProgress(url, file, {
+  dlNet, env, opKey, expectedBytes = 0, fallbackUrls = [],
+  progressStart = 12, progressEnd = 72, label = "下载安装包",
+  onProgress = () => {}, signal = null, timeoutMs = 600_000,
+} = {}) {
+  const candidates = downloadCandidateUrls(url, dlNet, fallbackUrls);
+  if (!candidates.length) throw new Error("缺少有效下载地址");
+  const headerFile = `${file}.hdr`;
+  let lastError = null;
+  for (let idx = 0; idx < candidates.length; idx++) {
+    signal?.throwIfAborted();
+    const candidate = candidates[idx];
+    const host = (() => { try { return new URL(candidate).hostname; } catch { return ""; } })();
+    await fs.rm(file, {force: true}).catch(() => {});
+    await fs.rm(headerFile, {force: true}).catch(() => {});
+    if (idx > 0) {
+      onProgress(progressStart, `主源不可用，自动切换镜像 (${host || `#${idx + 1}`})…`, {
+        phase: "download", mirror: host, logLine: `切换备用下载源：${host || candidate}`,
+      });
+    }
+    let lastBytes = 0;
+    let lastTs = Date.now();
+    let smoothSpeed = 0;
+    let knownTotal = Number(expectedBytes) || 0;
+    const startedAt = Date.now();
+    const poll = setInterval(() => {
+      if (signal?.aborted) return;
+      let curBytes = 0;
+      try { curBytes = fss.statSync(file).size; } catch { return; }
+      const hdrLen = parseContentLengthFromHeaders(headerFile);
+      if (hdrLen > 0) knownTotal = hdrLen;
+      const now = Date.now();
+      const dt = Math.max(0.15, (now - lastTs) / 1000);
+      const instantSpeed = Math.max(0, (curBytes - lastBytes) / dt);
+      smoothSpeed = smoothSpeed > 0 ? (smoothSpeed * 0.65 + instantSpeed * 0.35) : instantSpeed;
+      lastBytes = curBytes;
+      lastTs = now;
+      const span = Math.max(1, progressEnd - progressStart);
+      let pct;
+      if (knownTotal > 0) {
+        const frac = Math.min(1, curBytes / knownTotal);
+        pct = Math.round(progressStart + span * frac);
+      } else {
+        const pseudo = 1 - Math.exp(-curBytes / (40 * 1024 * 1024));
+        pct = Math.round(progressStart + Math.max(1, (span - 4) * pseudo));
+      }
+      const etaSec = (knownTotal > curBytes && smoothSpeed > 1024)
+        ? Math.ceil((knownTotal - curBytes) / smoothSpeed) : -1;
+      const sizeStr = knownTotal > 0
+        ? `${formatBytesMb(curBytes)} / ${formatBytesMb(knownTotal)}`
+        : formatBytesMb(curBytes);
+      const speedStr = smoothSpeed >= 1024 ? ` · ${formatBytesMb(smoothSpeed)}/s` : "";
+      onProgress(Math.min(progressEnd, Math.max(progressStart, pct)), `${label} (${sizeStr}${speedStr})`, {
+        phase: "download",
+        downloadedBytes: curBytes,
+        totalBytes: knownTotal,
+        speedBytesPerSec: Math.round(smoothSpeed),
+        etaSeconds: etaSec,
+        mirror: host,
+      });
+    }, 350);
+    poll.unref?.();
+    try {
+      await runCommandStream("curl", [
+        ...downloadCurlArgs(dlNet, {timeoutMs, silent: true, headerFile}),
+        "--user-agent", "Solbraid-Toolchain-Studio/3.0",
+        "--output", file, "--url", candidate,
+      ], {env, opKey, timeoutMs});
+      const finalSize = fss.existsSync(file) ? fss.statSync(file).size : 0;
+      const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+      onProgress(progressEnd, `${label}完成 (${formatBytesMb(finalSize)})`, {
+        phase: "download",
+        downloadedBytes: finalSize,
+        totalBytes: finalSize || knownTotal,
+        speedBytesPerSec: Math.round(finalSize / elapsedSec),
+        etaSeconds: 0,
+        mirror: host,
+      });
+      return {url: candidate, mirror: host, bytes: finalSize};
+    } catch (err) {
+      lastError = err;
+      if (signal?.aborted || /终止|取消|abort/i.test(String(err?.message || ""))) throw err;
+    } finally {
+      clearInterval(poll);
+      await fs.rm(headerFile, {force: true}).catch(() => {});
+    }
+  }
+  throw lastError || new Error(`${label}失败`);
+}
+
+async function fetchChecksumFromUrl(checksumUrl, network, filename = "", fallbackUrls = []) {
+  const text = (await downloadText(checksumUrl, {...network, fallbackUrls})).trim();
   for (const line of text.split(/\r?\n/)) {
-    const m = /^([a-f0-9]{128}|[a-f0-9]{64})(?:\s+\*?(.+))?$/i.exec(line.trim());
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const bsd = /^(SHA(?:256|512))\s*\(([^)]+)\)\s*=\s*([a-f0-9]{64}|[a-f0-9]{128})$/i.exec(trimmed);
+    if (bsd && (!filename || path.basename(bsd[2].trim()) === filename)) {
+      return {algo: bsd[3].length === 128 ? "sha512" : "sha256", hash: bsd[3].toLowerCase()};
+    }
+    const m = /^([a-f0-9]{128}|[a-f0-9]{64})(?:\s+\*?(.+))?$/i.exec(trimmed);
     if (m && (!filename || !m[2] || path.basename(m[2].trim()) === filename))
       return {algo: m[1].length === 128 ? "sha512" : "sha256", hash: m[1].toLowerCase()};
   }
@@ -641,12 +773,140 @@ async function verifyArchive(file, dl, network) {
   let algo = dl.sha512 ? "sha512" : dl.sha256 ? "sha256" : dl.sha1 ? "sha1" : "";
   let expected = dl[algo] || "";
   if (!expected && (dl.shasumsUrl || dl.checksumUrl)) {
-    const result = await fetchChecksumFromUrl(dl.shasumsUrl || dl.checksumUrl, network, dl.shasumsUrl ? dl.filename : "");
+    const fbs = dl.shasumsUrl ? (dl.fallbackShasumsUrls || []) : (dl.fallbackChecksumUrls || []);
+    const result = await fetchChecksumFromUrl(dl.shasumsUrl || dl.checksumUrl, network, dl.shasumsUrl ? dl.filename : "", fbs);
     algo = result.algo; expected = result.hash;
   }
   if (!expected) return; // Older upstream releases may only offer HTTPS plus an execution check.
   if (!/^[a-f0-9]+$/i.test(expected) || (await shaFile(file, algo)).toLowerCase() !== expected.toLowerCase())
     throw new Error(`${algo.toUpperCase()} 校验失败，已丢弃安装包`);
+}
+
+/**
+ * 确保 pnpm 安装目录下的 bin/pnpm（及 pn/pnpx/pnx）在 Ubuntu chroot、PRoot 与 Alpine/musl 环境下均可直接执行：
+ * 1) 若 npm 受 .npmrc / 环境变量影响未生成 bin 入口，或 pnpm v11/v12 保留了无 shebang 占位脚本，自动补齐可执行入口；
+ * 2) 若 pnpm v11/v12 落盘了依赖 /lib/ld-linux-aarch64.so.1 的原生 glibc ELF，而当前 rootfs 为 musl 且存在 /opt/galiais-glibc/lib，自动改写为 glibc 兼容层包装器，彻底根治 spawn .../bin/pnpm ENOENT。
+ */
+export async function ensurePnpmBinaries(installRoot, {hasSystemGlibcLoader, hasCompatGlibcDir} = {}) {
+  const binDir = path.join(installRoot, "bin");
+  const pkgDir = path.join(installRoot, "lib", "node_modules", "pnpm");
+  await fs.mkdir(binDir, {recursive: true});
+
+  const isElfFile = filePath => {
+    try {
+      const fd = fss.openSync(filePath, "r");
+      try {
+        const buf = Buffer.alloc(4);
+        const n = fss.readSync(fd, buf, 0, 4, 0);
+        return n === 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46;
+      } finally {
+        fss.closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
+  };
+
+  const isShebanglessScript = filePath => {
+    try {
+      const fd = fss.openSync(filePath, "r");
+      try {
+        const buf = Buffer.alloc(2);
+        const n = fss.readSync(fd, buf, 0, 2, 0);
+        return n === 2 && !(buf[0] === 0x23 && buf[1] === 0x21) && !(buf[0] === 0x7f && buf[1] === 0x45);
+      } finally {
+        fss.closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
+  };
+
+  const sysLoaderPresent = typeof hasSystemGlibcLoader === "boolean"
+    ? hasSystemGlibcLoader
+    : (fss.existsSync("/lib/ld-linux-aarch64.so.1") ||
+      fss.existsSync("/usr/lib/ld-linux-aarch64.so.1") ||
+      fss.existsSync("/lib64/ld-linux-x86-64.so.2") ||
+      fss.existsSync("/lib/ld-linux-x86-64.so.2"));
+  const compatGlibcPresent = typeof hasCompatGlibcDir === "boolean"
+    ? hasCompatGlibcDir
+    : fss.existsSync("/opt/galiais-glibc/lib");
+
+  const writeWrapper = async (binName, body) => {
+    const out = path.join(binDir, binName);
+    await fs.rm(out, {force: true}).catch(() => {});
+    await fs.writeFile(out, body, {mode: 0o755});
+  };
+
+  const nativeNames = ["pnpm", "pn", "pnpx", "pnx"];
+  const primaryNative = path.join(pkgDir, "pnpm");
+  const nativeElf = fss.existsSync(primaryNative) && isElfFile(primaryNative);
+
+  if (nativeElf && !sysLoaderPresent && compatGlibcPresent) {
+    for (const name of nativeNames) {
+      if (!fss.existsSync(path.join(pkgDir, name))) continue;
+      await writeWrapper(
+        name,
+        '#!/bin/sh\n' +
+        'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)\n' +
+        `target="$root/lib/node_modules/pnpm/${name}"\n` +
+        'if [ ! -e /lib/ld-linux-aarch64.so.1 ] && [ ! -e /usr/lib/ld-linux-aarch64.so.1 ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ] && [ ! -e /lib/ld-linux-x86-64.so.2 ] && [ -d /opt/galiais-glibc/lib ]; then\n' +
+        '  for _ld in /opt/galiais-glibc/lib/ld-linux-*.so.*; do\n' +
+        '    if [ -x "$_ld" ]; then\n' +
+        '      exec "$_ld" --library-path /opt/galiais-glibc/lib "$target" "$@"\n' +
+        '    fi\n' +
+        '  done\n' +
+        'fi\n' +
+        'exec "$target" "$@"\n',
+      );
+    }
+    return;
+  }
+
+  // 检查是否需要修复缺失的 bin/pnpm 或无 shebang 占位脚本
+  const binPnpm = path.join(binDir, "pnpm");
+  let binExistsAndValid = false;
+  try {
+    const real = fss.realpathSync(binPnpm);
+    binExistsAndValid = fss.existsSync(real) && !isShebanglessScript(real);
+  } catch {
+    binExistsAndValid = false;
+  }
+  if (binExistsAndValid) return;
+
+  if (nativeElf) {
+    for (const name of nativeNames) {
+      if (!fss.existsSync(path.join(pkgDir, name))) continue;
+      await writeWrapper(
+        name,
+        '#!/bin/sh\n' +
+        'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)\n' +
+        `exec "$root/lib/node_modules/pnpm/${name}" "$@"\n`,
+      );
+    }
+    return;
+  }
+
+  const jsEntry = ["bin/pnpm.mjs", "bin/pnpm.cjs", "dist/pnpm.cjs"]
+    .find(rel => fss.existsSync(path.join(pkgDir, rel)));
+  if (jsEntry) {
+    await writeWrapper(
+      "pnpm",
+      '#!/bin/sh\n' +
+      'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)\n' +
+      `exec node "$root/lib/node_modules/pnpm/${jsEntry}" "$@"\n`,
+    );
+  }
+  const pnpxEntry = ["bin/pnpx.mjs", "bin/pnpx.cjs"]
+    .find(rel => fss.existsSync(path.join(pkgDir, rel)));
+  if (pnpxEntry) {
+    await writeWrapper(
+      "pnpx",
+      '#!/bin/sh\n' +
+      'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)\n' +
+      `exec node "$root/lib/node_modules/pnpm/${pnpxEntry}" "$@"\n`,
+    );
+  }
 }
 
 async function replaceDirectory(staged, destination) {
@@ -681,11 +941,35 @@ async function extractTarXz(archivePath, destDir, env, opKey) {
   throw new Error("当前系统缺少 xz 解压工具（亦未安装 Python 3）。请先在「系统包」安装 xz-utils，或先安装 Python 工具链后再安装 Zig。");
 }
 
+async function extractZip(archivePath, destDir, env, opKey) {
+  if (resolveExecutableInPath("unzip", env)) {
+    await runCommandStream("unzip", ["-oq", archivePath, "-d", destDir], {env, opKey});
+    return;
+  }
+  if (resolveExecutableInPath("python3", env)) {
+    const pyScript = [
+      "import os,stat,sys,zipfile",
+      "zf=zipfile.ZipFile(sys.argv[1])",
+      "dest=os.path.realpath(sys.argv[2])",
+      "for info in zf.infolist():",
+      " target=os.path.realpath(os.path.join(dest, info.filename))",
+      " if not (target==dest or target.startswith(dest+os.sep)): continue",
+      " out=zf.extract(info, dest)",
+      " mode=(info.external_attr>>16)&0o777",
+      " if mode and not info.is_dir(): os.chmod(out, mode)",
+    ].join("\n");
+    await runCommandStream("python3", ["-c", pyScript, archivePath, destDir], {env, opKey});
+    return;
+  }
+  throw new Error("解压该安装包 (.zip) 需要 unzip 或 python3。请先在「系统包」安装 unzip，或先安装 Python 工具链。");
+}
+
 async function setActiveSymlink(home, id, version, env = {...process.env, ...buildManagedToolchainEnv(home).env}) {
   const base = path.join(toolchainsRoot(home), id);
   const targetRel = path.join("versions", version);
   const absTarget = path.join(base, targetRel);
   if (!fss.existsSync(absTarget)) throw new Error(`未找到已安装的 ${id} 版本：${version}`);
+  if (id === "pnpm") await ensurePnpmBinaries(absTarget);
   await validateToolchainRoot(TOOLCHAIN_CATALOG.find(t => t.id === id), absTarget, env);
   activeOps.get(id)?.abortController.signal.throwIfAborted();
   const linkPath = path.join(base, "current");
@@ -707,8 +991,26 @@ export async function installToolchain({
   const opToken = randomUUID();
   const abortController = new AbortController();
   const assertNotAborted = () => { if (abortController.signal.aborted) throw new Error("操作已由用户终止"); };
-  activeOps.set(opKey, {token: opToken, abortController, child: null, startedAt: Date.now(), id});
-  const emit = (percent, message, logLine = "") => onProgress({id, stage: "install", percent, message, logLine});
+  const opEntry = {token: opToken, abortController, child: null, startedAt: Date.now(), id, lastProgress: null};
+  activeOps.set(opKey, opEntry);
+  const emit = (percent, message, extra = "") => {
+    const meta = typeof extra === "string" ? {logLine: extra} : (extra || {});
+    const evt = {
+      id,
+      stage: "install",
+      percent: Math.max(0, Math.min(100, Math.round(Number(percent) || 0))),
+      message: String(message || ""),
+      logLine: String(meta.logLine || ""),
+      phase: String(meta.phase || ""),
+      downloadedBytes: Number(meta.downloadedBytes || 0),
+      totalBytes: Number(meta.totalBytes || 0),
+      speedBytesPerSec: Number(meta.speedBytesPerSec || 0),
+      etaSeconds: meta.etaSeconds !== undefined ? Number(meta.etaSeconds) : -1,
+      mirror: String(meta.mirror || ""),
+    };
+    opEntry.lastProgress = evt;
+    onProgress(evt);
+  };
 
   try {
     const root = toolchainsRoot(home);
@@ -718,7 +1020,15 @@ export async function installToolchain({
     const {env: tcEnv} = buildManagedToolchainEnv(home, baseEnv, mirrorCfg);
     const env = {...baseEnv, ...downloadEnvironment(dlNet, baseEnv), ...tcEnv};
     const network = {config: dlNet, env, signal: abortController.signal};
-    const download = (url, file, onLine = () => {}) => runCommandStream("curl", [...downloadCurlArgs(dlNet), "--output", file, "--url", githubDownloadUrl(url, dlNet)], {env, opKey, onLine});
+    const download = (url, file, opts = {}) => downloadFileWithProgress(url, file, {
+      dlNet, env, opKey, signal: abortController.signal,
+      expectedBytes: opts.expectedBytes || 0,
+      fallbackUrls: opts.fallbackUrls || [],
+      progressStart: opts.progressStart ?? 12,
+      progressEnd: opts.progressEnd ?? 72,
+      label: opts.label || `下载 ${spec.name}`,
+      onProgress: (pct, msg, meta) => emit(pct, msg, meta),
+    });
     const gnuArch = process.arch === "arm64" ? "aarch64" : "x86_64";
 
     if (id === "cpp-apt") {
@@ -773,8 +1083,8 @@ export async function installToolchain({
       }
     }
     if ((dl.filename && dl.filename.endsWith(".zip")) || id === "android-sdk") {
-      if (!resolveExecutableInPath("unzip", env)) {
-        throw new Error("解压该安装包 (.zip) 需要 unzip 工具，请先在「系统包」安装 unzip。");
+      if (!resolveExecutableInPath("unzip", env) && !resolveExecutableInPath("python3", env)) {
+        throw new Error("解压该安装包 (.zip) 需要 unzip 或 python3。请先在「系统包」安装 unzip，或先安装 Python。");
       }
     }
     assertNotAborted();
@@ -786,15 +1096,25 @@ export async function installToolchain({
         ...extras.filter(c => c !== "arm64-aapt2").map(c => c === "build-tools" ? `build-tools;${dl.buildToolsVersion}` : c)];
       const packages = await resolveAndroidPackages({home, ids: packageIds, dlNet, env, signal: abortController.signal});
       await fs.mkdir(sdkHome, {recursive: true});
+      const stepSpan = Math.max(10, Math.floor(66 / Math.max(1, packages.length)));
       for (const [i, pkg] of packages.entries()) {
         const target = path.join(sdkHome, ...pkg.id.split(";"));
         const stage = path.join(sdkHome, `.stage-${randomUUID()}`), archive = stage + ".zip";
-        emit(15 + i * 18, `正在下载并校验 Android ${pkg.id}…`);
+        const pStart = 10 + i * stepSpan;
+        const pDlEnd = Math.min(76, pStart + Math.floor(stepSpan * 0.75));
+        emit(pStart, `正在下载 Android ${pkg.id}…`, {phase: "download"});
         try {
-          await download(pkg.url, archive);
+          await download(pkg.url, archive, {
+            expectedBytes: pkg.sizeBytes || 0,
+            progressStart: pStart,
+            progressEnd: pDlEnd,
+            label: `下载 Android ${pkg.id}`,
+          });
+          emit(pDlEnd + 1, `正在校验 Android ${pkg.id}…`, {phase: "verify"});
           await verifyArchive(archive, pkg, network);
+          emit(pDlEnd + 2, `正在解压 Android ${pkg.id}…`, {phase: "extract"});
           await fs.mkdir(stage, {recursive: true});
-          await runCommandStream("unzip", ["-oq", archive, "-d", stage], {env, opKey});
+          await extractZip(archive, stage, env, opKey);
           const entries = await fs.readdir(stage);
           const source = entries.length === 1 && (await fs.stat(path.join(stage, entries[0]))).isDirectory() ? path.join(stage, entries[0]) : stage;
           if (pkg.id.startsWith("platforms;") && !fss.existsSync(path.join(source, "android.jar"))) throw new Error("Android Platform 缺少 android.jar");
@@ -816,7 +1136,7 @@ export async function installToolchain({
         }
       }
       if (process.arch === "arm64") {
-        emit(82, "正在安装并验证 ARM64 原生 Android 构建工具…");
+        emit(80, "正在安装并验证 ARM64 原生 Android 构建工具…", {phase: "download"});
         const nativeDir = path.join(sdkHome, "arm64-tools");
         await fs.mkdir(nativeDir, {recursive: true});
         const hashes = {
@@ -824,10 +1144,15 @@ export async function installToolchain({
           aidl: "ce85d4284d8169010c62ff0abf5dddcd15eccdbdf3e3600e9faf92d4f212d440",
           zipalign: "3a3a5417db4c0d0851dedfa051ff725988f9e282972d02a8adb40b6f253e4b93",
         };
-        for (const [name, hash] of Object.entries(hashes)) {
+        const entries = Object.entries(hashes);
+        for (const [idx, [name, hash]] of entries.entries()) {
           const temp = path.join(nativeDir, `.${name}-${randomUUID()}`);
           try {
-            await download(`https://github.com/Commit451/android-arm-build-tools/releases/download/platform-tools-36.1.0/${name}`, temp);
+            await download(`https://github.com/Commit451/android-arm-build-tools/releases/download/platform-tools-36.1.0/${name}`, temp, {
+              progressStart: 80 + idx * 4,
+              progressEnd: 83 + idx * 4,
+              label: `下载 ARM64 ${name}`,
+            });
             await verifyArchive(temp, {sha256: hash}, network);
             await fs.chmod(temp, 0o755);
             if (name === "aapt2") await runCommandStream(temp, ["version"], {env, opKey, timeoutMs: 10_000});
@@ -871,25 +1196,40 @@ export async function installToolchain({
         const initDir = path.join(rustDir, `.bootstrap-${randomUUID()}`);
         await fs.mkdir(initDir);
         const init = path.join(initDir, "rustup-init");
-        const url = `${rustEnv.RUSTUP_UPDATE_ROOT}/dist/${gnuArch}-unknown-linux-gnu/rustup-init`;
-        emit(18, "正在初始化 rustup 管理器…");
+        const primaryUrl = `${rustEnv.RUSTUP_UPDATE_ROOT}/dist/${gnuArch}-unknown-linux-gnu/rustup-init`;
+        const officialUrl = `https://static.rust-lang.org/rustup/dist/${gnuArch}-unknown-linux-gnu/rustup-init`;
+        const fallbackUrls = primaryUrl !== officialUrl ? [officialUrl] : [];
+        emit(10, "正在初始化 rustup 管理器…", {phase: "download"});
         try {
-          await download(url, init);
-          await verifyArchive(init, {checksumUrl: url + ".sha256"}, network);
+          const got = await download(primaryUrl, init, {
+            expectedBytes: 14 * 1024 * 1024,
+            fallbackUrls,
+            progressStart: 10,
+            progressEnd: 28,
+            label: "下载 rustup-init",
+          });
+          await verifyArchive(init, {checksumUrl: got.url + ".sha256", fallbackChecksumUrls: [officialUrl + ".sha256"]}, network);
           await fs.chmod(init, 0o755);
           await runCommandStream(init, ["-y", "--no-modify-path", "--profile", "minimal", "--default-toolchain", "none"], {env: rustEnv, opKey});
         } finally { await fs.rm(initDir, {recursive: true, force: true}); }
       }
-      emit(35, `正在通过 rustup 安装 Rust ${resolvedVer}…`);
+      let rustPct = 32;
+      emit(rustPct, `正在通过 rustup 安装 Rust ${resolvedVer}…`, {phase: "download"});
       await runCommandStream(rustupBin, ["toolchain", "install", resolvedVer, "--profile", "minimal"], {
-        env: rustEnv, opKey, onLine: l => emit(70, `安装 Rust ${resolvedVer}…`, l),
+        env: rustEnv, opKey,
+        onLine: l => {
+          const pm = /(\d+(?:\.\d+)?)%/.exec(l);
+          if (pm) rustPct = Math.max(rustPct, Math.min(82, Math.round(32 + (Number(pm[1]) / 100) * 50)));
+          else if (/downloading|installing/i.test(l)) rustPct = Math.min(80, rustPct + 4);
+          emit(rustPct, `安装 Rust ${resolvedVer}…`, {phase: "install", logLine: l});
+        },
       });
       await runCommandStream(rustupBin, ["run", resolvedVer, "rustc", "--version"], {env: rustEnv, opKey});
       if (setDefault) await runCommandStream(rustupBin, ["default", resolvedVer], {env: rustEnv, opKey});
       if (Array.isArray(extraTargets) && extraTargets.length > 0) {
         const cleanTargets = extraTargets.filter(t => /^[a-z0-9_-]+$/i.test(t));
         if (cleanTargets.length) {
-          emit(85, `追加交叉编译目标：${cleanTargets.join(", ")}…`);
+          emit(86, `追加交叉编译目标：${cleanTargets.join(", ")}…`, {phase: "install"});
           await runCommandStream(rustupBin, ["target", "add", "--toolchain", resolvedVer, ...cleanTargets], {env: rustEnv, opKey});
         }
       }
@@ -899,12 +1239,17 @@ export async function installToolchain({
       await fs.mkdir(pyBin, {recursive: true});
       const uvBin = path.join(pyBin, "uv");
       if (!fss.existsSync(uvBin)) {
-        const uvUrl = githubDownloadUrl(`https://github.com/astral-sh/uv/releases/latest/download/uv-${gnuArch}-unknown-linux-gnu.tar.gz`, dlNet);
+        const rawUvUrl = `https://github.com/astral-sh/uv/releases/latest/download/uv-${gnuArch}-unknown-linux-gnu.tar.gz`;
         const tmp = path.join(pyDir, `uv-${randomUUID().slice(0, 6)}.tar.gz.part`);
-        emit(20, `正在下载 uv (${gnuArch})…`);
+        emit(10, `正在下载 uv (${gnuArch})…`, {phase: "download"});
         try {
-          await download(uvUrl, tmp);
-          await verifyArchive(tmp, {checksumUrl: uvUrl + ".sha256"}, network);
+          await download(rawUvUrl, tmp, {
+            expectedBytes: 16 * 1024 * 1024,
+            progressStart: 10,
+            progressEnd: 34,
+            label: `下载 uv (${gnuArch})`,
+          });
+          await verifyArchive(tmp, {checksumUrl: rawUvUrl + ".sha256"}, network);
           await fs.mkdir(stageDir, {recursive: true});
           await runCommandStream("tar", ["-xzf", tmp, "-C", stageDir], {env, opKey});
           const sub = (await fs.readdir(stageDir))[0];
@@ -919,38 +1264,78 @@ export async function installToolchain({
           await fs.rm(stageDir, {recursive: true, force: true}).catch(() => {});
         }
       }
-      emit(55, `正在通过 uv 安装独立便携 Python ${resolvedVer}…`);
+      let pyPct = 40;
+      emit(pyPct, `正在通过 uv 安装独立便携 Python ${resolvedVer}…`, {phase: "download"});
       const pyEnv = {...env, UV_PYTHON_INSTALL_DIR: path.join(pyDir, "pythons"), UV_PYTHON_BIN_DIR: pyBin, ...(dlNet.githubMirrorPrefix ? {UV_PYTHON_INSTALL_MIRROR: `${dlNet.githubMirrorPrefix}/https://github.com/astral-sh/python-build-standalone/releases/download`} : {})};
-      await runCommandStream(uvBin, ["python", "install", resolvedVer], {env: pyEnv, opKey, onLine: l => emit(80, `安装 Python ${resolvedVer}…`, l)});
+      await runCommandStream(uvBin, ["python", "install", resolvedVer], {
+        env: pyEnv, opKey,
+        onLine: l => {
+          pyPct = Math.min(88, pyPct + 5);
+          emit(pyPct, `安装 Python ${resolvedVer}…`, {phase: "install", logLine: l});
+        },
+      });
       if (setDefault) await switchPythonActive(home, resolvedVer, pyEnv);
     } else if (id === "pnpm") {
-      emit(25, `正在安装 pnpm@${resolvedVer}…`);
+      let pnpmPct = 20;
+      emit(pnpmPct, `正在安装 pnpm@${resolvedVer}…`, {phase: "download"});
       await fs.mkdir(stageDir, {recursive: true});
       const npmCmd = "npm";
+      const pnpmEnv = {...env};
+      for (const k of Object.keys(pnpmEnv)) {
+        if (/^npm_config_(prefix|bin_links|ignore_scripts|omit|global_dir)$/i.test(k)) {
+          delete pnpmEnv[k];
+        }
+      }
       try {
-        await runCommandStream(npmCmd, ["install", "-g", "--engine-strict", `pnpm@${resolvedVer}`, "--prefix", stageDir], {env, opKey, onLine: l => emit(65, `安装 pnpm@${resolvedVer}…`, l)});
-        await execFileAsync(path.join(stageDir, "bin", "pnpm"), ["--version"], {env, timeout: 8000});
+        await runCommandStream(
+          npmCmd,
+          [
+            "install", "-g", `pnpm@${resolvedVer}`,
+            "--prefix", stageDir,
+            "--bin-links=true",
+            "--ignore-scripts=false",
+            "--include=optional",
+            "--no-fund",
+            "--no-audit",
+            "--update-notifier=false",
+          ],
+          {
+            env: pnpmEnv, opKey,
+            onLine: l => {
+              pnpmPct = Math.min(82, pnpmPct + 6);
+              emit(pnpmPct, `安装 pnpm@${resolvedVer}…`, {phase: "install", logLine: l});
+            },
+          },
+        );
+        await ensurePnpmBinaries(stageDir);
+        await validateToolchainRoot(spec, stageDir, pnpmEnv);
         await fs.mkdir(path.dirname(verDir), {recursive: true});
         await replaceDirectory(stageDir, verDir);
-        if (setDefault) await setActiveSymlink(home, id, resolvedVer, env);
+        if (setDefault) await setActiveSymlink(home, id, resolvedVer, pnpmEnv);
       } finally { await fs.rm(stageDir, {recursive: true, force: true}).catch(() => {}); }
     } else {
       // go / zig / node / java / bun / gradle / kotlin / maven / dotnet / dart / wasi-sdk 统一版本化归档安装流水线
       const tmpArchive = path.join(root, id, `${path.basename(dl.filename || resolvedVer)}.${randomUUID().slice(0, 6)}.part`);
       await fs.mkdir(path.dirname(tmpArchive), {recursive: true});
-      emit(20, `正在下载 ${spec.name} ${resolvedVer}…`);
+      emit(10, `正在连接并下载 ${spec.name} ${resolvedVer}…`, {phase: "download"});
       try {
-        await download(dl.url, tmpArchive, l => emit(45, `下载 ${spec.name} ${resolvedVer}…`, l));
+        await download(dl.url, tmpArchive, {
+          expectedBytes: dl.sizeBytes || (spec.approxSizeMB ? spec.approxSizeMB * 1024 * 1024 : 0),
+          fallbackUrls: dl.fallbackUrls || [],
+          progressStart: 10,
+          progressEnd: 72,
+          label: `正在下载 ${spec.name} ${resolvedVer}`,
+        });
         assertNotAborted();
-        emit(68, "正在校验安装包…");
+        emit(75, "正在校验安装包完整性…", {phase: "verify"});
         await verifyArchive(tmpArchive, dl, network);
         assertNotAborted();
-        emit(78, `正在解压 ${spec.name} ${resolvedVer}…`);
+        emit(80, `正在解压 ${spec.name} ${resolvedVer}…`, {phase: "extract"});
         await fs.mkdir(stageDir, {recursive: true});
         if (dl.filename.endsWith(".tar.xz")) {
           await extractTarXz(tmpArchive, stageDir, env, opKey);
         } else if (dl.filename.endsWith(".zip")) {
-          await runCommandStream("unzip", ["-oq", tmpArchive, "-d", stageDir], {env, opKey});
+          await extractZip(tmpArchive, stageDir, env, opKey);
         } else {
           await runCommandStream("tar", ["-xzf", tmpArchive, "-C", stageDir], {env, opKey});
         }

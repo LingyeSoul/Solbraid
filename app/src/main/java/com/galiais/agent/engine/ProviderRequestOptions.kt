@@ -34,7 +34,7 @@ val providerParameterFields = listOf(
     ProviderParameterField("toolChoice", "工具调用策略", "强制调用需有可用工具；关闭会限制 Agent 操作", choices = listOf("auto" to "自动", "none" to "禁用", "required" to "必须调用")),
     ProviderParameterField("parallelToolCalls", "并行工具调用", "Chat 兼容、Responses、Anthropic", choices = listOf("true" to "允许", "false" to "禁止")),
     ProviderParameterField("store", "服务商存储响应", "Chat 兼容、Responses；需服务商支持", choices = listOf("true" to "开启", "false" to "关闭")),
-    ProviderParameterField("serviceTier", "服务等级", "Chat 兼容、Responses；需账户支持", choices = listOf("auto" to "自动", "default" to "标准", "flex" to "Flex", "priority" to "优先")),
+    ProviderParameterField("serviceTier", "速度 / 服务等级", "Chat 兼容、Responses；支持 Ultrafast / Fast / Flex", choices = listOf("auto" to "自动", "default" to "标准", "flex" to "Flex", "priority" to "Fast", "ultrafast" to "Ultrafast")),
 )
 
 /** Immutable JSON strings keep Compose edits and persisted provider metadata independent. */

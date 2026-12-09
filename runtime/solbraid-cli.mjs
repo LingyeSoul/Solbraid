@@ -17,9 +17,13 @@ const USAGE = `Solbraid 原生宿主控制 CLI（零常驻进程 · 替代内置
   solbraid delegate <run|start|wait|status|list|cancel> [选项]
       --agent <codex|claude|antigravity|inherit>  目标/筛选子代理
       --task <text> | --task-file <path> | --stdin  任务内容
-      --model <id> --effort <low|medium|high|xhigh|max|ultra>
+      --model <id> --effort <low|medium|high|xhigh|max|ultra> --service-tier <priority|ultrafast|flex>
       --desc <标题> --resume <sessionId> --cwd <目录>
       --job <jobId> --timeout <秒，0=无上限> --mine --raw
+  solbraid session <list|read> [<solbraid://session/engine/id>] [选项]
+      --agent <antigravity|codex|claude|...>  筛选/指定引擎
+      --tail <N> | --offset <N> --limit <N>   消息窗口（默认 tail 24）
+      --max-chars <N> --query <关键词> --include-tools --include-thoughts --raw
   solbraid self-build <status|build|apply|build-and-apply|rollback> [--variant debug|release] [--apk <path>] [--skip-tests]
   solbraid plugin <list|read|scaffold|validate|apply|reload|test|logs|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
   solbraid mobile <status|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|files|host> [--json '{...}']
@@ -56,7 +60,7 @@ function parseFlags(argv) {
       continue;
     }
     const key = cur.slice(2);
-    const boolKeys = new Set(["stdin", "raw", "skip-tests", "confirm", "dry-run", "restore-builtin", "dev", "refresh", "help", "mine"]);
+    const boolKeys = new Set(["stdin", "raw", "skip-tests", "confirm", "dry-run", "restore-builtin", "dev", "refresh", "help", "mine", "include-tools", "include-thoughts"]);
     if (boolKeys.has(key)) {
       flags[key] = true;
       continue;
@@ -282,9 +286,12 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
         ...basePayload,
         task,
         ...(flags.agent ? {targetAgent: String(flags.agent)} : {}),
+        ...(flags.profile ? {targetProfileId: String(flags.profile)} : {}),
+        ...(flags.linux ? {targetLinuxEnvId: String(flags.linux)} : {}),
         ...(flags.desc ? {description: String(flags.desc)} : {}),
         ...(flags.model ? {model: String(flags.model)} : {}),
         ...(flags.effort ? {effort: String(flags.effort)} : {}),
+        ...((flags["service-tier"] || flags.serviceTier || flags.speed) ? {serviceTier: String(flags["service-tier"] || flags.serviceTier || flags.speed)} : {}),
         ...(flags.resume ? {resumeSessionId: String(flags.resume)} : {}),
         cwd: typeof flags.cwd === "string" ? path.resolve(flags.cwd) : (basePayload.cwd || process.cwd()),
       };
@@ -293,6 +300,42 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
       return emitOutput(reply, rawMode);
     }
     throw new Error(`未知 delegate 子命令：${sub}（支持 run | start | wait | status | list | cancel）`);
+  }
+
+  if (group === "session") {
+    const rawSub = String(positional[1] || "list").trim();
+    const isDirectLink = /^solbraid:\/\/session\//i.test(rawSub);
+    const sub = isDirectLink ? "read" : rawSub.toLowerCase();
+    const payload = await parseJsonPayload(flags);
+    if (sub === "list") {
+      const listParams = {
+        ...payload,
+        ...(typeof flags.agent === "string" && flags.agent.trim() ? {engine: flags.agent.trim()} : {}),
+        ...(typeof flags.engine === "string" && flags.engine.trim() ? {engine: flags.engine.trim()} : {}),
+        ...(typeof flags.query === "string" && flags.query.trim() ? {query: flags.query.trim()} : {}),
+        ...(flags.limit !== undefined ? {limit: Number(flags.limit)} : {}),
+      };
+      return emitOutput(await callHostControl("sessionList", listParams, callOpts), rawMode);
+    }
+    if (sub === "read") {
+      const ref = String(isDirectLink ? rawSub : (flags.ref || flags.link || flags.id || positional[2] || payload.ref || payload.sessionId || "")).trim();
+      if (!ref) throw new Error("用法：solbraid session read <sb://s/agy/id | solbraid://session/engine/id | engine:id | id> [--tail N] [--offset N --limit N] [--query 关键词]");
+      const readParams = {
+        ...payload,
+        ref,
+        ...(typeof flags.agent === "string" && flags.agent.trim() ? {engine: flags.agent.trim()} : {}),
+        ...(typeof flags.engine === "string" && flags.engine.trim() ? {engine: flags.engine.trim()} : {}),
+        ...(flags.tail !== undefined ? {tail: Number(flags.tail)} : {}),
+        ...(flags.offset !== undefined ? {offset: Number(flags.offset)} : {}),
+        ...(flags.limit !== undefined ? {limit: Number(flags.limit)} : {}),
+        ...(flags["max-chars"] !== undefined ? {maxChars: Number(flags["max-chars"])} : {}),
+        ...(flags["include-tools"] === true ? {includeTools: true} : {}),
+        ...(flags["include-thoughts"] === true ? {includeThoughts: true} : {}),
+        ...(typeof flags.query === "string" && flags.query.trim() ? {query: flags.query.trim()} : {}),
+      };
+      return emitOutput(await callHostControl("sessionRead", readParams, callOpts), rawMode);
+    }
+    throw new Error(`未知 session 子命令：${rawSub}（支持 list | read）`);
   }
 
   if (group === "self-build") {
@@ -314,6 +357,8 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
     const params = {
       ...payload,
       action: sbAction,
+      ...(flags.repo ? {repoDir: String(flags.repo)} : {}),
+      ...(flags.abis ? {abis: String(flags.abis)} : {}),
       ...(flags.variant ? {variant: String(flags.variant)} : {}),
       ...(flags.apk ? {apkPath: String(flags.apk)} : {}),
       ...(flags["skip-tests"] ? {skipTests: true} : {}),

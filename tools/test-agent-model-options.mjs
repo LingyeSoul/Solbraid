@@ -60,12 +60,24 @@ export async function testAgentModelOptions() {
   assert.ok(agyModelOptions(sourceEnv, "low", true).env.GOOGLE_GEMINI_BASE_URL.endsWith("/effort/low"));
   assert.equal(agyModelOptions(sourceEnv, null, true).env.GOOGLE_GEMINI_BASE_URL, sourceEnv.GOOGLE_GEMINI_BASE_URL);
   assert.ok(!sourceEnv.GOOGLE_GEMINI_BASE_URL.includes("effort"));
-  assert.throws(() => agyModelOptions(sourceEnv, "typo", true));
+  assert.throws(() => agyModelOptions(sourceEnv, "typo", false));
+  assert.ok(agyModelOptions(sourceEnv, "deep_think", true).env.GOOGLE_GEMINI_BASE_URL.endsWith("/effort/deep_think"));
+  assert.throws(() => agyModelOptions(sourceEnv, "bad/path", true));
+  assert.throws(() => agyModelOptions(sourceEnv, "has space", true));
+  assert.throws(() => agyModelOptions(sourceEnv, "a".repeat(49), true));
   const body = {model: "gpt-6.1-sol", reasoning: {summary: "auto"}, output_config: {format: {type: "json_schema"}}};
   assert.deepEqual(applyGatewayEffort(body, "openai_responses", "xhigh").reasoning, {summary: "auto", effort: "xhigh"});
+  assert.deepEqual(applyGatewayEffort(body, "openai_responses", "deep_think").reasoning, {summary: "auto", effort: "deep_think"});
   assert.equal(applyGatewayEffort(body, "openai_chat", "xhigh").reasoning_effort, "xhigh");
+  assert.equal(applyGatewayEffort(body, "openai_chat", "deep_think").reasoning_effort, "deep_think");
   assert.equal(applyGatewayEffort(body, "anthropic_messages", "max").output_config.effort, "max");
+  assert.equal(applyGatewayEffort(body, "anthropic_messages", "minimal").output_config.effort, "low");
+  assert.equal(applyGatewayEffort(body, "anthropic_messages", "ultra").output_config.effort, "max");
+  assert.equal(applyGatewayEffort(body, "anthropic_messages", "deep_think").output_config.effort, "deep_think");
   assert.equal(applyGatewayEffort(body, "google_gemini", "high", "gemini-3-pro").generationConfig.thinkingConfig.thinkingLevel, "high");
+  assert.equal(applyGatewayEffort(body, "google_gemini", "deep_think", "gemini-3-pro").generationConfig.thinkingConfig.thinkingLevel, "deep_think");
   assert.equal(applyGatewayEffort(body, "google_gemini", "high", "gemini-2.5-pro").generationConfig.thinkingConfig.thinkingBudget, 24576);
+  assert.equal(applyGatewayEffort(body, "google_gemini", "minimal", "gemini-2.5-pro").generationConfig.thinkingConfig.thinkingBudget, 512);
+  assert.equal(applyGatewayEffort(body, "google_gemini", "ultra", "gemini-2.5-pro").generationConfig.thinkingConfig.thinkingBudget, -1);
   assert.equal(applyGatewayEffort(body, "openai_chat", null), body);
 }

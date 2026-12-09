@@ -148,6 +148,7 @@ class VmRuntimeService : Service() {
     @Volatile private var claude: CliRpcConnection? = null
     @Volatile private var gateway: CliRpcConnection? = null
     @Volatile private var agentHub: CliRpcConnection? = null
+    private val profileConnections = java.util.concurrent.ConcurrentHashMap<String, CliRpcConnection>()
     @Volatile private var busy = false
     @Volatile private var maintaining = false
     @Volatile private var pendingMaintenance: Intent? = null
@@ -269,7 +270,7 @@ class VmRuntimeService : Service() {
             .put("activeTurn", activeTurnRunning)
             .put("screenOff", screenOff)
             .put("appForeground", appForeground)
-        val targets = listOfNotNull(engine, claude, agentHub, gateway)
+        val targets = listOfNotNull(engine, claude, agentHub, gateway) + profileConnections.values
         if (targets.isEmpty()) return
         worker.execute {
             targets.forEach { conn ->
@@ -599,6 +600,8 @@ class VmRuntimeService : Service() {
     }
 
     private fun closeStartupConnections(mode: String, stopDaemons: Boolean = true) {
+        profileConnections.values.forEach { runCatching { it.close() } }
+        profileConnections.clear()
         agentHub?.close(); agentHub = null
         claude?.close(); claude = null
         engine?.close(); engine = null
@@ -652,12 +655,63 @@ class VmRuntimeService : Service() {
         }.forEach(callback)
         return AutoCloseable { observers.remove(callback) }
     }
+    private fun resolveProfileMuxChannel(name: String): String? = when {
+        name.startsWith("cx_") -> "codex:$name"
+        name.startsWith("cc_") -> "claude:$name"
+        else -> null
+    }
+
+    private fun getOrStartProfileConnection(engineName: String): CliRpcConnection {
+        profileConnections[engineName]?.let { return it }
+        val muxChannel = resolveProfileMuxChannel(engineName)
+            ?: error("未知编码引擎：$engineName")
+        return synchronized(processLock) {
+            profileConnections[engineName]?.let { return@synchronized it }
+            val mode = activeMode
+            val launcher = if (mode == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh"
+            val conn = CliRpcConnection(
+                context = this,
+                event = { engineEvent(engineName, it) },
+                stopped = { reason ->
+                    profileConnections.remove(engineName)
+                    android.util.Log.w("VmRuntimeService", "克隆引擎通道 $engineName 已停止：$reason")
+                },
+                launcher = launcher,
+                mode = mode,
+                arguments = listOf(GUEST_NODE, GUEST_MUX, muxChannel),
+            )
+            conn.start()
+            profileConnections[engineName] = conn
+            conn
+        }
+    }
+
+    fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true) {
+        val removed = profileConnections.remove(profileId)
+        runCatching { removed?.close() }
+        synchronized(serverRequests) {
+            serverRequests.keys.filter { it.startsWith("$profileId:") }.toList().forEach { key ->
+                serverRequests.remove(key)?.let { (_, data) ->
+                    serverRequestBytes = (serverRequestBytes - data.toString().length).coerceAtLeast(0)
+                }
+            }
+        }
+        val muxChannel = resolveProfileMuxChannel(profileId)
+        if (stopDaemon && muxChannel != null) {
+            worker.execute {
+                runCatching {
+                    runPlatform(activeMode, runScript(activeMode), listOf(GUEST_NODE, GUEST_MUX, "--stop", muxChannel), 20)
+                }
+            }
+        }
+    }
+
     private fun connection(name: String): CliRpcConnection = when (name) {
         "codex" -> engine ?: error("Codex 连接已断开")
         "claude" -> claude ?: error("Claude Code 连接已断开")
         "gateway" -> gateway ?: error("本地协议网关已断开")
         "agent-hub" -> agentHub ?: error("Agent 服务已断开")
-        else -> error("未知编码引擎：$name")
+        else -> if (resolveProfileMuxChannel(name) != null) getOrStartProfileConnection(name) else error("未知编码引擎：$name")
     }
     fun request(method: String, params: JSONObject? = null, engineName: String = "codex", timeoutMs: Long = 120_000): CompletableFuture<Any?> {
         check(state == "ready") { "引擎尚未连接，请先启动运行环境" }
@@ -704,10 +758,10 @@ class VmRuntimeService : Service() {
             }
             emit(snapshot())
         }
-        if (engineName in setOf("claude", "agent-hub") && method == "galiais/requestResolved") synchronized(serverRequests) {
+        if ((engineName in setOf("claude", "agent-hub") || engineName.startsWith("cc_")) && method == "galiais/requestResolved") synchronized(serverRequests) {
             removeServerRequest(event.getJSONObject("params").get("id"), engineName)
         }
-        if (engineName == "codex" && method == "serverRequest/resolved") synchronized(serverRequests) {
+        if ((engineName == "codex" || engineName.startsWith("cx_")) && method == "serverRequest/resolved") synchronized(serverRequests) {
             removeServerRequest(event.getJSONObject("params").get("requestId"), engineName)
         }
         var approx = 512

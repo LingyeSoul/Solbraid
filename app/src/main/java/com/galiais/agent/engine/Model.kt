@@ -10,20 +10,103 @@ data class ConversationKey(val engine: EngineKind, val id: String) {
         "${engine.id}/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}"
     }
 
+    /** 完整唯一会话链接，例如 `solbraid://session/antigravity/<id>`（兼容旧链接与完整引用）。 */
+    val sessionLink: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        "solbraid://session/$route"
+    }
+
+    /** 简短会话 ID（标准 UUID 取前 8 位，其余保留原 ID）。 */
+    val shortId: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (UUID_RE.matches(id)) id.substring(0, 8).lowercase() else id
+    }
+
+    /** 精简会话短链，例如 `sb://s/agy/df39370c`（较完整链接缩短约 70%，跨会话读取与点击跳转均原生兼容）。 */
+    val shortSessionLink: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val shortEng = ENGINE_TO_SHORT[engine.id.lowercase()] ?: engine.id.lowercase()
+        val encodedShortId = if (UUID_RE.matches(id)) shortId
+        else java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+        "sb://s/$shortEng/$encodedShortId"
+    }
+
+    /** 用于消息内嵌芯片的紧凑可读标签，例如 `Antigravity #df39370c` 或 `测试 · #df39370c`。 */
+    fun sessionBadgeLabel(title: String? = null): String {
+        val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() && !it.equals(id, true) }
+        val shortTag = "#${shortId.take(12)}"
+        return if (cleanTitle != null) {
+            val clipped = if (cleanTitle.length > 18) cleanTitle.take(17) + "…" else cleanTitle
+            "$clipped · $shortTag"
+        } else {
+            "${engine.label} $shortTag"
+        }
+    }
+
     companion object {
+        private val UUID_RE = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        private val ENGINE_TO_SHORT = mapOf("antigravity" to "agy", "claude" to "cc", "codex" to "cx")
+        private val SHORT_TO_ENGINE = mapOf("agy" to "antigravity", "cc" to "claude", "cx" to "codex")
+
+        val SESSION_LINK_RE = Regex(
+            """(?:solbraid://session|sb://s)/([a-zA-Z0-9_-]{1,48})/([^\s\]\)"'<>`「」『』【】（）《》，。；：！？、]+)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val LEADING_WRAP_RE = Regex("""^["'`(<\[「『【（《]+""")
+        private val TRAILING_WRAP_PUNCT_RE = Regex("""["'`>\])」』】）》.,;:!?，。；：！？、]+$""")
+
         fun decodeRouteId(raw: String): String =
             runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+
+        fun normalizeEngineId(raw: String): String {
+            val lower = raw.trim().lowercase()
+            return SHORT_TO_ENGINE[lower] ?: lower
+        }
+
+        fun parseSessionLink(raw: String?): ConversationKey? {
+            val cleaned = raw?.trim()
+                ?.replace(LEADING_WRAP_RE, "")
+                ?.replace(TRAILING_WRAP_PUNCT_RE, "")
+                ?.trim()
+                .orEmpty()
+            if (cleaned.isEmpty()) return null
+            val match = SESSION_LINK_RE.matchEntire(cleaned) ?: return null
+            val engineId = normalizeEngineId(match.groupValues[1])
+            val decodedId = decodeRouteId(match.groupValues[2]).trim()
+            if (decodedId.isEmpty() || decodedId.length > 256 ||
+                decodedId.contains("..") || decodedId.contains('/') ||
+                decodedId.contains('\\') || decodedId.contains('\u0000')
+            ) {
+                return null
+            }
+            return ConversationKey(EngineKind.of(engineId), decodedId)
+        }
+
+        fun extractSessionLinks(text: String?): List<ConversationKey> {
+            if (text.isNullOrBlank()) return emptyList()
+            val seen = LinkedHashSet<ConversationKey>()
+            for (match in SESSION_LINK_RE.findAll(text)) {
+                parseSessionLink(match.value)?.let(seen::add)
+            }
+            return seen.toList()
+        }
+
+        /** 移除文本中裸露的会话链接，保留用户主体文案，便于在气泡下方以精简芯片展示引用。 */
+        fun stripSessionLinksForDisplay(text: String): String =
+            SESSION_LINK_RE.replace(text, "")
+                .replace(Regex("[ \\t]{2,}"), " ")
+                .replace(Regex("\\n{3,}"), "\n\n")
+                .trim()
     }
 }
 
 @androidx.compose.runtime.Immutable
 enum class ConversationParentKind(val wire: String) {
     DELEGATION("delegation"),
+    SUBAGENT("subagent"),
     FORK("fork");
 
     companion object {
         fun fromWire(raw: String?): ConversationParentKind? = when (raw?.trim()?.lowercase()) {
             "delegation" -> DELEGATION
+            "subagent" -> SUBAGENT
             "fork" -> FORK
             else -> null
         }
@@ -122,9 +205,11 @@ fun inferModelContextWindow(model: String?): Long? {
         m.contains("[1m]") || m.contains("1m-context") -> 1_000_000L
         m.startsWith("gemini") || m.contains("gemini-") -> 1_048_576L
         m.startsWith("gpt-4.1") -> 1_047_576L
-        m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.contains("codex") -> 272_000L
+        m.startsWith("gpt-6.2-sol") || m.startsWith("gpt-6.1-sol") || m.startsWith("gpt-6.1-terra") -> 500_000L
+        m.startsWith("gpt-daybreak-red") -> 372_000L
+        m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.contains("codex") || m.startsWith("gpt-daybreak") -> 272_000L
         m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4") -> 200_000L
-        m.startsWith("claude") || m.contains("claude-") || m in setOf("sonnet", "opus", "haiku") -> 200_000L
+        m.startsWith("claude") || m.contains("claude-") || m in setOf("sonnet", "opus", "haiku", "fable") -> 200_000L
         m.contains("qwen3") || m.contains("qwen-3") -> 262_144L
         m.contains("kimi") || m.contains("moonshot") -> 256_000L
         m.contains("grok-4") || m.contains("grok-3") -> 256_000L
@@ -182,9 +267,9 @@ fun List<PlanStep>.computeStats(): PlanStepStats {
 }
 
 /** 解析选项中的 `(Recommended)` / `（推荐）` 标记：返回展示用干净文案与是否推荐。 */
-private val RECOMMENDED_TAG_RE = Regex("""\s*(?:\(Recommended\)|\(推荐\)|（推荐）)\s*""", RegexOption.IGNORE_CASE)
+private val RECOMMENDED_TAG_RE = Regex("""\s*(?:\(Recommended\)|\(推荐\)|（推荐）|\[推荐\]|\[Recommended\])\s*""", RegexOption.IGNORE_CASE)
 fun parseRecommendedLabel(raw: String): Pair<String, Boolean> {
-    val isRec = RECOMMENDED_TAG_RE.containsMatchIn(raw) || raw.contains("推荐")
+    val isRec = RECOMMENDED_TAG_RE.containsMatchIn(raw)
     val clean = raw.replace(RECOMMENDED_TAG_RE, " ").trim().ifBlank { raw.trim() }
     return clean to isRec
 }
@@ -216,7 +301,14 @@ fun extractPlanTitle(markdown: String, fallbackPath: String? = null): String {
 }
 
 @Immutable
-data class SlashCommand(val name: String, val description: String, val localAction: String? = null)
+data class SlashCommand(
+    val name: String,
+    val description: String,
+    val localAction: String? = null,
+    val argumentHint: String = "",
+    val aliases: List<String> = emptyList(),
+    val builtin: Boolean = false,
+)
 
 data class McpServerSummary(
     val name: String,
@@ -291,6 +383,13 @@ data class EngineUsageReport(
     val modelBreakdown: List<Pair<String, String>> = emptyList(),
     val note: String? = null,
     val tuiHint: String? = null,
+    val g1PromptCredits: Double? = null,
+    val g1FlowCredits: Double? = null,
+    val g1FlexCredits: Double? = null,
+    val g1TopUpStatus: String? = null,
+    val rateLimitResetCreditCount: Int = 0,
+    val spendControlReached: Boolean = false,
+    val creditsSummary: String? = null,
 )
 
 /** `/context` 单分类上下文占用条目。 */
@@ -516,6 +615,7 @@ sealed interface TimelineItem {
         val questions: List<Question> = emptyList(),
         val questionAnswers: Map<String, List<String>>? = null,
         val questionSubmitting: Boolean = false,
+        val aborted: Boolean = false,
     ) : TimelineItem
 
     @androidx.compose.runtime.Immutable
@@ -626,6 +726,9 @@ data class ElicitationField(
     val defaultValue: String? = null,
     val defaultMultiValues: List<String> = emptyList(),
     val format: String? = null,
+    val minimum: Double? = null,
+    val maximum: Double? = null,
+    val step: Double? = null,
 )
 
 private fun resolveSchemaPropType(prop: JSONObject): Pair<String, JSONObject> {
@@ -711,6 +814,22 @@ fun parseElicitationSchema(raw: JSONObject): List<ElicitationField> {
         val defMulti = if (defRaw is org.json.JSONArray) {
             (0 until defRaw.length()).mapNotNull { defRaw.opt(it)?.toString()?.takeIf(String::isNotBlank) }
         } else emptyList()
+        val minNum = when {
+            resolvedProp.has("minimum") && !resolvedProp.isNull("minimum") -> resolvedProp.optDouble("minimum").takeIf { it.isFinite() }
+            prop.has("minimum") && !prop.isNull("minimum") -> prop.optDouble("minimum").takeIf { it.isFinite() }
+            else -> null
+        }
+        val maxNum = when {
+            resolvedProp.has("maximum") && !resolvedProp.isNull("maximum") -> resolvedProp.optDouble("maximum").takeIf { it.isFinite() }
+            prop.has("maximum") && !prop.isNull("maximum") -> prop.optDouble("maximum").takeIf { it.isFinite() }
+            else -> null
+        }
+        val stepNum = when {
+            resolvedProp.has("multipleOf") && !resolvedProp.isNull("multipleOf") -> resolvedProp.optDouble("multipleOf").takeIf { it.isFinite() && it > 0.0 }
+            prop.has("multipleOf") && !prop.isNull("multipleOf") -> prop.optDouble("multipleOf").takeIf { it.isFinite() && it > 0.0 }
+            resolvedProp.has("step") && !resolvedProp.isNull("step") -> resolvedProp.optDouble("step").takeIf { it.isFinite() && it > 0.0 }
+            else -> null
+        }
         fields += ElicitationField(
             name = key,
             title = prop.optString("title").ifBlank { key },
@@ -723,6 +842,9 @@ fun parseElicitationSchema(raw: JSONObject): List<ElicitationField> {
             defaultValue = defVal,
             defaultMultiValues = defMulti,
             format = (prop.optString("format").ifBlank { resolvedProp.optString("format") }).takeIf { it.isNotBlank() },
+            minimum = minNum,
+            maximum = maxNum,
+            step = stepNum,
         )
     }
     return fields
@@ -752,6 +874,9 @@ sealed interface PendingRequest {
         val networkHost: String? = null,
         val networkProtocol: String? = null,
         val allowNetworkAmendment: Boolean = false,
+        val allowSessionGrant: Boolean = true,
+        val approvalKind: String? = null,
+        val networkDenyHost: String? = null,
     ) : PendingRequest {
         override val title: String get() = actionSummary?.takeIf { it.isNotBlank() } ?: "执行命令"
     }
@@ -789,6 +914,9 @@ sealed interface PendingRequest {
         val planMarkdown: String? = null,
         val planFilePath: String? = null,
         val allowedPrompts: List<String> = emptyList(),
+        val mcpServerName: String? = null,
+        val mcpServerSource: String? = null,
+        val matchedAskRule: String? = null,
     ) : PendingRequest {
         override val title: String
             get() = when {
@@ -806,6 +934,7 @@ sealed interface PendingRequest {
         override val conversation: ConversationKey?,
         val reason: String?,
         val permissions: JSONObject,
+        val supportsStrictAutoReview: Boolean = false,
     ) : PendingRequest { override val title = "授予额外权限" }
 
     @Immutable
@@ -817,6 +946,7 @@ sealed interface PendingRequest {
         val isClaudeAskUserQuestion: Boolean = false,
         val rawClaudeInput: JSONObject? = null,
         val protocol: String = "",
+        val allowPartialSkip: Boolean = false,
     ) : PendingRequest { override val title = "需要你的选择" }
 
     @Immutable
@@ -846,6 +976,7 @@ sealed interface PendingRequest {
         val providerId: String? = null,
         val model: String? = null,
         val effort: String? = null,
+        val serviceTier: String? = null,
         val resumeSessionId: String? = null,
         val inheritsParent: Boolean = false,
     ) : PendingRequest {
@@ -860,6 +991,8 @@ sealed interface PendingRequest {
 sealed interface Decision {
     /** 仅允许本次调用（Codex: accept / Claude: allow user_temporary）。 */
     data object Allow : Decision
+    /** 允许并启用严格自动审校（Codex PermissionsRequestApprovalResponse.strictAutoReview=true）。 */
+    data object AllowStrictAutoReview : Decision
     /** 本会话同类操作不再询问（Codex: acceptForSession / scope=session）。 */
     data object AllowForSession : Decision
     /** 用户在委派审批卡中指定/调整子代理目标引擎、服务商、模型与推理强度后放行。 */
@@ -869,6 +1002,7 @@ sealed interface Decision {
         val providerId: String? = null,
         val model: String? = null,
         val effort: String? = null,
+        val serviceTier: String? = null,
         val forSession: Boolean = false,
         val saveAsSessionOverride: Boolean = false,
     ) : Decision
@@ -884,13 +1018,20 @@ sealed interface Decision {
     @Immutable
     data class Deny(val reason: String = "用户拒绝", val interrupt: Boolean = false) : Decision
     data class Answers(val values: Map<String, List<String>>) : Decision
+    /** 部分作答或跳过提问（Claude Code ask_user_question_unanswered_v1：annotations[q].unanswered = 'skipped'）。 */
+    @Immutable
+    data class SkipQuestions(
+        val values: Map<String, List<String>> = emptyMap(),
+        val skippedQuestions: Set<String> = emptySet(),
+        val reason: String = "skipped",
+    ) : Decision
     /** 结构化 Elicitation Schema 表单提交（支持字符串、数值、布尔与枚举类型）。 */
     @Immutable
     data class FormSubmit(val content: JSONObject) : Decision
 }
 
 internal const val INITIAL_HISTORY_TURNS = 5
-internal const val HISTORY_PAGE_TURNS = 25
+internal const val HISTORY_PAGE_TURNS = 12
 
 @Immutable
 data class ConversationHistoryPage(
@@ -938,6 +1079,7 @@ data class ConversationState(
     val unsentMessage: UnsentMessage? = null,
     val reverting: Boolean = false,
     val revertedMessage: TimelineItem.UserMessage? = null,
+    val revertedAttachments: List<ImageAttachment> = emptyList(),
     val queuedSubmissions: List<QueuedSubmission> = emptyList(),
     val backgroundTasks: List<BackgroundTaskEntry> = emptyList(),
     val guardianDenied: GuardianDeniedAction? = null,
@@ -952,12 +1094,18 @@ data class ConversationState(
     val fastModeState: String? = null,
     val fastModeDisabledReason: String? = null,
     val claudeCodeVersion: String? = null,
+    val claudeApiKeySource: String? = null,
+    val claudeCapabilities: Set<String> = emptySet(),
+    val claudePluginErrors: List<String> = emptyList(),
+    val safetyBufferingMessage: String? = null,
 )
 
 internal fun ConversationState.mergeHistoryItems(before: ConversationState?, page: List<TimelineItem>): List<TimelineItem> {
     val previous = items.associateBy { it.id }
     val restored = page.map { it.preserveUserImages(previous[it.id]) }
-    if (items.isEmpty() || (items === before?.items && !running)) return restored
+    if (items.isEmpty() || (items === before?.items && !running)) {
+        return if (restored.size == items.size && restored == items) items else restored
+    }
     val old = before?.items.orEmpty().associateBy { it.id }
     val activeStart = if (running) items.indexOfLast { it is TimelineItem.UserMessage } else -1
     val changed = items.filterIndexed { index, item ->
@@ -989,6 +1137,55 @@ data class ModelOption(
 data class ServiceTierOption(val id: String, val name: String, val description: String = "")
 
 val REASONING_EFFORT_VALUES = listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+val BUILTIN_SERVICE_TIERS = listOf(
+    ServiceTierOption("priority", "Fast", "加速响应档位"),
+    ServiceTierOption("ultrafast", "Ultrafast", "极速响应档位"),
+    ServiceTierOption("flex", "Flex", "弹性低成本档位"),
+)
+
+val SERVICE_TIER_VALUES = BUILTIN_SERVICE_TIERS.map { it.id }
+
+private val MODEL_OPTION_TOKEN_RE = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$")
+
+fun normalizeModelOptionToken(raw: String?): String? {
+    val clean = raw?.trim().orEmpty()
+    return clean.takeIf { MODEL_OPTION_TOKEN_RE.matches(it) }
+}
+
+fun isValidModelOptionToken(raw: String?): Boolean = normalizeModelOptionToken(raw) != null
+
+fun serviceTierDisplayName(id: String?, reportedName: String? = null): String = when (id?.trim()) {
+    null, "" -> "默认"
+    "priority", "fast" -> "Fast"
+    "ultrafast" -> "Ultrafast"
+    "flex" -> "Flex"
+    "auto" -> "自动"
+    "default" -> "标准"
+    else -> reportedName?.takeIf { it.isNotBlank() } ?: id.trim()
+}
+
+fun mergeReasoningEfforts(base: List<String>, extraCustom: List<String>): List<String> =
+    (base + extraCustom.mapNotNull(::normalizeModelOptionToken)).distinct()
+
+fun mergeServiceTiers(
+    reported: List<ServiceTierOption>,
+    extraCustomIds: List<String> = emptyList(),
+    includeBuiltinDefaults: Boolean = true,
+): List<ServiceTierOption> {
+    val map = linkedMapOf<String, ServiceTierOption>()
+    reported.forEach { opt ->
+        val id = normalizeModelOptionToken(opt.id) ?: return@forEach
+        map.putIfAbsent(id, opt.copy(id = id, name = serviceTierDisplayName(id, opt.name)))
+    }
+    if (includeBuiltinDefaults) {
+        BUILTIN_SERVICE_TIERS.forEach { opt -> map.putIfAbsent(opt.id, opt) }
+    }
+    extraCustomIds.mapNotNull(::normalizeModelOptionToken).forEach { id ->
+        map.putIfAbsent(id, ServiceTierOption(id, serviceTierDisplayName(id)))
+    }
+    return map.values.toList()
+}
 
 fun List<ModelOption>.selectedModel(id: String?): ModelOption? =
     if (id == null) firstOrNull { it.isDefault } else firstOrNull { it.id == id || it.resolvedModel == id }

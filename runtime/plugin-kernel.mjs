@@ -2652,7 +2652,9 @@ export class PluginKernel {
         maxBuffer: 1024 * 1024,
       });
       const parsed = JSON.parse(String(stdout || "{}").trim() || "{}");
-      const hostStatus = typeof onHostStatus === "function" ? await onHostStatus() : {};
+      const hostStatus = typeof onHostStatus === "function"
+        ? await onHostStatus().catch(err => ({hostStatusError: String(err?.message || err)}))
+        : {};
       return {
         ok: true,
         enabled: cfg.enabled,
@@ -2689,12 +2691,16 @@ export class PluginKernel {
           try { parsed = JSON.parse(lines[i]); break; } catch {}
         }
       }
+      const hostStatus = typeof onHostStatus === "function"
+        ? await onHostStatus().catch(() => ({}))
+        : {};
       return {
         ok: true,
         enabled: cfg.enabled,
         config: cfg,
         durationMs: Date.now() - started,
         ...(parsed || {}),
+        ...hostStatus,
         outputTail: (String(stdout || "") + "\n" + String(stderr || "")).trim().slice(-2400),
       };
     }
@@ -3299,6 +3305,13 @@ export async function startPluginControlServer(kernel, options = {}) {
           throw new Error("跨 Agent 委派控制通道未就绪，请确认 agent-hub 已初始化");
         }
         return await options.onDelegate(action, params || {});
+      }
+      case "sessionList":
+      case "sessionRead": {
+        if (typeof options.onSessionControl !== "function") {
+          throw new Error("跨会话读取控制通道未就绪，请确认 agent-hub 已初始化");
+        }
+        return await options.onSessionControl(action, params || {});
       }
       case "jobStart": {
         const targetAction = String(params.action || "").trim();

@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -96,6 +97,7 @@ private data class TerminalLaunchRequest(
     val sshHost: SshHostConfig? = null,
     val initialSessionId: String? = null,
     val conversation: ConversationKey? = null,
+    val linuxEnvId: String = com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID,
     val onClosed: (() -> Unit)? = null,
 )
 
@@ -128,24 +130,34 @@ fun GaliaisApp(app: GaliaisApplication) {
     fun safePopBack() {
         if (navigation.previousBackStackEntry != null) navigation.popBackStack()
     }
+    val activeCodePalette = D.code
+    val activeRenderMath = settings.renderMathFormulas
     val openConversation: (ConversationKey) -> Unit = { key ->
-        // 触发跳转的同时立即开始拉取历史消息，与转场并行完成，最大限度降低进入聊天页时的空白等待与闪烁。
-        if (app.runtime.snapshot.value.ready) app.conversations.open(key)
-        val route = "chat/${key.route}"
-        val currentEntry = navigation.currentBackStackEntry
-        val currentKey = currentEntry?.takeIf { it.destination.route == "chat/{engine}/{id}" }?.arguments?.let { args ->
-            val engine = args.getString("engine")
-            val id = args.getString("id")
-            if (engine != null && id != null) ConversationKey(EngineKind.of(engine), ConversationKey.decodeRouteId(id)) else null
-        }
-        if (currentKey != key && !navigation.popBackStack(route, inclusive = false)) {
-            val currentParent = currentKey?.let { app.conversations.state(it)?.summary?.parent }
-            val targetParent = app.conversations.state(key)?.summary?.parent
-            navigation.navigate(route) {
-                launchSingleTop = true
-                // 子→父（父页不在栈中）或兄弟切换替换当前页，父→子则保留父页。
-                if (currentParent != null && (key == currentParent || targetParent == currentParent)) {
-                    popUpTo(currentEntry.destination.id) { inclusive = true }
+        traceChatEntry("ChatEntry.openClick") {
+            // 触发跳转的同时立即开始拉取历史并后台预热轮次分组与尾屏 AST/语法高亮，与 260ms 转场并行完成。
+            if (app.runtime.snapshot.value.ready) app.conversations.open(key)
+            ChatTimelinePrepCache.prewarmFromState(
+                key = key,
+                state = app.conversations.state(key),
+                renderMath = activeRenderMath,
+                codePalette = activeCodePalette,
+            )
+            val route = "chat/${key.route}"
+            val currentEntry = navigation.currentBackStackEntry
+            val currentKey = currentEntry?.takeIf { it.destination.route == "chat/{engine}/{id}" }?.arguments?.let { args ->
+                val engine = args.getString("engine")
+                val id = args.getString("id")
+                if (engine != null && id != null) ConversationKey(EngineKind.of(engine), ConversationKey.decodeRouteId(id)) else null
+            }
+            if (currentKey != key && !navigation.popBackStack(route, inclusive = false)) {
+                val currentParent = currentKey?.let { app.conversations.state(it)?.summary?.parent }
+                val targetParent = app.conversations.state(key)?.summary?.parent
+                navigation.navigate(route) {
+                    launchSingleTop = true
+                    // 子→父（父页不在栈中）或兄弟切换替换当前页，父→子则保留父页。
+                    if (currentParent != null && (key == currentParent || targetParent == currentParent)) {
+                        popUpTo(currentEntry.destination.id) { inclusive = true }
+                    }
                 }
             }
         }
@@ -167,6 +179,12 @@ fun GaliaisApp(app: GaliaisApplication) {
         tab = 0
         openConversation(target)
     }
+    val pendingProviderImport by app.conversations.pendingProviderImport.collectAsState()
+    LaunchedEffect(pendingProviderImport) {
+        if (pendingProviderImport != null && navigation.currentBackStackEntry?.destination?.route != "settings/providers") {
+            safeNavigate("settings/providers")
+        }
+    }
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
     val navTabSlots = remember(hostPlugins) { app.extensions.activePluginUiSlots("nav.tab").take(2) }
     val extraNavLabels = remember(navTabSlots) { navTabSlots.map { it.label.take(4) } }
@@ -180,6 +198,12 @@ fun GaliaisApp(app: GaliaisApplication) {
     var terminalRequest by remember { mutableStateOf<TerminalLaunchRequest?>(null) }
     val openTerminal: (cwd: String, sshHost: SshHostConfig?, initialSessionId: String?, onClosed: (() -> Unit)?) -> Unit = { cwd, sshHost, sessionId, onClosed ->
         terminalRequest = TerminalLaunchRequest(cwd, sshHost, sessionId, onClosed = onClosed)
+        safeNavigate("terminal")
+    }
+    val openEnvTerminal: (String) -> Unit = { envId ->
+        val env = app.linuxEnvs.getEnv(envId)
+        val envCwd = "/home/${env.tuning.defaultUser}/workspace"
+        terminalRequest = TerminalLaunchRequest(cwd = envCwd, linuxEnvId = envId)
         safeNavigate("terminal")
     }
 
@@ -396,6 +420,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             pendingAddProject = pendingAddProject,
                                             onConsumePendingAddProject = { pendingAddProject = false },
                                             onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
+                                            onOpenSuperAgentSettings = { safeNavigate("settings/superagent") },
                                         )
                                     }
                                     1 -> PluginPageTakeoverHost(app = app, replaceSlotName = "ssh.replace", cwd = settings.defaultCwd, modifier = modifier) {
@@ -493,6 +518,35 @@ fun GaliaisApp(app: GaliaisApplication) {
                     onBack = ::safePopBack,
                 )
             }
+            composable("settings/clones") {
+                AgentCloneStudioScreen(
+                    app = app,
+                    snackbar = snackbar,
+                    onBack = ::safePopBack,
+                    onOpenConversation = openConversation,
+                    onOpenLinuxEnvs = { safeNavigate("settings/linux-envs") },
+                )
+            }
+            composable("settings/linux-envs") {
+                LinuxEnvManagerScreen(
+                    app = app,
+                    snackbar = snackbar,
+                    onBack = ::safePopBack,
+                    onOpenDetail = { id -> safeNavigate("settings/linux-envs/$id") },
+                    onOpenEnvTerminal = openEnvTerminal,
+                    onOpenAgentClones = { safeNavigate("settings/clones") },
+                )
+            }
+            composable("settings/linux-envs/{envId}", arguments = listOf(navArgument("envId") { type = NavType.StringType })) { entry ->
+                val envId = entry.arguments?.getString("envId") ?: com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID
+                LinuxEnvDetailScreen(
+                    app = app,
+                    envId = envId,
+                    snackbar = snackbar,
+                    onBack = ::safePopBack,
+                    onOpenEnvTerminal = openEnvTerminal,
+                )
+            }
             composable("settings/remote") {
                 DesktopConnectScreen(
                     app = app,
@@ -516,15 +570,45 @@ fun GaliaisApp(app: GaliaisApplication) {
                 )
             }
             composable("settings/extensions") { ExtensionsScreen(app, snackbar, onBack = ::safePopBack) }
-            composable("settings/superagent") { SuperAgentSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            composable("settings/superagent") {
+                SuperAgentSettingsScreen(
+                    app = app,
+                    snackbar = snackbar,
+                    onBack = ::safePopBack,
+                    onOpenConversation = openConversation,
+                )
+            }
             composable("settings/codex") { CodexSettingsScreen(app, snackbar, onBack = ::safePopBack, onOpenProviders = { safeNavigate("settings/providers") }) }
             composable("settings/claude") { ClaudeSettingsScreen(app, snackbar, onBack = ::safePopBack, onOpenProviders = { safeNavigate("settings/providers") }) }
             composable("settings/workspace") { WorkspaceSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/mobileuse") { MobileUseSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/computeruse") { ComputerUseScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/toolchains") { ToolchainStudioScreen(app, snackbar, onBack = ::safePopBack) }
-            composable("settings/runtime") { RuntimeSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            composable("settings/runtime") {
+                RuntimeSettingsScreen(
+                    app = app,
+                    snackbar = snackbar,
+                    onBack = ::safePopBack,
+                    onOpenLinuxEnvs = { safeNavigate("settings/linux-envs") },
+                )
+            }
             composable("settings/selfbuild") { SelfBuildSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            composable("settings/debug") {
+                DebugToolboxScreen(
+                    app = app,
+                    snackbar = snackbar,
+                    onBack = ::safePopBack,
+                    onOpenTerminal = { cwd, ssh -> openTerminal(cwd, ssh, null, null) },
+                    onNavigate = { route ->
+                        if (route == "tab/ssh") {
+                            tab = 1
+                            navigation.popBackStack("home", inclusive = false)
+                        } else {
+                            safeNavigate(route)
+                        }
+                    },
+                )
+            }
             composable("settings/about") {
                 AboutSettingsScreen(
                     snackbar = snackbar,
@@ -544,6 +628,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                         sshHost = req?.sshHost,
                         initialSessionId = req?.initialSessionId,
                         conversation = req?.conversation,
+                        initialLinuxEnvId = req?.linuxEnvId ?: com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID,
                         onDismiss = {
                             req?.onClosed?.invoke()
                             safePopBack()
@@ -597,6 +682,9 @@ fun GaliaisApp(app: GaliaisApplication) {
                     EngineKind.of(entry.arguments!!.getString("engine")!!),
                     ConversationKey.decodeRouteId(entry.arguments!!.getString("id")!!),
                 )
+                val navTransitionSettled by remember(transition) {
+                    derivedStateOf { !transition.isRunning && transition.currentState == transition.targetState }
+                }
                 PluginPageTakeoverHost(
                     app = app,
                     replaceSlotName = "chat.replace",
@@ -609,6 +697,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                         snackbar = snackbar,
                         onBack = ::safePopBack,
                         onOpenConversation = openConversation,
+                        navTransitionSettled = navTransitionSettled,
                         onReplaceConversation = { nextKey ->
                             if (navigation.currentBackStackEntry == entry) {
                                 navigation.navigate("chat/${nextKey.route}") {
@@ -636,6 +725,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                             )
                             safeNavigate("terminal")
                         },
+                        onOpenSuperAgentSettings = { safeNavigate("settings/superagent") },
                     )
                 }
             }
@@ -747,6 +837,13 @@ fun GaliaisApp(app: GaliaisApplication) {
         }
         // 全局 SSH 交互式主机指纹确认（TOFU/MITM）与 2FA/OTP/密码质询弹窗
         SshPromptDialogHost(app.envSsh.nativeSsh)
+        if (settings.debugHudEnabled) {
+            DebugHudOverlay(
+                app = app,
+                onOpenDebugToolbox = { safeNavigate("settings/debug") },
+                modifier = Modifier.align(Alignment.TopEnd),
+            )
+        }
     }
     }
 }

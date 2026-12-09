@@ -16,8 +16,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -29,6 +29,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -71,7 +73,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -87,6 +88,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -183,20 +185,19 @@ import com.galiais.agent.ui.files.CodeEditorDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.Base64
 import java.util.UUID
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.yield
 
 private val AT_MENTION_RE = Regex("(?:^|\\s)@([^\\s@]*)$")
 private val AT_REPLACE_RE = Regex("@[^\\s@]*$")
@@ -220,6 +221,7 @@ private data class PendingEditResend(
     val laterTurnCount: Int,
     val hasFileEdits: Boolean,
     val isRegenerate: Boolean,
+    val missingImageCount: Int = 0,
 )
 
 private var lastKnownChatDockHeightPx: Int = 0
@@ -239,11 +241,15 @@ fun ChatScreen(
     onOpenDirectory: (String) -> Unit = {},
     onRevealFile: (FileRevealRequest) -> Unit = {},
     onOpenNativeTui: (cwd: String, onClosed: () -> Unit) -> Unit = { _, _ -> },
+    onOpenSuperAgentSettings: (() -> Unit)? = null,
+    navTransitionSettled: Boolean = true,
 ) {
     val stateHolder = remember(key) { app.conversations.observeConversation(key) }.collectAsStateWithLifecycle(initialValue = app.conversations.state(key))
     val state = stateHolder.value
     val arenaGroups by app.conversations.arenaGroups.collectAsStateWithLifecycle()
-    val allRequests by app.conversations.requests.collectAsStateWithLifecycle()
+    val requests by remember(key) { app.conversations.observeRequests(key) }.collectAsStateWithLifecycle(
+        initialValue = remember(key) { app.conversations.requests.value.filter { it.conversation == key } },
+    )
     val runtime by app.runtime.snapshot.collectAsStateWithLifecycle()
     val settings by app.settings.state.collectAsStateWithLifecycle()
     val activeDelegations by app.conversations.delegation.activeDelegations.collectAsStateWithLifecycle()
@@ -255,15 +261,26 @@ fun ChatScreen(
     LaunchedEffect(key) { agentsDrawerState.snapProgress(0f) }
     val extRegistry by app.extensions.registry.collectAsStateWithLifecycle()
     val hostPlugins by app.extensions.hostPlugins.collectAsStateWithLifecycle()
-    val requests = remember(allRequests, key) { allRequests.filter { it.conversation == key } }
     var draftValue by rememberSaveable(key.route, stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     val draft = draftValue.text
     val composerFocus = remember(key) { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val attachments = remember(key.route) { mutableStateListOf<ImageAttachment>() }
-    var pendingDocument by remember(key.route) { mutableStateOf<PendingClaudeDocument?>(null) }
+    val context = LocalContext.current
+    val clipboard = LocalClipboard.current
+    val draftAttachmentStore = remember(context.cacheDir) { DraftAttachmentStore(File(context.cacheDir, "draft_attachments")) }
+    val initialCachedDraft = remember(key.route, settings.keepUnsentDrafts) {
+        draftAttachmentStore.peekCached(key.route, settings.keepUnsentDrafts)
+    }
+    val attachments = remember(key.route) {
+        mutableStateListOf<ImageAttachment>().apply {
+            initialCachedDraft?.attachments?.images?.let(::addAll)
+        }
+    }
+    var pendingDocument by remember(key.route) { mutableStateOf<PendingClaudeDocument?>(initialCachedDraft?.attachments?.document) }
     var pendingImagePreview by remember(key.route) { mutableStateOf<MessageImage?>(null) }
-    var draftAttachmentsLoaded by remember(key.route) { mutableStateOf(false) }
+    var annotatingAttachment by remember(key.route) { mutableStateOf<ImageAttachment?>(null) }
+    var comparingAttachments by remember(key.route) { mutableStateOf<Pair<ImageAttachment, ImageAttachment>?>(null) }
+    var draftAttachmentsLoaded by remember(key.route) { mutableStateOf(initialCachedDraft != null) }
     var sendingMessage by remember(key.route) { mutableStateOf(false) }
     var sendingDoc by remember(key.route) { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
@@ -295,6 +312,7 @@ fun ChatScreen(
     var pendingEditConfirm by remember(key) { mutableStateOf<PendingEditResend?>(null) }
     var editRewindClaudeFiles by remember(key) { mutableStateOf(false) }
     var editSubmitting by remember(key) { mutableStateOf(false) }
+    var editMissingImageCount by remember(key) { mutableIntStateOf(0) }
     var models by remember(key, state?.providerId) { mutableStateOf<List<ModelOption>>(emptyList()) }
     var dynamicCommands by remember(key) { mutableStateOf<List<SlashCommand>>(emptyList()) }
     var inlineFileMatches by remember { mutableStateOf<List<FuzzyMatch>>(emptyList()) }
@@ -316,29 +334,22 @@ fun ChatScreen(
     var subagentInitialId by remember(key) { mutableStateOf<String?>(null) }
     var showClaudeReloadSheet by remember { mutableStateOf(false) }
     var showAddDirDialog by remember { mutableStateOf(false) }
+    var showReviewDialog by remember { mutableStateOf(false) }
+    var revertRewindClaudeFiles by remember(key) { mutableStateOf(false) }
     var studioArtifact by remember { mutableStateOf<ChatArtifact?>(null) }
     var studioPluginId by remember { mutableStateOf<String?>(null) }
     var openingPluginSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
     val initialSnapshot = remember(key) { app.conversations.state(key) }
     val wasInitiallyLoaded = remember(key) { initialSnapshot?.loaded == true }
-    val initialScrollIndex = remember(key) {
-        if ((initialSnapshot?.loaded == true || initialSnapshot?.items?.isNotEmpty() == true) && initialSnapshot.items.isNotEmpty()) {
-            (initialSnapshot.items.size * 3).coerceAtLeast(1)
-        } else 0
-    }
-    val list = rememberLazyListState(initialFirstVisibleItemIndex = initialScrollIndex)
     var followLatest by remember(key) { mutableStateOf(true) }
-    // 非空会话等待 1 帧真实布局精确贴齐末项底端后再瞬间揭示（已加载会话零淡入闪白），彻底消除“先闪空/闪顶部再猛拉到底部”的跳动。
+    // 非空会话等待真实尾行落位并贴齐底端后再揭示，彻底消除“先闪顶部再猛拉到底部”的跳动。
     var initialPositioned by remember(key) {
         mutableStateOf(initialSnapshot != null && initialSnapshot.loaded && initialSnapshot.items.isEmpty())
     }
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    val clipboard = LocalClipboard.current
     val files = remember { WorkspaceFiles(app.runtime, app.envSsh) }
-    val draftAttachmentStore = remember(context.cacheDir) { DraftAttachmentStore(File(context.cacheDir, "draft_attachments")) }
     val draftPersistenceMutex = remember(key.route) { Mutex() }
-    var draftAttachmentSnapshot by remember(key.route) { mutableStateOf<DraftAttachmentSnapshot?>(null) }
+    var draftAttachmentSnapshot by remember(key.route) { mutableStateOf<DraftAttachmentSnapshot?>(initialCachedDraft) }
     val draftRevision = draftAttachmentSnapshot?.revision
     var attachmentRouteMigrated by remember(key.route) { mutableStateOf(false) }
     var attachmentScreenActive by remember(key.route) { mutableStateOf(true) }
@@ -390,11 +401,17 @@ fun ChatScreen(
 
     LaunchedEffect(key.route, settings.keepUnsentDrafts) {
         draftPersistenceMutex.withLock {
-            val saved = withContext(Dispatchers.IO) {
-                draftAttachmentStore.setPersistenceEnabled(key.route, app.settings.state.value.keepUnsentDrafts)
+            val cached = draftAttachmentStore.peekCached(key.route, app.settings.state.value.keepUnsentDrafts)
+            if (cached != null) {
+                if (draftAttachmentSnapshot == null) applyAttachmentSnapshot(cached)
+                draftAttachmentsLoaded = true
+            } else {
+                val saved = withContext(Dispatchers.IO) {
+                    draftAttachmentStore.setPersistenceEnabled(key.route, app.settings.state.value.keepUnsentDrafts)
+                }
+                applyAttachmentSnapshot(saved)
+                draftAttachmentsLoaded = true
             }
-            applyAttachmentSnapshot(saved)
-            draftAttachmentsLoaded = true
         }
         draftAttachmentStore.revisions(key.route).collect { revision ->
             draftPersistenceMutex.withLock {
@@ -552,20 +569,53 @@ fun ChatScreen(
     val providerDeleted = state?.providerId != null && activeProvider == null
     val providerDisabled = activeProvider?.enabled == false
     val topBarStatus = computeChatTopBarStatus(state?.running == true, requests.isNotEmpty(), providerDeleted, providerDisabled)
+    val latestNavTransitionSettled by rememberUpdatedState(navTransitionSettled)
+    val latestShowDiffs by rememberUpdatedState(showDiffs)
     val fileEditsHolder = remember(key) { arrayOf<List<FileDiff>>(emptyList()) }
-    val fileEdits = remember(state?.items) {
-        val next = state?.items?.asSequence()
-            ?.filterIsInstance<TimelineItem.FileEdit>()
-            ?.filter { it.status == com.galiais.agent.engine.ItemStatus.COMPLETED }
-            ?.flatMap { it.changes.asSequence() }
-            ?.toList()
-            .orEmpty()
-        if (next == fileEditsHolder[0]) fileEditsHolder[0] else {
-            fileEditsHolder[0] = next
-            next
+    val fileEdits by produceState<List<FileDiff>>(
+        initialValue = remember(key) {
+            val listItems = initialSnapshot?.items.orEmpty()
+            if (listItems.size <= 32) {
+                listItems.asSequence()
+                    .filterIsInstance<TimelineItem.FileEdit>()
+                    .filter { it.status == com.galiais.agent.engine.ItemStatus.COMPLETED }
+                    .flatMap { it.changes.asSequence() }
+                    .toList()
+                    .also { fileEditsHolder[0] = it }
+            } else {
+                fileEditsHolder[0]
+            }
+        },
+        key1 = state?.items,
+        key2 = key,
+    ) {
+        val snapshotItems = state?.items.orEmpty()
+        val next = if (snapshotItems.size <= 32) {
+            snapshotItems.asSequence()
+                .filterIsInstance<TimelineItem.FileEdit>()
+                .filter { it.status == com.galiais.agent.engine.ItemStatus.COMPLETED }
+                .flatMap { it.changes.asSequence() }
+                .toList()
+        } else {
+            if (!latestShowDiffs && !latestNavTransitionSettled) {
+                withTimeoutOrNull(320L) {
+                    snapshotFlow { latestNavTransitionSettled || latestShowDiffs }.first { it }
+                }
+            }
+            withContext(Dispatchers.Default) {
+                snapshotItems.asSequence()
+                    .filterIsInstance<TimelineItem.FileEdit>()
+                    .filter { it.status == com.galiais.agent.engine.ItemStatus.COMPLETED }
+                    .flatMap { it.changes.asSequence() }
+                    .toList()
+            }
         }
+        if (next != fileEditsHolder[0]) {
+            fileEditsHolder[0] = next
+        }
+        value = fileEditsHolder[0]
     }
-    // 异步在后台线程提取会话产物；流式执行中且未展开产物抽屉时延迟防抖，彻底杜绝每帧流式增量触发全历史正则扫描导致卡顿。
+    // 异步在后台线程提取会话产物；转场期间或未展开产物抽屉时跟随真实转场落稳门控，杜绝进入首帧与流式期间争抢 CPU 触发整页二次重组。
     val conversationArtifacts by produceState<List<ChatArtifact>>(
         initialValue = emptyList(),
         key1 = state?.items,
@@ -576,8 +626,15 @@ fun ChatScreen(
         if (snapshotItems.isEmpty()) {
             value = emptyList()
         } else {
-            if (state?.running == true && !showArtifactsDrawer) {
-                kotlinx.coroutines.delay(1200L)
+            if (!showArtifactsDrawer) {
+                if (!latestNavTransitionSettled) {
+                    withTimeoutOrNull(320L) {
+                        snapshotFlow { latestNavTransitionSettled }.first { it }
+                    }
+                }
+                if (state?.running == true) {
+                    kotlinx.coroutines.delay(1200L)
+                }
             }
             value = withContext(Dispatchers.Default) {
                 val context = currentCoroutineContext()
@@ -588,6 +645,7 @@ fun ChatScreen(
     val hasEarlierHistory = state?.historyCursor != null
     // 只反映当前已加载的改动；更早历史中的改动由各入口通过 hasEarlierHistory 单独判断。
     val hasDiffs = !state?.turnDiff.isNullOrBlank() || fileEdits.isNotEmpty()
+    val editedFileCount = remember(fileEdits) { fileEdits.map { it.path }.distinct().size }
     val diffHistoryCache = remember(key, state?.historyCursor, state?.reverting) { DiffHistoryCache() }
     var inspectedEarlierEdits by remember(diffHistoryCache) { mutableStateOf(emptyList<FileDiff>()) }
     var inspectedDiffPages by remember(diffHistoryCache) { mutableIntStateOf(0) }
@@ -632,12 +690,12 @@ fun ChatScreen(
     }
     val overviewEdits = remember(inspectedEarlierEdits, fileEdits) { inspectedEarlierEdits + fileEdits }
     val cwd = state?.summary?.cwd
-    val needsTrust = key.engine == EngineKind.CLAUDE && cwd != null && cwd !in settings.trustedProjects
+    val needsTrust = key.engine.isClaudeFamily && cwd != null && cwd !in settings.trustedProjects
     val pluginDriverMissing = remember(key.engine.id, hostPlugins) {
         AgentCatalog.find(key.engine.id) == null && !app.conversations.hub.isInstalled(key.engine.id)
     }
     val isRunning = state?.running == true
-    val canSteerMode = isRunning && key.engine == EngineKind.CODEX && state.activeTurnId != null
+    val canSteerMode = isRunning && key.engine.isCodexFamily && state.activeTurnId != null
     val composerState = computeComposerState(
         pluginDriverMissing = pluginDriverMissing,
         runtimeReady = runtime.ready,
@@ -670,8 +728,8 @@ fun ChatScreen(
         delay(280)
         app.settings.setConversationDraft(key.route, draft)
     }
-    LaunchedEffect(key, state?.unsentMessage?.id, sendingMessage, draftAttachmentsLoaded) {
-        if (sendingMessage || !draftAttachmentsLoaded) return@LaunchedEffect
+    LaunchedEffect(key, state?.unsentMessage?.id, sendingMessage, editSubmitting, draftAttachmentsLoaded) {
+        if (sendingMessage || editSubmitting || !draftAttachmentsLoaded) return@LaunchedEffect
         val failed = state?.unsentMessage ?: return@LaunchedEffect
         recoverSubmittedText(TextFieldValue(failed.text))
         if (editingTarget != null) {
@@ -686,14 +744,6 @@ fun ChatScreen(
         } catch (error: Exception) {
             app.conversations.notify("恢复附件草稿失败：${error.message ?: "请重试"}")
         }
-    }
-    LaunchedEffect(key, state?.revertedMessage?.id, state?.loaded, runtime.ready) {
-        val restored = state?.revertedMessage ?: return@LaunchedEffect
-        if (!runtime.ready || !state.loaded) return@LaunchedEffect
-        restoreDraft(restored.text)
-        app.conversations.clearRevertedMessage(key, restored.id)
-        composerFocus.requestFocus()
-        keyboard?.show()
     }
     androidx.compose.runtime.DisposableEffect(key) {
         app.conversations.setActiveConversation(key)
@@ -722,15 +772,15 @@ fun ChatScreen(
         }
     }
     LaunchedEffect(showUsagePopover, key) {
-        if (showUsagePopover && key.engine == EngineKind.CLAUDE) {
-            app.conversations.claude.refreshContextUsage(key)
+        if (showUsagePopover && key.engine.isClaudeFamily) {
+            app.conversations.claudeFor(key.engine).refreshContextUsage(key)
         }
     }
 
     val effectiveModels = when {
         models.isNotEmpty() -> models
         state?.providerId != null -> activeProvider?.takeIf { it.enabled }?.configuredModels().orEmpty()
-        key.engine == EngineKind.CLAUDE -> claudeFallbackModels
+        key.engine.isClaudeFamily -> claudeFallbackModels
         else -> emptyList()
     }
     val currentModelOption = effectiveModels.selectedModel(state?.model)
@@ -738,20 +788,76 @@ fun ChatScreen(
     var visibleTurnLimit by remember(key) { mutableIntStateOf(com.galiais.agent.engine.HISTORY_PAGE_TURNS) }
     val items = state?.items.orEmpty()
     val firstVisible = remember(items, visibleTurnLimit, showMessageSearch) {
-        var remaining = visibleTurnLimit
-        if (showMessageSearch) 0 else items.indexOfLast { it is TimelineItem.UserMessage && --remaining == 0 }.coerceAtLeast(0)
+        ChatTimelinePrepCache.computeFirstVisibleIndex(items, visibleTurnLimit, showMessageSearch)
     }
-    val turnBlockCache = remember(key) { TurnBlockIncrementalCache() }
-    val syncTurnBlocks = remember(key, items, firstVisible, state?.turnDurations, state?.running) {
-        if (items.size - firstVisible <= 320) {
-            turnBlockCache.group(items.subList(firstVisible, items.size), state?.turnDurations.orEmpty(), state?.running == true)
-        } else null
+    val visibleSlice = remember(items, firstVisible) {
+        if (firstVisible == 0) items else items.subList(firstVisible, items.size)
     }
-    val turnBlocks = syncTurnBlocks ?: rememberRetainedBackgroundValue(emptyList<TurnBlock>(), key, items, firstVisible, state?.turnDurations, state?.running) {
-        val context = currentCoroutineContext()
-        turnBlockCache.group(items.subList(firstVisible, items.size), state?.turnDurations.orEmpty(), state?.running == true, checkCancelled = { context.ensureActive() })
-    }.value
+    val turnDurations = state?.turnDurations.orEmpty()
+    val turnRunning = state?.running == true
+    val prepCodePalette = D.code
+    val prepRenderMath = settings.renderMathFormulas
+    val retainedTurnBlocks = remember(key) { mutableStateOf<List<TurnBlock>>(emptyList()) }
+    val retainedTurnBlocksSource = remember(key) { mutableStateOf<List<TimelineItem>?>(null) }
+    val syncTurnBlocks = remember(key, visibleSlice, turnDurations, turnRunning) {
+        ChatTimelinePrepCache.peek(key, visibleSlice, turnDurations, turnRunning)
+            ?: if (!ChatTimelinePrepCache.hasActiveInFlight(key) && ChatTimelinePrepCache.shouldComputeSync(visibleSlice)) {
+                ChatTimelinePrepCache.computeSyncAndCache(key, visibleSlice, turnDurations, turnRunning)
+            } else null
+    }
+    androidx.compose.runtime.SideEffect {
+        if (syncTurnBlocks != null) {
+            if (retainedTurnBlocks.value !== syncTurnBlocks) retainedTurnBlocks.value = syncTurnBlocks
+            if (retainedTurnBlocksSource.value !== visibleSlice) retainedTurnBlocksSource.value = visibleSlice
+        }
+    }
+    // 进程级可复用后台分组与尾屏 AST/高亮预热：冷分组绝不阻塞首帧，且保留上一帧完整 turnBlocks 杜绝白屏闪帧。
+    LaunchedEffect(key, visibleSlice, turnDurations, turnRunning, syncTurnBlocks == null, prepRenderMath, prepCodePalette) {
+        if (syncTurnBlocks == null) {
+            val computed = ChatTimelinePrepCache.prepare(
+                key = key,
+                slice = visibleSlice,
+                turnDurations = turnDurations,
+                running = turnRunning,
+                renderMath = prepRenderMath,
+                codePalette = prepCodePalette,
+            )
+            retainedTurnBlocks.value = computed
+            retainedTurnBlocksSource.value = visibleSlice
+        }
+    }
+    val turnBlocks = syncTurnBlocks ?: retainedTurnBlocks.value
+    val turnBlocksUpToDate = syncTurnBlocks != null ||
+        (visibleSlice.isEmpty() && turnBlocks.isEmpty()) ||
+        retainedTurnBlocksSource.value === visibleSlice
     val latestTurnBlocks by rememberUpdatedState(turnBlocks)
+    val showLivePlan = state?.hasLiveExecutionPlan == true
+    val hasConfirmedEmpty = state?.loaded == true && items.isEmpty()
+    val hasReadyInitialTimeline = hasConfirmedEmpty || (turnBlocksUpToDate && turnBlocks.isNotEmpty())
+    var timelineMounted by remember(key) { mutableStateOf(hasReadyInitialTimeline) }
+    if (!timelineMounted && hasReadyInitialTimeline) timelineMounted = true
+    val exactInitialTailIndex = remember(key, timelineMounted) {
+        if (!timelineMounted || turnBlocks.isEmpty()) {
+            0
+        } else {
+            val isEmptyNow = state?.loaded == true && state.historyCursor == null && items.isEmpty() && requests.isEmpty()
+            val showAllCapNow = state?.loaded == true && firstVisible == 0 && !hasEarlierHistory &&
+                turnBlocks.size >= com.galiais.agent.engine.INITIAL_HISTORY_TURNS
+            val canEditNow = state?.running != true && state?.reverting != true
+            countChatTimelineRows(
+                turnBlocks = turnBlocks,
+                showAllLoadedCap = showAllCapNow,
+                isEmptyConversation = isEmptyNow,
+                showLivePlan = showLivePlan,
+                expandByDefault = settings.expandThinking,
+                canEditResend = canEditNow,
+                canRegenerate = canEditNow,
+            )
+        }
+    }
+    val list = androidx.compose.runtime.key(key, timelineMounted) {
+        rememberLazyListState(initialFirstVisibleItemIndex = exactInitialTailIndex)
+    }
     val messageSearchMatches by produceState<List<ChatSearchMatch>>(emptyList(), turnBlocks, messageSearchQuery, showMessageSearch) {
         value = if (!showMessageSearch || messageSearchQuery.isBlank()) emptyList()
         else withContext(Dispatchers.Default) { findTurnSearchMatches(turnBlocks, messageSearchQuery) }
@@ -769,20 +875,57 @@ fun ChatScreen(
 
     val pullDensity = LocalDensity.current
     val haptics = rememberSolbraidHaptics()
-    val pullTriggerPx = with(pullDensity) { 46.dp.toPx() }
-    val pullMaxPx = with(pullDensity) { 78.dp.toPx() }
-    val pullHoldPx = with(pullDensity) { 46.dp.toPx() }
-    val pullPeekExtraPx = with(pullDensity) { 44.dp.toPx() }
-    val pullMinPeekPx = with(pullDensity) { 72.dp.toPx() }
+    val pullTriggerPx = with(pullDensity) { 52.dp.toPx() }
+    val pullMaxPx = with(pullDensity) { 88.dp.toPx() }
+    val pullHoldPx = with(pullDensity) { 48.dp.toPx() }
+    val pullPeekExtraPx = with(pullDensity) { 42.dp.toPx() }
+    val pullMinPeekPx = with(pullDensity) { 64.dp.toPx() }
     val imeDismissDragPx = with(pullDensity) { 28.dp.toPx() }
-    val pullOffset = remember(key) { Animatable(0f) }
+    // 单一 FloatState 直写：拖拽阶段每帧零协程分配，动画与回弹由互斥 pullAnimJob 统一驱动，彻底消除并发竞态。
+    val pullOffsetState = remember(key) { mutableFloatStateOf(0f) }
     var pullArmed by remember(key) { mutableStateOf(false) }
     var loadedEarlierOnce by remember(key) { mutableStateOf(false) }
     var waitingAtTopForHistory by remember(key) { mutableStateOf(false) }
+    val isPreparingEarlier = isLoadingEarlier || (waitingAtTopForHistory && !turnBlocksUpToDate)
+    val latestPreparingEarlier by rememberUpdatedState(isPreparingEarlier)
     val scrollMotionHolder = remember(key) {
         object {
             var movingToHistory = false
             var animatingPeek = false
+            var draggingPull = false
+            var pullAnimJob: Job? = null
+        }
+    }
+    val cancelPullAnimation: () -> Unit = remember(key) {
+        {
+            scrollMotionHolder.pullAnimJob?.cancel()
+            scrollMotionHolder.pullAnimJob = null
+        }
+    }
+    val animatePullOffsetTo: (Float, Float) -> Unit = remember(key) {
+        { target, initialVelocity ->
+            cancelPullAnimation()
+            val start = pullOffsetState.floatValue
+            if (kotlin.math.abs(start - target) < 0.5f) {
+                pullOffsetState.floatValue = target
+            } else {
+                scrollMotionHolder.pullAnimJob = scope.launch {
+                    try {
+                        animate(
+                            initialValue = start,
+                            targetValue = target,
+                            initialVelocity = initialVelocity,
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 460f),
+                        ) { value, _ ->
+                            pullOffsetState.floatValue = value
+                        }
+                    } finally {
+                        if (scrollMotionHolder.pullAnimJob === currentCoroutineContext()[Job]) {
+                            scrollMotionHolder.pullAnimJob = null
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -807,6 +950,24 @@ fun ChatScreen(
     var dynamicBottomSpacerPx by remember(key) { mutableIntStateOf(ChatAnchorSpacerMath.MIN_TAIL_SPACER_PX) }
     val latestAnchorTurnOffsets = remember(key) { mutableMapOf<String, Int>() }
 
+    LaunchedEffect(key, state?.revertedMessage?.id, state?.loaded, runtime.ready) {
+        val restored = state?.revertedMessage ?: return@LaunchedEffect
+        if (!runtime.ready || !state.loaded) return@LaunchedEffect
+        val restoredPics = state.revertedAttachments
+        anchorPendingArmed = false
+        anchoredTurnId = null
+        dynamicBottomSpacerPx = ChatAnchorSpacerMath.MIN_TAIL_SPACER_PX
+        restoreDraft(restored.text)
+        if (restoredPics.isNotEmpty()) {
+            val existingIds = attachments.mapTo(HashSet()) { it.id }
+            val slots = (DraftAttachmentStore.MAX_IMAGES - attachments.size).coerceAtLeast(0)
+            attachments.addAll(restoredPics.filter { it.id !in existingIds }.take(slots))
+        }
+        app.conversations.clearRevertedMessage(key, restored.id)
+        composerFocus.requestFocus()
+        keyboard?.show()
+    }
+
     // 只有用户主动脱离底部且下方确实还有真实对话内容（排除空底部留白）时才显示回底按钮。
     val showScrollDown by remember(list) {
         derivedStateOf {
@@ -825,15 +986,10 @@ fun ChatScreen(
             private var upwardDragPx = 0f
             private var dismissedImeForDrag = false
 
-            private fun dampedPull(raw: Float): Float {
-                if (raw <= 0f) return 0f
-                return (pullMaxPx * (1.0 - kotlin.math.exp((-raw / (pullMaxPx * 1.35f)).toDouble()))).toFloat()
-            }
-
             private fun updatePullVisual(newRaw: Float) {
                 rawPullPx = newRaw.coerceAtLeast(0f)
-                val visual = dampedPull(rawPullPx)
-                scope.launch(start = CoroutineStart.UNDISPATCHED) { pullOffset.snapTo(visual) }
+                val visual = ChatHistoryPullMath.dampedPullPx(rawPullPx, pullMaxPx)
+                pullOffsetState.floatValue = visual
                 val armedNow = visual >= pullTriggerPx
                 if (armedNow != pullArmed) {
                     pullArmed = armedNow
@@ -860,16 +1016,36 @@ fun ChatScreen(
                         dismissedImeForDrag = false
                     }
                 }
-                if (source == NestedScrollSource.UserInput && latestHasMoreHistory && !latestLoadingEarlier) {
-                    // 下拉弹性区内反向推回时 1:1 优先收回弹性位移，手感跟手不突兀
-                    if (rawPullPx > 0f && available.y < 0f) {
+                if (source == NestedScrollSource.UserInput) {
+                    // 加载托架展开或弹性区内反向推回：无论是否正在加载，优先 1:1 收回顶部偏移，向下浏览更跟手。
+                    if (available.y < 0f && (rawPullPx > 0f || pullOffsetState.floatValue > 0.5f)) {
+                        cancelPullAnimation()
+                        if (latestPreparingEarlier) {
+                            val before = pullOffsetState.floatValue
+                            val after = (before + available.y).coerceAtLeast(0f)
+                            pullOffsetState.floatValue = after
+                            rawPullPx = 0f
+                            pullArmed = false
+                            scrollMotionHolder.draggingPull = after > 0f
+                            waitingAtTopForHistory = false
+                            return Offset(0f, after - before)
+                        }
+                        if (rawPullPx <= 0f) {
+                            rawPullPx = ChatHistoryPullMath.inverseDampedPullPx(pullOffsetState.floatValue, pullMaxPx)
+                        }
                         val consumedY = maxOf(available.y, -rawPullPx)
+                        scrollMotionHolder.draggingPull = (rawPullPx + consumedY) > 0f
                         updatePullVisual(rawPullPx + consumedY)
                         return Offset(0f, consumedY)
                     }
-                    // 已到顶继续下拉：平滑弹性位移替代系统 Stretch 扭曲
-                    if (!list.canScrollBackward && available.y > 0f && initialPositioned) {
+                    // 已到顶继续下拉：平滑橡胶弹性位移（中途二次接住回弹自动反算初值，零跳变）。
+                    if (latestHasMoreHistory && !latestPreparingEarlier && !list.canScrollBackward && available.y > 0f && initialPositioned) {
+                        cancelPullAnimation()
+                        if (rawPullPx <= 0f && pullOffsetState.floatValue > 0.5f) {
+                            rawPullPx = ChatHistoryPullMath.inverseDampedPullPx(pullOffsetState.floatValue, pullMaxPx)
+                        }
                         followLatest = false
+                        scrollMotionHolder.draggingPull = true
                         updatePullVisual(rawPullPx + available.y)
                         return Offset(0f, available.y)
                     }
@@ -885,7 +1061,7 @@ fun ChatScreen(
                     !list.canScrollBackward &&
                     (available.y > 0f || consumed.y > 0f)
                 ) {
-                    if (latestLoadingEarlier) {
+                    if (latestPreparingEarlier) {
                         waitingAtTopForHistory = true
                     } else if (loadEarlier(false)) {
                         requestedDuringPull = true
@@ -895,25 +1071,22 @@ fun ChatScreen(
             }
 
             override suspend fun onPreFling(available: Velocity): Velocity {
-                val pulled = rawPullPx > 0f
-                val shouldTrigger = pullArmed && !requestedDuringPull && latestHasMoreHistory && !latestLoadingEarlier
+                val pulled = rawPullPx > 0f || scrollMotionHolder.draggingPull
+                val shouldTrigger = pullArmed && !requestedDuringPull && latestHasMoreHistory && !latestPreparingEarlier
                 rawPullPx = 0f
                 pullArmed = false
                 crossedHaptic = false
+                scrollMotionHolder.draggingPull = false
                 if (shouldTrigger) {
                     val started = loadEarlier(false)
                     if (started) {
                         requestedDuringPull = true
-                        if (app.conversations.state(key)?.loadingEarlier == true) {
-                            scope.launch {
-                                pullOffset.animateTo(pullHoldPx, spring(dampingRatio = 0.86f, stiffness = 460f))
-                            }
-                        }
+                        animatePullOffsetTo(pullHoldPx, 0f)
                     } else {
-                        scope.launch { pullOffset.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 420f)) }
+                        animatePullOffsetTo(0f, 0f)
                     }
-                } else if (pulled) {
-                    scope.launch { pullOffset.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 420f)) }
+                } else if (pulled && !latestPreparingEarlier) {
+                    animatePullOffsetTo(0f, 0f)
                 }
                 return if (pulled) Velocity(0f, available.y.coerceAtLeast(0f)) else Velocity.Zero
             }
@@ -923,12 +1096,14 @@ fun ChatScreen(
                 requestedDuringPull = false
                 upwardDragPx = 0f
                 dismissedImeForDrag = false
-                if (rawPullPx > 0f) {
+                val hadPull = rawPullPx > 0f || scrollMotionHolder.draggingPull
+                scrollMotionHolder.draggingPull = false
+                if (hadPull) {
                     rawPullPx = 0f
                     pullArmed = false
                     crossedHaptic = false
-                    if (!latestLoadingEarlier) {
-                        scope.launch { pullOffset.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 420f)) }
+                    if (!latestPreparingEarlier) {
+                        animatePullOffsetTo(0f, 0f)
                     }
                 }
                 return Velocity.Zero
@@ -936,39 +1111,44 @@ fun ChatScreen(
         }
     }
 
-    // 临近顶部静默预加载：仅订阅整数项下标，避免滚动期间每像素触发 layoutInfo 通知。
+    // 临近顶部静默预加载：动态阈值（6..14 项）提前分页，连续上滑几乎无感撞顶。
     LaunchedEffect(key, list, hasMoreHistory, state?.historyError) {
         if (!hasMoreHistory || state?.historyError != null) return@LaunchedEffect
         snapshotFlow {
             if (!initialPositioned || !list.isScrollInProgress || followLatest) Int.MAX_VALUE
             else list.firstVisibleItemIndex
         }.distinctUntilChanged().collect { firstIdx ->
-            if (firstIdx <= 3 && scrollMotionHolder.movingToHistory && list.layoutInfo.totalItemsCount > 0) {
+            val total = list.layoutInfo.totalItemsCount
+            val threshold = ChatHistoryPullMath.prefetchTriggerIndex(total)
+            if (firstIdx <= threshold && scrollMotionHolder.movingToHistory && total > 0) {
                 loadEarlier(true)
             }
         }
     }
 
-    // 若预加载尚未完成而用户已滑至最顶部，自动柔和展开顶部加载托架，杜绝卡在顶部的无响应感。
-    LaunchedEffect(key, isLoadingEarlier, list, pullHoldPx) {
-        if (!isLoadingEarlier) return@LaunchedEffect
+    // 若预加载/后台分组尚未完成而用户已滑至最顶部，自动柔和展开顶部加载托架，杜绝撞顶无反馈。
+    LaunchedEffect(key, isPreparingEarlier, list, pullHoldPx) {
+        if (!isPreparingEarlier) return@LaunchedEffect
         snapshotFlow { !list.canScrollBackward && initialPositioned }
             .distinctUntilChanged()
             .collect { blockedAtTop ->
                 if (blockedAtTop) {
                     waitingAtTopForHistory = true
-                    if (!pullArmed && pullOffset.value < pullHoldPx) {
-                        pullOffset.animateTo(pullHoldPx, spring(dampingRatio = 0.86f, stiffness = 440f))
+                    if (!scrollMotionHolder.draggingPull && !pullArmed && pullOffsetState.floatValue < pullHoldPx - 0.5f) {
+                        animatePullOffsetTo(pullHoldPx, 0f)
                     }
                 }
             }
     }
 
-    // 顶部历史页到达后的无跳动锚定与轻柔露头：若用户正停在顶部等待，同步收回弹性托架并温和露出新加载的上一条消息边缘。
+    // 顶部历史页到达后的真实布局等待 + 单帧锁步同步露头：
+    // 1) 后台分组（>320 条）完成前绝不提前清零 waitingAtTopForHistory；
+    // 2) 等待 LazyColumn 真正提交前置项（firstVisibleItemIndex > 0）并跨越 1 帧后，在单个 animate 循环内同步驱动
+    //    pullOffsetState(currentPull -> 0) 与 list.scrollBy(-totalPeek)，实现零回弹、单调丝滑露头。
     val headTurnId = turnBlocks.firstOrNull()?.id
     var prevHeadTurnId by remember(key) { mutableStateOf<String?>(null) }
     var prevTurnCount by remember(key) { mutableIntStateOf(0) }
-    LaunchedEffect(key, headTurnId, turnBlocks.size, isLoadingEarlier) {
+    LaunchedEffect(key, headTurnId, turnBlocks.size, isLoadingEarlier, turnBlocksUpToDate) {
         val count = turnBlocks.size
         val prepended = prevHeadTurnId != null && headTurnId != null && headTurnId != prevHeadTurnId && count > prevTurnCount
         val wasWaiting = waitingAtTopForHistory
@@ -977,32 +1157,47 @@ fun ChatScreen(
         if (prepended) {
             waitingAtTopForHistory = false
             if (wasWaiting) {
-                yield()
-                val currentPull = pullOffset.value
-                val canPeek = !list.isScrollInProgress && list.firstVisibleItemIndex > 0
+                val layoutReady = withTimeoutOrNull(320L) {
+                    snapshotFlow { list.firstVisibleItemIndex > 0 }.first { it }
+                } == true
+                if (layoutReady) withFrameNanos { }
+                cancelPullAnimation()
+                val currentPull = pullOffsetState.floatValue
+                val canPeek = layoutReady && !list.isScrollInProgress && !scrollMotionHolder.draggingPull && list.firstVisibleItemIndex > 0
                 if (canPeek) {
-                    val totalPeek = maxOf(currentPull + pullPeekExtraPx, pullMinPeekPx)
+                    val totalPeek = ChatHistoryPullMath.computePeekScrollPx(currentPull, pullPeekExtraPx, pullMinPeekPx)
                     scrollMotionHolder.animatingPeek = true
                     try {
-                        coroutineScope {
-                            launch {
-                                pullOffset.animateTo(0f, tween(durationMillis = 260, easing = FastOutSlowInEasing))
-                            }
-                            launch {
-                                list.animateScrollBy(-totalPeek, tween(durationMillis = 260, easing = FastOutSlowInEasing))
+                        var lastProgress = 0f
+                        list.scroll(MutatePriority.Default) {
+                            animate(
+                                initialValue = 0f,
+                                targetValue = 1f,
+                                animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
+                            ) { progress, _ ->
+                                val delta = progress - lastProgress
+                                lastProgress = progress
+                                pullOffsetState.floatValue = currentPull * (1f - progress)
+                                if (delta > 0f) {
+                                    scrollBy(-totalPeek * delta)
+                                }
                             }
                         }
+                        pullOffsetState.floatValue = 0f
                     } finally {
                         scrollMotionHolder.animatingPeek = false
+                        if (!scrollMotionHolder.draggingPull && pullOffsetState.floatValue > 0.5f) {
+                            animatePullOffsetTo(0f, 0f)
+                        }
                     }
-                } else if (currentPull > 0f) {
-                    pullOffset.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f))
+                } else if (currentPull > 0.5f) {
+                    animatePullOffsetTo(0f, 0f)
                 }
             }
-        } else if (!isLoadingEarlier && !pullArmed) {
+        } else if (!isLoadingEarlier && turnBlocksUpToDate && !pullArmed && !scrollMotionHolder.draggingPull) {
             waitingAtTopForHistory = false
-            if (pullOffset.value > 0f) {
-                pullOffset.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 420f))
+            if (pullOffsetState.floatValue > 0.5f) {
+                animatePullOffsetTo(0f, 0f)
             }
         }
     }
@@ -1021,33 +1216,175 @@ fun ChatScreen(
             }
     }
 
-    // 首屏无闪贴底：等待真实消息项进入布局（totalItemsCount > 1，排除仅有底部哨兵 Spacer 的空帧）后，精确贴齐末项底端再揭示。
-    LaunchedEffect(key, runtime.ready, state?.loaded, state?.items?.isEmpty(), turnBlocks.isNotEmpty()) {
-        if (initialPositioned) return@LaunchedEffect
-        if (!runtime.ready) {
-            initialPositioned = true
-            return@LaunchedEffect
+    var syncedAuthoritativeLoad by remember(key) { mutableStateOf(wasInitiallyLoaded) }
+    var dockMeasured by remember(key) { mutableStateOf(lastKnownChatDockHeightPx > 0) }
+    val latestDockMeasured by rememberUpdatedState(dockMeasured)
+
+    suspend fun alignTimelineToBottom(
+        expectedFirstTurnId: String?,
+        expectedLastTurnId: String?,
+        onlyIfOffBottom: Boolean = false,
+    ): Boolean {
+        // 必须等待当前 turnBlocks 的首尾轮次真正进入 LazyColumn 布局，并核验真实尾行 "conversation-end" 已入屏，杜绝用陈旧索引误判。
+        snapshotFlow {
+            val info = list.layoutInfo
+            val total = info.totalItemsCount
+            val firstTurnReady = expectedFirstTurnId == null ||
+                latestAnchorTurnOffsets[expectedFirstTurnId]?.let { it < total } == true
+            val lastTurnReady = expectedLastTurnId == null ||
+                latestAnchorTurnOffsets[expectedLastTurnId]?.let { it < total } == true
+            total > 1 && firstTurnReady && lastTurnReady
+        }.first { it }
+        withFrameNanos { }
+
+        fun isSentinelAligned(): Boolean {
+            val info = list.layoutInfo
+            val total = info.totalItemsCount
+            if (total <= 0) return false
+            val visibleEnd = info.viewportEndOffset - info.afterContentPadding
+            val sentinel = info.visibleItemsInfo.firstOrNull { it.key == "conversation-end" }
+                ?: info.visibleItemsInfo.lastOrNull()?.takeIf { it.index == total - 1 }
+                ?: return false
+            // 短会话无法向上滚动时保持自然顶部排版，不强行拉到底边
+            if (!list.canScrollBackward && !list.canScrollForward) return true
+            val overflow = (sentinel.offset + sentinel.size) - visibleEnd
+            return overflow <= 2
         }
-        val cur = state ?: return@LaunchedEffect
+
+        if (isSentinelAligned()) return true
+
+        val freshLastIdx = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+        val info0 = list.layoutInfo
+        val sentinel0 = info0.visibleItemsInfo.firstOrNull { it.key == "conversation-end" }
+        if (onlyIfOffBottom && sentinel0 != null) {
+            val visibleEnd = info0.viewportEndOffset - info0.afterContentPadding
+            val overflow = (sentinel0.offset + sentinel0.size) - visibleEnd
+            if (overflow > 2) {
+                list.scrollBy(overflow.toFloat())
+                withFrameNanos { }
+            }
+            return isSentinelAligned()
+        }
+
+        if (sentinel0 == null) {
+            list.scrollToItem(freshLastIdx)
+            withFrameNanos { }
+        }
+        repeat(2) {
+            val info = list.layoutInfo
+            val lastIdx = (info.totalItemsCount - 1).coerceAtLeast(0)
+            val sentinel = info.visibleItemsInfo.firstOrNull { it.key == "conversation-end" }
+                ?: info.visibleItemsInfo.lastOrNull()?.takeIf { it.index == lastIdx }
+            if (sentinel == null) {
+                list.scrollToItem(lastIdx)
+                withFrameNanos { }
+            } else {
+                if (!list.canScrollBackward && !list.canScrollForward) return true
+                val visibleEnd = info.viewportEndOffset - info.afterContentPadding
+                val overflow = (sentinel.offset + sentinel.size) - visibleEnd
+                if (overflow > 2) {
+                    list.scrollBy(overflow.toFloat())
+                    withFrameNanos { }
+                } else {
+                    return true
+                }
+            }
+        }
+        return isSentinelAligned()
+    }
+
+    // 首屏无闪贴底：
+    // 1) 等待 timelineMounted + turnBlocks 与当前 items 对齐、输入区完成首次实测；
+    // 2) 通过可验证几何条件（真实 "conversation-end" 尾行入屏且底边误差 <= 2px 或短列表）后立即揭示；
+    // 3) 仅在确认有真实布局且已触发贴底后才置 initialPositioned=true，杜绝超时后展示未定位顶部。
+    LaunchedEffect(key, timelineMounted, list, runtime.ready, state?.loaded, state?.items?.isEmpty(), turnBlocksUpToDate, turnBlocks.firstOrNull()?.id, turnBlocks.lastOrNull()?.id) {
+        if (initialPositioned) return@LaunchedEffect
+        val cur = state
+        if (!runtime.ready && cur?.items.isNullOrEmpty()) return@LaunchedEffect
+        if (cur == null) return@LaunchedEffect
         if (!cur.loaded && cur.items.isEmpty()) return@LaunchedEffect
         if (cur.items.isEmpty()) {
             initialPositioned = true
+            if (cur.loaded) syncedAuthoritativeLoad = true
             return@LaunchedEffect
         }
-        if (turnBlocks.isEmpty()) return@LaunchedEffect
-        withTimeoutOrNull(450L) {
-            val total = snapshotFlow { list.layoutInfo.totalItemsCount }.first { it > 1 }
-            list.scrollToItem((total - 1).coerceAtLeast(0))
-            yield()
-            val info = list.layoutInfo
-            val lastVis = info.visibleItemsInfo.lastOrNull()
-            if (lastVis != null && lastVis.index == info.totalItemsCount - 1) {
-                val visibleEnd = info.viewportEndOffset - info.afterContentPadding
-                val overflow = (lastVis.offset + lastVis.size) - visibleEnd
-                if (overflow > 1) list.scrollBy(overflow.toFloat())
+        val expectedFirstId = turnBlocks.firstOrNull()?.id
+        val expectedLastId = turnBlocks.lastOrNull()?.id
+        if (!timelineMounted || !turnBlocksUpToDate || expectedLastId == null) return@LaunchedEffect
+        withTimeoutOrNull(220L) {
+            snapshotFlow { latestDockMeasured }.first { it }
+        }
+        var aligned = withTimeoutOrNull(650L) {
+            traceChatEntry("ChatEntry.alignBottom") {
+                alignTimelineToBottom(
+                    expectedFirstTurnId = expectedFirstId,
+                    expectedLastTurnId = expectedLastId,
+                    onlyIfOffBottom = false,
+                )
+            }
+        } == true
+        if (!aligned) {
+            if (list.layoutInfo.totalItemsCount == 0) {
+                withTimeoutOrNull(800L) {
+                    snapshotFlow { list.layoutInfo.totalItemsCount > 0 }.first { it }
+                }
+            }
+            repeat(2) {
+                val info = list.layoutInfo
+                val total = info.totalItemsCount
+                if (total <= 0) return@repeat
+                val sentinel = info.visibleItemsInfo.firstOrNull { it.key == "conversation-end" }
+                    ?: info.visibleItemsInfo.lastOrNull()?.takeIf { it.index == total - 1 }
+                if (sentinel == null) {
+                    list.scrollToItem(total - 1)
+                    withFrameNanos { }
+                } else if (!list.canScrollBackward && !list.canScrollForward) {
+                    aligned = true
+                    return@repeat
+                } else {
+                    val visibleEnd = info.viewportEndOffset - info.afterContentPadding
+                    val overflow = (sentinel.offset + sentinel.size) - visibleEnd
+                    if (overflow > 2) {
+                        list.scrollBy(overflow.toFloat())
+                        withFrameNanos { }
+                    } else {
+                        aligned = true
+                        return@repeat
+                    }
+                }
             }
         }
-        initialPositioned = true
+        val finalInfo = list.layoutInfo
+        if (aligned ||
+            finalInfo.visibleItemsInfo.any { it.key == "conversation-end" } ||
+            finalInfo.totalItemsCount > 0
+        ) {
+            traceChatEntry("ChatEntry.reveal") {
+                initialPositioned = true
+            }
+            if (cur.loaded) syncedAuthoritativeLoad = true
+        }
+    }
+
+    // 快照预水合转权威历史加载完成时的无感重锚：
+    // 等待新 turnBlocks 首尾轮次真实布局提交后，若 LazyColumn 已按 key 稳定停在底端则零操作；仅在确实偏离底端时增量补齐像素，杜绝整屏跳闪。
+    LaunchedEffect(key, state?.loaded, turnBlocksUpToDate, turnBlocks.firstOrNull()?.id, turnBlocks.lastOrNull()?.id, turnBlocks.size, initialPositioned) {
+        if (syncedAuthoritativeLoad || !initialPositioned) return@LaunchedEffect
+        val cur = state ?: return@LaunchedEffect
+        if (!cur.loaded || !turnBlocksUpToDate) return@LaunchedEffect
+        syncedAuthoritativeLoad = true
+        val expectedFirstId = turnBlocks.firstOrNull()?.id
+        val expectedLastId = turnBlocks.lastOrNull()?.id ?: return@LaunchedEffect
+        if (cur.items.isEmpty() || !followLatest || list.isScrollInProgress || searchingMessages || anchoredTurnId != null || loadedEarlierOnce) {
+            return@LaunchedEffect
+        }
+        withTimeoutOrNull(450L) {
+            alignTimelineToBottom(
+                expectedFirstTurnId = expectedFirstId,
+                expectedLastTurnId = expectedLastId,
+                onlyIfOffBottom = true,
+            )
+        }
     }
 
     // Claude 式「提问置顶 + 动态 BottomSpacer 收缩」协程驱动器：
@@ -1350,11 +1687,24 @@ fun ChatScreen(
         editingTarget = target
         pendingEditConfirm = null
         editRewindClaudeFiles = false
+        editMissingImageCount = 0
         attachments.clear()
         pendingDocument = null
         replaceDraft(target.text)
         composerFocus.requestFocus()
         keyboard?.show()
+        if (target.imageCount > 0 || target.images.isNotEmpty()) {
+            scope.launch {
+                val restored = runCatching { app.conversations.loadMessageImageAttachments(key, target) }
+                    .getOrElse { com.galiais.agent.engine.RestoredImageAttachments(emptyList(), target.imageCount) }
+                if (editingTarget?.id == target.id) {
+                    editMissingImageCount = restored.missingCount
+                    if (restored.attachments.isNotEmpty() && attachments.isEmpty()) {
+                        attachments.addAll(restored.attachments)
+                    }
+                }
+            }
+        }
     }
 
     fun cancelEditMode() {
@@ -1365,6 +1715,7 @@ fun ChatScreen(
         editingTarget = null
         pendingEditConfirm = null
         editRewindClaudeFiles = false
+        editMissingImageCount = 0
         stashedDraftBeforeEdit = null
         stashedAttachmentsBeforeEdit = emptyList()
         draftValue = restoreDraftVal ?: TextFieldValue("")
@@ -1377,6 +1728,23 @@ fun ChatScreen(
         if (state?.running == true && editingTarget != null) cancelEditMode()
     }
 
+    suspend fun handleConversationMigrated(nextKey: ConversationKey, carryDraftText: String) {
+        if (nextKey == key) return
+        val nextState = app.conversations.state(nextKey)
+        ChatTimelinePrepCache.migrate(
+            oldKey = key,
+            newKey = nextKey,
+            items = nextState?.items.orEmpty(),
+            turnDurations = nextState?.turnDurations.orEmpty(),
+            running = nextState?.running == true,
+        )
+        migrateDraftAttachments(nextKey)
+        app.settings.setConversationDraft(key.route, "")
+        app.settings.setConversationDraft(nextKey.route, carryDraftText)
+        app.conversations.putInitialDraft(nextKey, carryDraftText)
+        onReplaceConversation(nextKey)
+    }
+
     fun executeEditAndResend(req: PendingEditResend, rewindFiles: Boolean) {
         val retainedDraft = if (editingTarget != null) stashedDraftBeforeEdit ?: TextFieldValue() else draftValue
         val retainedAttachments = editableAttachments()
@@ -1385,9 +1753,22 @@ fun ChatScreen(
         editingTarget = null
         pendingEditConfirm = null
         editRewindClaudeFiles = false
+        editMissingImageCount = 0
         stashedDraftBeforeEdit = null
         stashedAttachmentsBeforeEdit = emptyList()
-        followLatest = true
+        if (settings.anchorTopStreaming && initialPositioned) {
+            val targetIdx = latestTurnBlocks.indexOfFirst { it.userMessage?.id == req.target.id }
+            anchorPendingPrevTurnId = if (targetIdx > 0) latestTurnBlocks[targetIdx - 1].id else null
+            anchorPendingArmed = true
+            anchoredTurnId = null
+            dynamicBottomSpacerPx = ChatAnchorSpacerMath.MIN_TAIL_SPACER_PX
+            followLatest = false
+        } else {
+            anchorPendingArmed = false
+            anchoredTurnId = null
+            dynamicBottomSpacerPx = ChatAnchorSpacerMath.MIN_TAIL_SPACER_PX
+            followLatest = true
+        }
         draftValue = retainedDraft
         app.settings.setConversationDraft(key.route, retainedDraft.text)
         attachments.clear()
@@ -1398,50 +1779,73 @@ fun ChatScreen(
             withContext(NonCancellable) {
                 val operationId = UUID.randomUUID().toString()
                 var replacementKey = key
+                var routeMigrated = false
                 var beganSend = false
                 var delivered = false
                 var failedBeforeSend = false
                 try {
-                    beginAttachmentSend(operationId, req.attachments, null)
-                    beganSend = true
+                    if (req.attachments.isNotEmpty()) {
+                        beginAttachmentSend(operationId, req.attachments, null)
+                        beganSend = true
+                    }
                     val sendJob = app.conversations.editAndResend(
                         key = key,
                         userMessageId = req.target.id,
                         newText = req.newText,
                         attachments = req.attachments,
                         rewindClaudeFiles = rewindFiles,
-                        onMigrated = { replacementKey = it },
+                        onMigrated = { nextKey ->
+                            replacementKey = nextKey
+                            if (nextKey != key && !routeMigrated) {
+                                // 回退完成瞬间即刻迁移路由与预热缓存，绝不阻塞等待后续模型连接造成白屏卡死。
+                                if (beganSend) {
+                                    completeAttachmentSend(key.route, operationId, failedImages = emptyList())
+                                    beganSend = false
+                                }
+                                handleConversationMigrated(nextKey, retainedDraft.text)
+                                routeMigrated = true
+                            }
+                        },
                         onFailedBeforeSend = { failedBeforeSend = true },
                     )
                     sendJob.join()
                     delivered = !sendJob.isCancelled && !failedBeforeSend && app.conversations.state(replacementKey)?.unsentMessage == null
                 } catch (cancel: CancellationException) {
-                    failedBeforeSend = replacementKey == key
+                    failedBeforeSend = !routeMigrated && replacementKey == key
                 } catch (error: Exception) {
-                    failedBeforeSend = replacementKey == key
+                    failedBeforeSend = !routeMigrated && replacementKey == key
                     app.conversations.notify("编辑重发失败：${error.message ?: "请重试"}")
                 } finally {
                     try {
-                        if (beganSend) completeAttachmentSend(key.route, operationId, failedImages = if (delivered) emptyList() else req.attachments)
-                        if (replacementKey != key) {
-                            // Commit both stashed images and the document before retiring the route.
-                            migrateDraftAttachments(replacementKey)
-                            val nextDraft = if (delivered) draftValue.text else listOf(req.newText, draftValue.text).filter { it.isNotBlank() }.distinct().joinToString("\n\n")
-                            app.settings.setConversationDraft(key.route, "")
-                            app.settings.setConversationDraft(replacementKey.route, nextDraft)
-                            app.conversations.putInitialDraft(replacementKey, nextDraft)
-                            onReplaceConversation(replacementKey)
+                        if (beganSend) {
+                            val persistFailedImages = if (!delivered && (!failedBeforeSend || !attachmentScreenActive)) req.attachments else emptyList()
+                            completeAttachmentSend(key.route, operationId, failedImages = persistFailedImages)
+                        }
+                        if (routeMigrated) {
+                            // 路由已平滑切换至新会话；若重发失败，sendRecoverably 已写入新会话的 unsentMessage 由新页面自动无重复恢复。
                         } else if (failedBeforeSend && attachmentScreenActive) {
+                            anchorPendingArmed = false
                             stashedDraftBeforeEdit = draftValue
                             stashedAttachmentsBeforeEdit = attachments.filterNot { image -> req.attachments.any { it.id == image.id } }
                             stashedDocumentBeforeEdit = pendingDocument
                             pendingDocument = null
                             editingTarget = req.target
+                            editMissingImageCount = req.missingImageCount
                             replaceDraft(req.newText)
                             attachments.clear()
                             attachments.addAll(req.attachments)
                         } else if (!delivered) {
-                            recoverSubmittedText(TextFieldValue(req.newText))
+                            anchorPendingArmed = false
+                            val failedUnsent = app.conversations.state(key)?.unsentMessage
+                            if (failedUnsent != null) {
+                                recoverSubmittedText(TextFieldValue(failedUnsent.text))
+                                val existingIds = attachments.mapTo(HashSet()) { it.id }
+                                val slots = (DraftAttachmentStore.MAX_IMAGES - attachments.size).coerceAtLeast(0)
+                                attachments.addAll(failedUnsent.attachments.filter { it.id !in existingIds }.take(slots))
+                                app.conversations.clearUnsentMessage(key, failedUnsent.id)
+                            } else {
+                                recoverSubmittedText(TextFieldValue(req.newText))
+                            }
                         }
                     } catch (error: Exception) {
                         app.conversations.notify("恢复附件草稿失败：${error.message ?: "请重试"}")
@@ -1455,25 +1859,43 @@ fun ChatScreen(
     }
 
     fun triggerRegenerate(target: TimelineItem.UserMessage) {
+        if (sendingMessage || sendingDoc || editSubmitting) return
         val text = target.text.trim()
-        if (text.isEmpty()) {
+        val hasImages = target.imageCount > 0 || target.images.isNotEmpty()
+        if (text.isEmpty() && !hasImages) {
             beginEditMessage(target)
             return
         }
-        val (_, laterTurnCount, hasFileEdits) = computeEditImpact(target)
-        val req = PendingEditResend(
-            target = target,
-            newText = text,
-            attachments = emptyList(),
-            laterTurnCount = laterTurnCount,
-            hasFileEdits = hasFileEdits,
-            isRegenerate = true,
-        )
-        if (laterTurnCount > 0 || hasFileEdits || target.imageCount > 0) {
-            editRewindClaudeFiles = false
-            pendingEditConfirm = req
+        fun launchWithAttachments(restoredPics: List<ImageAttachment>, missingCount: Int) {
+            if (text.isEmpty() && restoredPics.isEmpty()) {
+                beginEditMessage(target)
+                return
+            }
+            val (_, laterTurnCount, hasFileEdits) = computeEditImpact(target)
+            val req = PendingEditResend(
+                target = target,
+                newText = text,
+                attachments = restoredPics,
+                laterTurnCount = laterTurnCount,
+                hasFileEdits = hasFileEdits,
+                isRegenerate = true,
+                missingImageCount = missingCount,
+            )
+            if (laterTurnCount > 0 || hasFileEdits || missingCount > 0) {
+                editRewindClaudeFiles = false
+                pendingEditConfirm = req
+            } else {
+                executeEditAndResend(req, rewindFiles = false)
+            }
+        }
+        if (hasImages) {
+            scope.launch {
+                val restored = runCatching { app.conversations.loadMessageImageAttachments(key, target) }
+                    .getOrElse { com.galiais.agent.engine.RestoredImageAttachments(emptyList(), target.imageCount) }
+                launchWithAttachments(restored.attachments, restored.missingCount)
+            }
         } else {
-            executeEditAndResend(req, rewindFiles = false)
+            launchWithAttachments(emptyList(), 0)
         }
     }
 
@@ -1547,33 +1969,6 @@ fun ChatScreen(
         }
     }
 
-    fun submitMessage() {
-        if (!composerState.canSendPrimary || sendingDoc || sendingMessage) return
-        haptics.confirm()
-        val text = draft.trim()
-        val pics = attachments.toList()
-        val activeEdit = editingTarget
-        if (activeEdit != null) {
-            val (_, laterTurnCount, hasFileEdits) = computeEditImpact(activeEdit)
-            val req = PendingEditResend(
-                target = activeEdit,
-                newText = text,
-                attachments = pics,
-                laterTurnCount = laterTurnCount,
-                hasFileEdits = hasFileEdits,
-                isRegenerate = false,
-            )
-            if (laterTurnCount > 0 || hasFileEdits) {
-                editRewindClaudeFiles = false
-                pendingEditConfirm = req
-            } else {
-                executeEditAndResend(req, rewindFiles = false)
-            }
-            return
-        }
-        sendComposerDraft(doc = pendingDocument)
-    }
-
     fun submitSteer() {
         if (!composerState.canSendPrimary || composerState.primaryAction != ComposerPrimaryAction.STEER || sendingMessage) return
         haptics.confirm()
@@ -1629,8 +2024,45 @@ fun ChatScreen(
             "fork" -> forkConversation()
             "queue", "tasks" -> showQueueTasksSheet = true
             "memory" -> showMemoryGoalSheet = true
-            "agents" -> showDelegations = true
+            "agents" -> {
+                subagentInitialId = null
+                showSubagentsSheet = true
+            }
             "reload" -> showClaudeReloadSheet = true
+            "fast" -> {
+                if (key.engine.isCodexFamily) {
+                    val next = if (state?.serviceTier == "fast") null else "fast"
+                    app.conversations.setServiceTier(key, next)
+                    app.conversations.notify(if (next == "fast") "已开启快速服务档位" else "已切回默认服务档位")
+                } else if (key.engine.isClaudeFamily) {
+                    val next = state?.fastMode != true
+                    app.conversations.setFastMode(key, next)
+                    app.conversations.notify(if (next) "已开启快速模式" else "已关闭快速模式")
+                }
+            }
+            "rewind" -> {
+                val lastUser = state?.items.orEmpty()
+                    .filterIsInstance<TimelineItem.UserMessage>()
+                    .lastOrNull { app.conversations.isEditableUserMessage(it) }
+                if (lastUser == null) {
+                    app.conversations.notify("当前会话暂无可回退的消息")
+                } else {
+                    revertRewindClaudeFiles = false
+                    revertTarget = lastUser
+                }
+            }
+            "artifact" -> {
+                if (conversationArtifacts.isNotEmpty() || hasEarlierHistory) showArtifactsDrawer = true
+                else app.conversations.notify("当前会话暂无产物")
+            }
+            "clear" -> {
+                val targetCwd = cwd ?: settings.defaultCwd
+                scope.launch {
+                    runCatching { app.conversations.create(key.engine, targetCwd) }
+                        .onSuccess { newKey -> onReplaceConversation(newKey) }
+                        .onFailure { app.conversations.notify("开启新会话失败：${it.message}") }
+                }
+            }
             "add-dir" -> showAddDirDialog = true
             "doctor" -> showDiagnosticsSheet = true
             "tui" -> {
@@ -1638,7 +2070,7 @@ fun ChatScreen(
                 launchNativeTui()
             }
             "plan" -> {
-                if (key.engine == EngineKind.CODEX) {
+                if (key.engine.isCodexFamily) {
                     val next = if (effectiveCodexCollaborationMode(state?.collaborationMode, settings.codexCollaborationMode) == "plan") "default" else "plan"
                     app.conversations.setCollaborationMode(key, next)
                 } else {
@@ -1650,7 +2082,7 @@ fun ChatScreen(
                 app.conversations.archive(key)
                 onBack()
             }
-            "review" -> app.conversations.startReview(key)
+            "review" -> showReviewDialog = true
             "diff" -> if (hasDiffs || hasEarlierHistory) showDiffs = true else app.conversations.notify("当前会话还没有文件改动")
             "preview" -> showPreview = true
             "export" -> copyMarkdownArchive()
@@ -1691,6 +2123,63 @@ fun ChatScreen(
         }
     }
 
+    fun submitMessage() {
+        if (!composerState.canSendPrimary || sendingDoc || sendingMessage || editSubmitting) return
+        haptics.confirm()
+        val text = draft.trim()
+        val pics = attachments.toList()
+        val activeEdit = editingTarget
+        if (activeEdit != null) {
+            val (_, laterTurnCount, hasFileEdits) = computeEditImpact(activeEdit)
+            val req = PendingEditResend(
+                target = activeEdit,
+                newText = text,
+                attachments = pics,
+                laterTurnCount = laterTurnCount,
+                hasFileEdits = hasFileEdits,
+                isRegenerate = false,
+                missingImageCount = editMissingImageCount,
+            )
+            if (laterTurnCount > 0 || hasFileEdits) {
+                editRewindClaudeFiles = false
+                pendingEditConfirm = req
+            } else {
+                executeEditAndResend(req, rewindFiles = false)
+            }
+            return
+        }
+        if (pics.isEmpty() && pendingDocument == null && text.startsWith("/") && !text.contains('\n')) {
+            val parts = text.removePrefix("/").trim().split(Regex("\\s+"), limit = 2)
+            val cmdName = parts.firstOrNull().orEmpty().lowercase()
+            val cmdArg = parts.getOrNull(1)?.trim().orEmpty()
+            val builtInMatch = builtInSlashCommands(key.engine).firstOrNull {
+                it.localAction != null && it.name.equals(cmdName, ignoreCase = true)
+            }
+            if (builtInMatch != null) {
+                when {
+                    builtInMatch.localAction == "review" && cmdArg.isNotEmpty() -> {
+                        replaceDraft("")
+                        app.conversations.startReview(key, cmdArg)
+                        return
+                    }
+                    builtInMatch.localAction == "add-dir" && cmdArg.isNotEmpty() -> {
+                        replaceDraft("")
+                        scope.launch {
+                            runCatching { app.conversations.addAdditionalDirectory(key, cmdArg) }
+                                .onFailure { app.conversations.notify("附加目录失败：${it.message}") }
+                        }
+                        return
+                    }
+                    cmdArg.isEmpty() -> {
+                        runSlashCommand(builtInMatch)
+                        return
+                    }
+                }
+            }
+        }
+        sendComposerDraft(doc = pendingDocument)
+    }
+
     InWindowPopoverHost(Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = Color.Transparent,
@@ -1702,7 +2191,6 @@ fun ChatScreen(
                 Column(Modifier.fillMaxWidth().statusBarsPadding()) {
                     val windowWidth = LocalWindowInfo.current.containerSize.width
                     val headerWidth = with(LocalDensity.current) { windowWidth.toDp() / fontScale.coerceAtLeast(1f) }
-                    val showResultShortcuts = headerWidth >= 360.dp
                     Row(
                         modifier = Modifier.fillMaxWidth().height(if (D.material) 64.dp else 56.dp).padding(start = 4.dp, end = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1731,13 +2219,16 @@ fun ChatScreen(
                                 turnStartedAt = state?.turnStartedAt,
                             )
                         }
-                        val runningNativeSubagentCount = remember(state?.items) {
-                            state?.items.orEmpty().count { it is TimelineItem.ToolCall && it.status == ItemStatus.RUNNING && isNativeSubagentToolCall(it) }
+                        val runningNativeSubagentCount = remember(state?.running, state?.items) {
+                            if (state?.running == true) {
+                                state.items.count { it is TimelineItem.ToolCall && it.status == ItemStatus.RUNNING && isNativeSubagentToolCall(it) }
+                            } else 0
                         }
                         val activeAgentsBadgeCount = activeDelegations.size + runningNativeSubagentCount
                         if (activeAgentsBadgeCount > 0) {
+                            val badgeRequests by app.conversations.requests.collectAsStateWithLifecycle()
                             val hasWaitingDelegation = activeDelegations.any { it.awaitingApproval } ||
-                                allRequests.any { it is PendingRequest.Delegation && (it.conversation == key || it.conversation == state?.summary?.parent) }
+                                badgeRequests.any { it is PendingRequest.Delegation && (it.conversation == key || it.conversation == state?.summary?.parent) }
                             Row(
                                 modifier = Modifier
                                     .testTag("chat-agents-drawer-trigger")
@@ -1757,39 +2248,6 @@ fun ChatScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                 )
-                            }
-                        }
-                        if (showResultShortcuts && conversationArtifacts.isNotEmpty()) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(D.chipShape)
-                                    .background(G.artifactTint)
-                                    .border(0.65.dp, G.artifact.copy(alpha = 0.26f), D.chipShape)
-                                    .clickable { showArtifactsDrawer = true }
-                                    .padding(horizontal = 8.5.dp, vertical = 4.5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.5.dp),
-                            ) {
-                                Icon(GaliaisIcons.Layers, contentDescription = null, tint = G.artifact, modifier = Modifier.size(13.dp))
-                                Text(if (hasEarlierHistory) "产物" else "产物 ${conversationArtifacts.size}", style = MaterialTheme.typography.labelSmall, color = G.artifact, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            }
-                        }
-                        if (showResultShortcuts && hasDiffs) {
-                            val editedFileCount = remember(fileEdits) { fileEdits.map { it.path }.distinct().size }
-                            val diffPillLabel = if (editedFileCount > 0 && !hasEarlierHistory) "改动 $editedFileCount" else "改动"
-                            Row(
-                                modifier = Modifier
-                                    .clip(D.chipShape)
-                                    .background(G.accentContainer)
-                                    .border(0.65.dp, G.accent.copy(alpha = 0.26f), D.chipShape)
-                                    .semantics { contentDescription = "查看文件改动" }
-                                    .clickable { showDiffs = true }
-                                    .padding(horizontal = 8.5.dp, vertical = 4.5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.5.dp),
-                            ) {
-                                Icon(GaliaisIcons.FileDiff, contentDescription = null, tint = G.onAccentContainer, modifier = Modifier.size(13.dp))
-                                Text(diffPillLabel, style = MaterialTheme.typography.labelSmall, color = G.onAccentContainer, fontWeight = FontWeight.SemiBold, maxLines = 1)
                             }
                         }
                         if (headerWidth >= 600.dp) pluginTopBarSlots.take(2).forEach { slot ->
@@ -1944,7 +2402,13 @@ fun ChatScreen(
                     }
                 }
             }
-            val showLivePlan = state?.hasLiveExecutionPlan == true
+            val latestOpenConversation by rememberUpdatedState(onOpenConversation)
+            val stableOpenConversation: (ConversationKey) -> Unit = remember(app) {
+                { target -> latestOpenConversation(app.conversations.resolveSessionLinkTarget(target)) }
+            }
+            val sessionTitleResolver: (ConversationKey) -> String? = remember(app) {
+                { target -> app.conversations.findSessionTitleForLink(target) }
+            }
             val openFileLink: (String, String?) -> Unit = remember(cwd, settings.defaultCwd, onRevealFile) {
                 { rawPath, lineSpec ->
                     onRevealFile(resolveChatFileLink(rawPath, lineSpec, cwd.orEmpty().ifBlank { settings.defaultCwd }))
@@ -1952,22 +2416,19 @@ fun ChatScreen(
             }
 
             val density = LocalDensity.current
-            val initialDockGuess = remember(key) {
-                if (initialSnapshot?.hasLiveExecutionPlan == true && lastKnownChatLivePlanDockHeightPx > 0) {
-                    lastKnownChatLivePlanDockHeightPx
+            val initialDockGuess = remember(key, density) {
+                if (initialSnapshot?.hasLiveExecutionPlan == true) {
+                    if (lastKnownChatLivePlanDockHeightPx > 0) lastKnownChatLivePlanDockHeightPx
+                    else with(density) { 204.dp.roundToPx() }
                 } else {
-                    lastKnownChatDockHeightPx
+                    if (lastKnownChatDockHeightPx > 0) lastKnownChatDockHeightPx
+                    else with(density) { 128.dp.roundToPx() }
                 }
             }
             var dockHeightPx by remember(key) { mutableIntStateOf(initialDockGuess) }
             val composerBottomPadDp = with(density) { dockHeightPx.toDp() }
-            val listRevealAlphaState = animateFloatAsState(
-                targetValue = if (initialPositioned) 1f else 0f,
-                animationSpec = if (wasInitiallyLoaded) androidx.compose.animation.core.snap() else tween(60),
-                label = "chatListReveal",
-            )
-            val listRevealAlphaProvider = remember(listRevealAlphaState) { { listRevealAlphaState.value } }
-            val pullOffsetProvider = remember(pullOffset) { { pullOffset.value } }
+            val listRevealAlphaProvider = remember(key) { { if (initialPositioned) 1f else 0f } }
+            val pullOffsetProvider = remember(pullOffsetState) { { pullOffsetState.floatValue } }
             val latestDraft by rememberUpdatedState(draft)
             val latestKey by rememberUpdatedState(key)
             val stableInjectPrompt: (String) -> Unit = remember {
@@ -2019,12 +2480,12 @@ fun ChatScreen(
             }
             val allowUndo = state?.running != true && state?.reverting != true && !editSubmitting
             val allowFork = AgentCatalog.capabilitiesOf(key.engine).fork && state?.running != true && !editSubmitting
-            val inPlanMode = when (key.engine) {
-                EngineKind.CODEX -> effectiveCodexCollaborationMode(state?.collaborationMode, settings.codexCollaborationMode) == "plan"
+            val inPlanMode = when {
+                key.engine.isCodexFamily -> effectiveCodexCollaborationMode(state?.collaborationMode, settings.codexCollaborationMode) == "plan"
                 else -> state?.permissionMode == "plan"
             }
             val canReviewPlan = state?.running != true && requests.isEmpty()
-            val approvePlanAction: ((TimelineItem.Plan) -> Unit)? = remember(key, canReviewPlan, inPlanMode, settings.claudePermissionMode) {
+            val approvePlanAction: ((TimelineItem.Plan) -> Unit)? = remember(key, canReviewPlan, inPlanMode, settings.claudePermissionMode, settings.antigravityPermissionMode) {
                 if (canReviewPlan) ({ plan: TimelineItem.Plan ->
                     app.conversations.update(key) { st ->
                         st.copy(
@@ -2036,22 +2497,27 @@ fun ChatScreen(
                         )
                     }
                     if (inPlanMode) {
-                        when (key.engine) {
-                            EngineKind.CODEX -> app.conversations.setCollaborationMode(key, "default")
-                            EngineKind.CLAUDE -> app.conversations.setPermissionMode(
+                        when {
+                            key.engine.isCodexFamily -> app.conversations.setCollaborationMode(key, "default")
+                            key.engine.isClaudeFamily -> app.conversations.setPermissionMode(
                                 key,
                                 settings.claudePermissionMode.takeUnless { it == "plan" } ?: "acceptEdits",
+                            )
+                            key.engine.isAntigravityFamily -> app.conversations.setPermissionMode(
+                                key,
+                                settings.antigravityPermissionMode.takeUnless { it == "plan" } ?: "default",
                             )
                             else -> app.conversations.setPermissionMode(key, "default")
                         }
                     }
-                    if (key.engine == EngineKind.CODEX) {
+                    val defaultApprovalMsg = "批准以上执行计划《${plan.title.ifBlank { "执行计划" }}》，请开始按方案实施。"
+                    if (key.engine.isCodexFamily) {
                         scope.launch {
-                            runCatching { app.conversations.codex.prepareApprovedPlan(key, plan.text) }
-                            app.conversations.send(key, "批准以上执行计划《${plan.title.ifBlank { "执行计划" }}》，请开始按方案实施。")
+                            val serverPrompt = runCatching { app.conversations.codexFor(key.engine).prepareApprovedPlan(key, plan.text) }.getOrNull()
+                            app.conversations.send(key, serverPrompt?.takeIf { it.isNotBlank() } ?: defaultApprovalMsg)
                         }
                     } else {
-                        app.conversations.send(key, "批准以上执行计划《${plan.title.ifBlank { "执行计划" }}》，请开始按方案实施。")
+                        app.conversations.send(key, defaultApprovalMsg)
                     }
                     Unit
                 }) else null
@@ -2078,8 +2544,8 @@ fun ChatScreen(
                     onQuote = stableQuoteAction,
                     onEditResend = if (allowUndo) ({ user -> beginEditMessage(user) }) else null,
                     onRegenerate = if (allowUndo) ({ user -> triggerRegenerate(user) }) else null,
-                    onUndoTurn = if (allowUndo) ({ user -> revertTarget = user }) else null,
-                    onRewindFiles = if (allowUndo && key.engine == EngineKind.CLAUDE) ({ user ->
+                    onUndoTurn = if (allowUndo) ({ user -> revertRewindClaudeFiles = false; revertTarget = user }) else null,
+                    onRewindFiles = if (allowUndo && key.engine.isClaudeFamily) ({ user ->
                         scope.launch {
                             try {
                                 val preview = app.conversations.rewindClaudeFiles(key, user.id, dryRun = true)
@@ -2097,7 +2563,7 @@ fun ChatScreen(
                     onForkAt = if (allowFork) ({ user -> forkConversation(user.id) }) else null,
                     onInspectDiffs = { diffs -> inspectedDiffs = diffs },
                     onOpenArtifact = { art -> studioArtifact = art },
-                    onInspectSubagent = if (key.engine == EngineKind.CLAUDE) ({ aid ->
+                    onInspectSubagent = if (key.engine.isClaudeFamily || key.engine.isAntigravityFamily || key.engine.isCodexFamily) ({ aid ->
                         subagentInitialId = aid
                         showSubagentsSheet = true
                     }) else null,
@@ -2122,6 +2588,16 @@ fun ChatScreen(
                     Unit
                 }
             }
+            val sendWidgetPrompt = remember(key) {
+                { text: String ->
+                    if (text.isNotBlank()) app.conversations.send(key, text)
+                }
+            }
+            val notifyChat = remember {
+                { msg: String ->
+                    if (msg.isNotBlank()) app.conversations.notify(msg)
+                }
+            }
             // 单容器浮层架构：消息列表延伸至底部透明输入框后方，并通过 ChatTimelineViewport 隔离 draftValue，打字零重组消息列表。
             // 会话内容区挂接无冲突左滑手势，支持随时跟手拉出右侧「委派与子代理」边栏。
             BoxWithConstraints(
@@ -2142,21 +2618,26 @@ fun ChatScreen(
                 val hasTopGlassOverlap by remember(list) { derivedStateOf { list.canScrollBackward } }
                 val hasBottomGlassOverlap by remember(list) { derivedStateOf { list.canScrollForward } }
                 val listScrolling by remember(list) { derivedStateOf { list.isScrollInProgress } }
-                KeepHighRefreshWhile(listScrolling)
-                // 仅在边缘确实有滚入内容且（静态停留或正在滚动）时才录制离屏层与执行 AGSL 模糊；
-                // 流式/思考期未滚动时自动切回零开销柔光渐变，杜绝微动效每帧触发整屏重录与 190dp 模糊风暴。
-                val liveGlassBlurActive = progressiveGlassEnabled &&
+                val pullMotionActive by remember(pullOffsetState) { derivedStateOf { pullOffsetState.floatValue > 0.5f } }
+                KeepHighRefreshWhile(listScrolling || pullMotionActive)
+                // 仅在转场动画结束、首屏稳定且边缘确实有滚入内容时才录制离屏层与执行 AGSL 模糊；
+                // 260ms 推入转场期与流式静止期自动使用零开销静态渐变，杜绝入场帧现场编译着色器与离屏重录。
+                val liveGlassBlurActive = initialPositioned && navTransitionSettled && progressiveGlassEnabled &&
                     (hasTopGlassOverlap || hasBottomGlassOverlap) &&
                     (!isTurnRunning || listScrolling)
                 CompositionLocalProvider(
                     LocalChatReadingHorizontalPadding provides readingSidePad,
                     LocalFileLinkHandler provides openFileLink,
+                    LocalSessionLinkHandler provides stableOpenConversation,
+                    LocalSessionTitleResolver provides sessionTitleResolver,
                     LocalImageDirectory provides cwd.orEmpty().ifBlank { settings.defaultCwd },
                     LocalDiffActions provides diffActions,
                     LocalPluginMessageFooter provides rememberedPluginFooter,
                     LocalAsyncQuestionAnswer provides answerAsyncQuestion,
+                    LocalChatPromptSender provides sendWidgetPrompt,
+                    LocalChatNotifier provides notifyChat,
                 ) {
-                if (!runtime.ready || state == null || state.loaded || state.items.isNotEmpty()) {
+                if (timelineMounted && (!runtime.ready || state == null || state.loaded || state.items.isNotEmpty())) {
                     val showAllLoadedCap = state?.loaded == true && !hasMoreHistory &&
                         (loadedEarlierOnce || turnBlocks.size >= com.galiais.agent.engine.INITIAL_HISTORY_TURNS)
                     val triggerLoadAction = remember(loadEarlier) { { loadEarlier(false) } }
@@ -2207,14 +2688,34 @@ fun ChatScreen(
                     }
                 }
 
-                if (hasMoreHistory || isLoadingEarlier) {
+                if (state?.loaded == false && state.historyError != null) {
+                    Column(Modifier.align(Alignment.Center).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(state.historyError, color = G.danger)
+                        CompactActionButton("重新加载", onClick = { app.conversations.open(key) })
+                    }
+                }
+                // 顶部 GPU 渐进磨砂过渡边缘（Android 13+ AGSL 两遍模糊 + 微噪点，低版本或流式静止期自动回退柔光渐变）
+                ProgressiveGlassEdgeOverlay(
+                    captureLayer = timelineCaptureLayer,
+                    fromTop = true,
+                    enabled = liveGlassBlurActive && hasTopGlassOverlap,
+                    tintColor = G.canvas,
+                    maxBlurRadius = 11.dp,
+                    tintStrength = if (G.dark) 0.72f else 0.78f,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(22.dp),
+                )
+                // 顶部下拉加载胶囊与错误重试胶囊置于磨砂边缘之上，避免顶部模糊层遮雾覆盖
+                if (hasMoreHistory || isPreparingEarlier) {
                     HistoryPullIndicator(
                         pullOffsetProvider = pullOffsetProvider,
                         triggerPx = pullTriggerPx,
                         holdPx = pullHoldPx,
                         armed = pullArmed,
-                        loading = isLoadingEarlier,
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+                        loading = isPreparingEarlier,
+                        modifier = Modifier.align(Alignment.TopCenter),
                     )
                 }
                 val hasTopHistoryError = state?.loaded == true && hasEarlierHistory &&
@@ -2236,25 +2737,6 @@ fun ChatScreen(
                         onClick = { loadEarlier(false) },
                     )
                 }
-                if (state?.loaded == false && state.historyError != null) {
-                    Column(Modifier.align(Alignment.Center).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(state.historyError, color = G.danger)
-                        CompactActionButton("重新加载", onClick = { app.conversations.open(key) })
-                    }
-                }
-                // 顶部 GPU 渐进磨砂过渡边缘（Android 13+ AGSL 两遍模糊 + 微噪点，低版本或流式静止期自动回退柔光渐变）
-                ProgressiveGlassEdgeOverlay(
-                    captureLayer = timelineCaptureLayer,
-                    fromTop = true,
-                    enabled = liveGlassBlurActive && hasTopGlassOverlap,
-                    tintColor = G.canvas,
-                    maxBlurRadius = 11.dp,
-                    tintStrength = if (G.dark) 0.72f else 0.78f,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .height(22.dp),
-                )
                 // 底部输入框后方渐进磨砂景深层：仅在下方存在待滚动内容时启用 AGSL 模糊，位于底端空白区时零开销渐变
                 ProgressiveGlassEdgeOverlay(
                     captureLayer = timelineCaptureLayer,
@@ -2422,9 +2904,12 @@ fun ChatScreen(
                                 .fillMaxWidth()
                                 .onSizeChanged {
                                     if (kotlin.math.abs(it.height - dockHeightPx) > 1) dockHeightPx = it.height
-                                    if (it.height > 0 && requests.isEmpty()) {
-                                        if (showLivePlan) lastKnownChatLivePlanDockHeightPx = it.height
-                                        else lastKnownChatDockHeightPx = it.height
+                                    if (it.height > 0) {
+                                        dockMeasured = true
+                                        if (requests.isEmpty()) {
+                                            if (showLivePlan) lastKnownChatLivePlanDockHeightPx = it.height
+                                            else lastKnownChatDockHeightPx = it.height
+                                        }
                                     }
                                 },
                         ) {
@@ -2505,7 +2990,7 @@ fun ChatScreen(
                                             }
                                             TagPill("单次放行", fg = G.onWarning, bg = G.warning, onClick = {
                                                 scope.launch {
-                                                    runCatching { app.conversations.codex.approveGuardianDeniedAction(key, denied.reviewId) }
+                                                    runCatching { app.conversations.codexFor(key.engine).approveGuardianDeniedAction(key, denied.reviewId) }
                                                         .onSuccess { app.conversations.notify("已单次放行被 Guardian 拦截的操作") }
                                                         .onFailure { app.conversations.notify("放行失败：${it.message}") }
                                                 }
@@ -2516,67 +3001,53 @@ fun ChatScreen(
                                         }
                                     }
                                 }
-                                // 活跃目标 / Codex 原生队列 / Claude 后台任务与 Ctrl+B / 下一条提示词预测快捷栏
-                                val hasGoal = !state?.activeGoal.isNullOrBlank()
-                                val queueCount = state?.queuedSubmissions?.size ?: 0
-                                val activeClaudeBgCount = if (key.engine == EngineKind.CLAUDE) {
-                                    state?.backgroundTasks?.count { it.status == "running" || it.status == "in_progress" } ?: 0
-                                } else 0
-                                val showClaudeBg = key.engine == EngineKind.CLAUDE && state?.running == true
-                                val showPred = draft.isBlank() && state?.running != true && !state?.nextPromptPrediction.isNullOrBlank()
-                                if (hasGoal || queueCount > 0 || activeClaudeBgCount > 0 || showClaudeBg || showPred) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState())
-                                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
+                                state?.safetyBufferingMessage?.takeIf { it.isNotBlank() }?.let { safeMsg ->
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+                                        shape = D.shape(10.dp),
+                                        color = G.surfaceSubtle,
+                                        border = BorderStroke(0.75.dp, G.border),
                                     ) {
-                                        if (hasGoal) {
-                                            CompactActionButton(text = "目标：${state.activeGoal.orEmpty().take(24)}", tonal = true, onClick = { showMemoryGoalSheet = true })
-                                        }
-                                        if (queueCount > 0) {
-                                            TagPill(
-                                                text = "队列中 $queueCount 条",
-                                                fg = G.codex,
-                                                bg = G.surfaceSubtle,
-                                                onClick = { showQueueTasksSheet = true },
-                                            )
-                                        }
-                                        if (activeClaudeBgCount > 0) {
-                                            TagPill(
-                                                text = "后台任务 $activeClaudeBgCount",
-                                                fg = G.claude,
-                                                bg = G.claudeTint,
-                                                onClick = { showQueueTasksSheet = true },
-                                            )
-                                        }
-                                        if (showClaudeBg) {
-                                            TagPill(
-                                                text = "转入后台 (Ctrl+B)",
-                                                fg = G.claude,
-                                                bg = G.surfaceSubtle,
-                                                onClick = {
-                                                    scope.launch {
-                                                        runCatching { app.conversations.claude.backgroundTasks(key) }
-                                                            .onSuccess { moved ->
-                                                                app.conversations.notify(if (moved) "已将前景任务转入后台" else "当前无阻塞前景任务")
-                                                            }
-                                                            .onFailure { app.conversations.notify("转入后台失败：${it.message}") }
-                                                    }
-                                                },
-                                            )
-                                        }
-                                        if (showPred) {
-                                            val predText = state.nextPromptPrediction.orEmpty()
-                                            CompactActionButton(text = "建议：${predText.take(28)}", onClick = {
-                                                    replaceDraft(predText)
-                                                    composerFocus.requestFocus()
-                                                })
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(GaliaisIcons.ShieldCheck, contentDescription = null, tint = G.accent, modifier = Modifier.size(14.dp))
+                                            Text(safeMsg, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         }
                                     }
                                 }
+                                // 活跃目标 / Codex 原生队列 / Claude 后台任务与 Ctrl+B / 下一条提示词预测快捷栏
+                                val queueCount = state?.queuedSubmissions?.size ?: 0
+                                val activeClaudeBgCount = if (key.engine.isClaudeFamily) {
+                                    state?.backgroundTasks?.count { it.status == "running" || it.status == "in_progress" } ?: 0
+                                } else 0
+                                val showClaudeBg = key.engine.isClaudeFamily &&
+                                    hasBackgroundableClaudeForegroundTask(items, state?.running == true)
+                                val prediction = if (draft.isBlank() && state?.running != true) state?.nextPromptPrediction else null
+                                ChatComposerShortcutStrip(
+                                    activeGoal = state?.activeGoal,
+                                    queueCount = queueCount,
+                                    activeClaudeBgCount = activeClaudeBgCount,
+                                    showClaudeBg = showClaudeBg,
+                                    prediction = prediction,
+                                    onOpenGoal = { showMemoryGoalSheet = true },
+                                    onOpenQueueTasks = { showQueueTasksSheet = true },
+                                    onBackgroundClaudeTasks = {
+                                        scope.launch {
+                                            runCatching { app.conversations.claudeFor(key.engine).backgroundTasks(key) }
+                                                .onSuccess { moved ->
+                                                    app.conversations.notify(if (moved) "已将前景任务转入后台" else "当前无阻塞前景任务")
+                                                }
+                                                .onFailure { app.conversations.notify("转入后台失败：${it.message}") }
+                                        }
+                                    },
+                                    onApplyPrediction = { predText ->
+                                        replaceDraft(predText)
+                                        composerFocus.requestFocus()
+                                    },
+                                )
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2624,7 +3095,7 @@ fun ChatScreen(
                                 cornerRadius = D.radius(if (D.material) 28.dp else 22.dp),
                                 blurRadius = 14.dp,
                                 offsetY = 4.dp,
-                                enabled = settings.progressiveGlassChrome,
+                                enabled = settings.progressiveGlassChrome && navTransitionSettled,
                             ),
                         shape = D.composerShape,
                         color = if (D.material) MaterialTheme.colorScheme.surfaceContainerHigh else G.surface,
@@ -2667,9 +3138,9 @@ fun ChatScreen(
                                                             color = G.warning,
                                                             maxLines = 1,
                                                         )
-                                                    } else if (target.imageCount > 0) {
+                                                    } else if (editMissingImageCount > 0) {
                                                         Text(
-                                                            "原图需重新添加",
+                                                            "${editMissingImageCount} 张原图未缓存",
                                                             style = MaterialTheme.typography.labelSmall,
                                                             color = G.inkMuted,
                                                             maxLines = 1,
@@ -2725,9 +3196,18 @@ fun ChatScreen(
                                             PendingImageChip(
                                                 attachment = att,
                                                 onPreview = { pendingImagePreview = MessageImage(att.dataUrl, att.mimeType, att.name) },
+                                                onAnnotate = { annotatingAttachment = att },
                                                 onRemove = { attachments.remove(att) },
                                             )
                                         }
+                                    }
+                                    if (attachments.size >= 2) {
+                                        TagPill(
+                                            text = "前后对比",
+                                            fg = G.accent,
+                                            bg = G.accentContainer,
+                                            onClick = { comparingAttachments = attachments[0] to attachments[1] },
+                                        )
                                     }
                                     pendingDocument?.let { doc ->
                                         PendingDocumentChip(doc, onRemove = { pendingDocument = null })
@@ -2738,7 +3218,7 @@ fun ChatScreen(
                                         color = G.inkMuted, modifier = Modifier.padding(bottom = 6.dp))
                                 }
                             }
-                            if (hasPayload && !pluginDriverMissing) composerState.blockBannerText?.let { banner ->
+                            if (!pluginDriverMissing && (hasPayload || composerState.blockReason == SendBlockReason.REVERTING)) composerState.blockBannerText?.let { banner ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -2932,7 +3412,7 @@ fun ChatScreen(
                                                         icon = GaliaisIcons.FileLines,
                                                         onClick = { attachMenu = false; showLatexScratchpad = true },
                                                     )
-                                                    if (key.engine == EngineKind.CLAUDE && !isEditingMode) {
+                                                    if (key.engine.isClaudeFamily && !isEditingMode) {
                                                         GaliaisMenuRow(
                                                             title = "附加 PDF / 文档",
                                                             subtitle = "添加到草稿，确认后发送",
@@ -2946,10 +3426,26 @@ fun ChatScreen(
                                                 }
                                                 if (conversationArtifacts.isNotEmpty() || hasEarlierHistory) {
                                                     GaliaisMenuRow(
-                                                        title = if (hasEarlierHistory) "会话产物" else "会话产物（${conversationArtifacts.size}）",
+                                                        title = when {
+                                                            conversationArtifacts.isEmpty() -> "会话产物"
+                                                            hasEarlierHistory -> "会话产物（${conversationArtifacts.size}+）"
+                                                            else -> "会话产物（${conversationArtifacts.size}）"
+                                                        },
                                                         subtitle = "打开离线产物工作台查看全部结果",
                                                         icon = GaliaisIcons.Layers,
                                                         onClick = { attachMenu = false; showArtifactsDrawer = true },
+                                                    )
+                                                }
+                                                if (hasDiffs || hasEarlierHistory) {
+                                                    GaliaisMenuRow(
+                                                        title = when {
+                                                            editedFileCount > 0 && hasEarlierHistory -> "文件改动（$editedFileCount+）"
+                                                            editedFileCount > 0 -> "文件改动（$editedFileCount）"
+                                                            else -> "文件改动"
+                                                        },
+                                                        subtitle = "查看本次会话的文件修改与差异",
+                                                        icon = GaliaisIcons.FileDiff,
+                                                        onClick = { attachMenu = false; showDiffs = true },
                                                     )
                                                 }
                                                 if (idle && pluginComposerActions.isNotEmpty()) {
@@ -3028,13 +3524,13 @@ fun ChatScreen(
                                     }
 
                                     if (runtime.ready) {
-                                        if (key.engine == EngineKind.CODEX) {
+                                        if (key.engine.isCodexFamily) {
                                             val effPolicy = state?.approvalPolicy ?: settings.approvalPolicy
                                             val effReviewer = state?.approvalsReviewer ?: settings.approvalsReviewer
                                             val effMode = effectiveCodexCollaborationMode(state?.collaborationMode, settings.codexCollaborationMode)
                                             val isPlan = effMode == "plan"
                                             val isFullAccess = effPolicy == "never"
-                                            val isAuto = effReviewer == "auto_review" && !isFullAccess
+                                            val isAuto = (effReviewer == "auto_review" || effReviewer == "guardian_subagent") && !isFullAccess
                                             val permText = codexPermissionModeLabel(effPolicy, effReviewer)
                                             val permIcon = when {
                                                 isPlan -> GaliaisIcons.ListCheck
@@ -3103,13 +3599,14 @@ fun ChatScreen(
                                                     listOf(
                                                         Triple("on-request" to "user", "按需审批", "默认，高风险前询问"),
                                                         Triple("untrusted" to "user", "严格审批", "除只读命令外均询问"),
-                                                        Triple("on-request" to "auto_review", "AI 自动审校", "Guardian 风险子代理判定"),
+                                                        Triple("on-request" to "auto_review", "AI 自动审校", "自动分类判定风险"),
+                                                        Triple("on-request" to "guardian_subagent", "Guardian 子代理", "独立风险评估子代理审校"),
                                                         Triple("never" to "user", "完全访问", "跳过询问直接执行"),
                                                     ).forEach { (pair, label, desc) ->
                                                         val active = effPolicy == pair.first && effReviewer == pair.second
                                                         val rowIcon = when {
                                                             pair.first == "never" -> GaliaisIcons.AlertTriangle
-                                                            pair.second == "auto_review" -> GaliaisIcons.Sparkles
+                                                            pair.second == "auto_review" || pair.second == "guardian_subagent" -> GaliaisIcons.Sparkles
                                                             else -> GaliaisIcons.ShieldCheck
                                                         }
                                                         GaliaisMenuRow(
@@ -3126,7 +3623,7 @@ fun ChatScreen(
                                                     }
                                                 }
                                             }
-                                        } else if (key.engine == EngineKind.CLAUDE) {
+                                        } else if (key.engine.isClaudeFamily) {
                                             val pm = state?.permissionMode ?: settings.claudePermissionMode
                                             val isFullAccess = pm == "bypassPermissions"
                                             val isAccent = pm == "plan" || pm == "auto"
@@ -3171,6 +3668,7 @@ fun ChatScreen(
                                                         Triple("default", "默认询问", "写入与命令逐次确认"),
                                                         Triple("acceptEdits", "自动允许编辑", "文件修改自动放行"),
                                                         Triple("plan", "计划模式", "分析与方案规划"),
+                                                        Triple("dontAsk", "仅自动放行", "已预授权放行，其余拒绝"),
                                                         Triple("auto", "AI 自动审校", "安全分类器自动判定"),
                                                         Triple("bypassPermissions", "完全访问", "跳过全部权限确认"),
                                                     ).filter { (id, _, _) -> id != "auto" || currentModelOption?.supportsAutoMode == true }.forEach { (id, label, desc) ->
@@ -3196,7 +3694,7 @@ fun ChatScreen(
                                                     }
                                                 }
                                             }
-                                        } else if (key.engine.id == "antigravity") {
+                                        } else if (key.engine.isAntigravityFamily) {
                                             val pm = state?.permissionMode?.ifBlank { settings.antigravityPermissionMode } ?: settings.antigravityPermissionMode
                                             val isBypass = pm == "bypass"
                                             val isAccent = pm in setOf("plan", "auto", "accept-edits")
@@ -3333,15 +3831,18 @@ fun ChatScreen(
                                 ) {
                                     if (runtime.ready) {
                                         val modelShort = currentModelOption?.label ?: state?.model ?: "默认模型"
-                                        val effortShort = state?.effort?.let { effortLabel(it) }
-                                        val fastTierActive = (key.engine == EngineKind.CODEX && state?.serviceTier == "fast") ||
-                                            (key.engine == EngineKind.CLAUDE && state?.fastMode == true)
+                                        val tierShort = if (key.engine.isCodexFamily) state?.serviceTier?.let { serviceTierLabel(it) } else null
+                                        val effortShort = listOfNotNull(state?.effort?.let { effortLabel(it) }, tierShort)
+                                            .joinToString(" · ")
+                                            .ifBlank { null }
+                                        val fastTierActive = (key.engine.isCodexFamily && state?.serviceTier?.lowercase() in setOf("priority", "fast", "ultrafast")) ||
+                                            (key.engine.isClaudeFamily && state?.fastMode == true)
                                         Box(Modifier.weight(1f, fill = false)) {
                                             ComposerModelTextTrigger(
                                                 modelLabel = modelShort,
                                                 effortLabel = effortShort,
                                                 fastTierActive = fastTierActive,
-                                                enabled = !isRunning && state?.loaded == true,
+                                                enabled = (!isRunning || key.engine.isCodexFamily) && state?.loaded == true,
                                                 expanded = showModelPopover,
                                                 onClick = { showModelPopover = true },
                                             )
@@ -3433,8 +3934,9 @@ fun ChatScreen(
     }
     if (agentsDrawerState.isVisible) {
         val allConversations by app.conversations.conversations.collectAsState()
-        val drawerSnapshot = remember(key, allConversations, activeDelegations, allRequests) {
-            buildSessionAgentsDrawerSnapshot(key, allConversations, activeDelegations, allRequests)
+        val drawerRequests by app.conversations.requests.collectAsStateWithLifecycle()
+        val drawerSnapshot = remember(key, allConversations, activeDelegations, drawerRequests) {
+            buildSessionAgentsDrawerSnapshot(key, allConversations, activeDelegations, drawerRequests)
         }
         val drawerRouteSummary = remember(delegationOverrides, drawerSnapshot.rootKey, settings, allConversations[drawerSnapshot.rootKey]?.model) {
             formatDelegationRouteSummary(
@@ -3465,14 +3967,29 @@ fun ChatScreen(
     }
     }
 
+    var showCopyCrossEnv by remember { mutableStateOf(false) }
+    var showSuperAgentBoard by remember { mutableStateOf(false) }
     if (showInfo) {
         SessionInfoSheet(
             app = app,
             key = key,
             state = state,
             provider = activeProvider,
+            onCopyCrossEnv = if (state?.summary != null) ({ showCopyCrossEnv = true }) else null,
+            onOrchestrate = if (runtime.ready && !cwd.isNullOrBlank()) ({ showSuperAgentBoard = true }) else null,
             onViewDiffs = if (hasDiffs || hasEarlierHistory) ({ showDiffs = true }) else null,
+            diffsSubtitle = when {
+                editedFileCount > 0 && hasEarlierHistory -> "已加载 $editedFileCount 个文件（含更早历史）"
+                editedFileCount > 0 -> "共 $editedFileCount 个改动文件"
+                hasDiffs -> "查看会话中的文件差异"
+                else -> "查看更早历史中的文件改动"
+            },
             onViewArtifacts = if (conversationArtifacts.isNotEmpty() || hasEarlierHistory) ({ showArtifactsDrawer = true }) else null,
+            artifactsSubtitle = when {
+                conversationArtifacts.isNotEmpty() && hasEarlierHistory -> "已加载 ${conversationArtifacts.size} 项（含更早历史）"
+                conversationArtifacts.isNotEmpty() -> "共 ${conversationArtifacts.size} 项产物"
+                else -> "查看更早历史中的会话产物"
+            },
             pluginActions = pluginTopBarSlots,
             onPluginAction = { slot -> triggerPluginUiSlot(slot) },
             onSwitchProviderModel = { showModelSheet = true },
@@ -3505,6 +4022,19 @@ fun ChatScreen(
             onOpenDirectory = cwd?.let { dir -> { onOpenDirectory(dir) } },
             onDelete = { deleting = true },
             onDismiss = { showInfo = false },
+        )
+    }
+
+    if (showSuperAgentBoard) {
+        SuperAgentBoardSheet(
+            app = app,
+            defaultCwd = cwd ?: settings.defaultCwd,
+            onOpenConversation = { targetKey ->
+                showSuperAgentBoard = false
+                onOpenConversation(targetKey)
+            },
+            onDismiss = { showSuperAgentBoard = false },
+            onOpenSettings = onOpenSuperAgentSettings,
         )
     }
 
@@ -3585,13 +4115,13 @@ fun ChatScreen(
         } else {
             "将重置本轮回复，并以${if (req.isRegenerate) "原消息" else "修改后的消息"}重新发送。"
         }
-        val fileHint = if (key.engine == EngineKind.CLAUDE && req.hasFileEdits && editRewindClaudeFiles) {
+        val fileHint = if (key.engine.isClaudeFamily && req.hasFileEdits && editRewindClaudeFiles) {
             "已勾选同时回滚工作区磁盘文件变更。"
         } else {
             "本地工作区文件不会被修改。"
         }
-        val imageHint = if (req.isRegenerate && req.target.imageCount > 0) {
-            "\n原消息附带 ${req.target.imageCount} 张图片，直接重发不会保留原图，如需附带请先编辑重选。"
+        val imageHint = if (req.isRegenerate && req.missingImageCount > 0) {
+            "\n原消息有 ${req.missingImageCount} 张图片未在本地缓存，直接重发将不包含缺失图片，如需补传请先编辑重选。"
         } else ""
         GaliaisAlertDialog(
             onDismissRequest = { pendingEditConfirm = null },
@@ -3599,7 +4129,7 @@ fun ChatScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(scopeHint + fileHint + imageHint, style = MaterialTheme.typography.bodyMedium, color = G.inkMuted)
-                    if (key.engine == EngineKind.CLAUDE && req.hasFileEdits) {
+                    if (key.engine.isClaudeFamily && req.hasFileEdits) {
                         Surface(
                             shape = D.shape(10.dp),
                             color = G.surfaceSubtle,
@@ -3619,13 +4149,13 @@ fun ChatScreen(
             },
             confirmButton = {
                 CompactActionButton(text = if (req.isRegenerate) "重新生成" else "确认重发", primary = true, onClick = {
-                    val rewind = key.engine == EngineKind.CLAUDE && req.hasFileEdits && editRewindClaudeFiles
+                    val rewind = key.engine.isClaudeFamily && req.hasFileEdits && editRewindClaudeFiles
                     executeEditAndResend(req, rewindFiles = rewind)
                 })
             },
             dismissButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (req.isRegenerate && req.target.imageCount > 0) {
+                    if (req.isRegenerate && req.missingImageCount > 0) {
                         CompactActionButton(text = "去编辑", ghost = true, onClick = {
                             pendingEditConfirm = null
                             beginEditMessage(req.target)
@@ -3638,21 +4168,141 @@ fun ChatScreen(
     }
 
     revertTarget?.let { target ->
-        GaliaisConfirmDialog(
+        val (_, _, targetHasFileEdits) = remember(target.id, state?.items) { computeEditImpact(target) }
+        val showRewindOpt = key.engine.isClaudeFamily && targetHasFileEdits
+        GaliaisAlertDialog(
+            onDismissRequest = { revertTarget = null },
             title = "回退到此轮前？",
-            message = "将移除此轮及之后的会话记录，并将这条消息的文字放回输入框。本地工作区文件不会还原。" +
-                if (target.imageCount > 0) "原消息图片需重新添加。" else "",
-            confirmText = "确认回退",
-            danger = false,
-            onConfirm = {
-                revertTarget = null
-                if (editingTarget?.id == target.id) cancelEditMode()
-                app.conversations.revertBeforeTurn(key, target.id, onMigrated = onReplaceConversation)
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "将移除此轮及之后的会话记录，并将这条消息的内容放回输入框。" +
+                            (if (showRewindOpt && revertRewindClaudeFiles) "已勾选同时恢复磁盘文件检查点。" else "本地工作区文件不会还原。") +
+                            if (target.imageCount > 0) "已缓存的原消息图片将一并恢复。" else "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = G.inkMuted,
+                    )
+                    if (showRewindOpt) {
+                        Surface(
+                            shape = D.shape(10.dp),
+                            color = G.surfaceSubtle,
+                            border = BorderStroke(0.75.dp, G.border),
+                        ) {
+                            Box(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                SettingsToggleRow(
+                                    title = "同时回滚磁盘文件改动",
+                                    subtitle = "基于 Claude 检查点恢复此轮之后修改的文件",
+                                    checked = revertRewindClaudeFiles,
+                                    onCheckedChange = { revertRewindClaudeFiles = it },
+                                )
+                            }
+                        }
+                    }
+                }
             },
-            onDismiss = { revertTarget = null },
+            confirmButton = {
+                CompactActionButton(text = "确认回退", primary = true, onClick = {
+                    val doRewind = showRewindOpt && revertRewindClaudeFiles
+                    revertTarget = null
+                    if (editingTarget?.id == target.id) cancelEditMode()
+                    anchorPendingArmed = false
+                    anchoredTurnId = null
+                    dynamicBottomSpacerPx = ChatAnchorSpacerMath.MIN_TAIL_SPACER_PX
+                    followLatest = true
+                    val currentDraftText = draftValue.text
+                    app.conversations.revertBeforeTurn(
+                        key = key,
+                        userMessageId = target.id,
+                        rewindClaudeFiles = doRewind,
+                        onMigrated = { nextKey -> handleConversationMigrated(nextKey, currentDraftText) },
+                    )
+                })
+            },
+            dismissButton = {
+                CompactActionButton(text = "取消", ghost = true, onClick = { revertTarget = null })
+            },
         )
     }
 
+    if (showReviewDialog) {
+        var reviewMode by remember { mutableStateOf("uncommitted") }
+        var reviewArg by remember { mutableStateOf("") }
+        GaliaisAlertDialog(
+            onDismissRequest = { showReviewDialog = false },
+            title = "代码审查",
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "uncommitted" to "未提交改动",
+                            "base" to "对比分支",
+                            "commit" to "指定提交",
+                            "custom" to "自定义要求",
+                        ).forEach { (id, label) ->
+                            SelectableChip(
+                                text = label,
+                                selected = reviewMode == id,
+                                onClick = { reviewMode = id },
+                            )
+                        }
+                    }
+                    if (reviewMode != "uncommitted") {
+                        GaliaisTextField(
+                            value = reviewArg,
+                            onValueChange = { reviewArg = it },
+                            placeholder = {
+                                Text(
+                                    when (reviewMode) {
+                                        "base" -> "输入基准分支名，如 main"
+                                        "commit" -> "输入提交 SHA，如 HEAD~1"
+                                        else -> "输入审查重点或说明"
+                                    },
+                                )
+                            },
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                CompactActionButton(
+                    text = "开始审查",
+                    primary = true,
+                    enabled = reviewMode == "uncommitted" || reviewArg.isNotBlank(),
+                    onClick = {
+                        val arg = reviewArg.trim()
+                        val instructions = when (reviewMode) {
+                            "base" -> "baseBranch:$arg"
+                            "commit" -> "commit:$arg"
+                            "custom" -> arg
+                            else -> null
+                        }
+                        showReviewDialog = false
+                        app.conversations.startReview(key, instructions)
+                    },
+                )
+            },
+            dismissButton = {
+                CompactActionButton(text = "取消", ghost = true, onClick = { showReviewDialog = false })
+            },
+        )
+    }
+
+    if (showCopyCrossEnv) {
+        state?.summary?.let { sum ->
+            SessionCopyDialog(
+                app = app,
+                source = sum,
+                onDismiss = { showCopyCrossEnv = false },
+                onCopied = { copiedKey ->
+                    showCopyCrossEnv = false
+                    onOpenConversation(copiedKey)
+                },
+            )
+        }
+    }
     if (renaming) {
         TextInputDialog("重命名会话", state?.summary?.title ?: "", onDismiss = { renaming = false }) {
             app.conversations.rename(key, it)
@@ -3824,6 +4474,24 @@ fun ChatScreen(
     pendingImagePreview?.let { image ->
         MessageImagePreview(image, onDismiss = { pendingImagePreview = null })
     }
+    annotatingAttachment?.let { target ->
+        ImageAnnotatorDialog(
+            attachment = target,
+            onSave = { updated ->
+                val idx = attachments.indexOfFirst { it.id == updated.id }
+                if (idx >= 0) attachments[idx] = updated
+                annotatingAttachment = null
+            },
+            onDismiss = { annotatingAttachment = null },
+        )
+    }
+    comparingAttachments?.let { (first, second) ->
+        ImageCompareDialog(
+            first = first,
+            second = second,
+            onDismiss = { comparingAttachments = null },
+        )
+    }
     if (showExpandedComposer && requests.isEmpty()) {
         val attachmentSummary = listOfNotNull(
             attachments.takeIf { it.isNotEmpty() }?.let { "已附带 ${it.size} 张图片" },
@@ -3922,6 +4590,11 @@ fun ChatScreen(
             app = app,
             key = key,
             initialAgentId = subagentInitialId,
+            onOpenConversation = { target ->
+                showSubagentsSheet = false
+                subagentInitialId = null
+                onOpenConversation(target)
+            },
             onDismiss = {
                 showSubagentsSheet = false
                 subagentInitialId = null
@@ -3978,17 +4651,22 @@ fun ChatScreen(
         val resolvedPluginId = studioPluginId?.takeIf {
             active.id.startsWith("hostpanel:$it:") || active.id.startsWith("hostcmd:$it:")
         }
-        ArtifactStudioSheet(
-            app = app,
-            artifacts = merged,
-            initialArtifactId = active.id,
-            cwd = cwd,
-            pluginId = resolvedPluginId,
-            onDismiss = {
-                studioArtifact = null
-                studioPluginId = null
-            },
-        )
+        CompositionLocalProvider(
+            LocalChatPromptSender provides { text -> if (text.isNotBlank()) app.conversations.send(key, text) },
+            LocalChatNotifier provides { msg -> if (msg.isNotBlank()) app.conversations.notify(msg) },
+        ) {
+            ArtifactStudioSheet(
+                app = app,
+                artifacts = merged,
+                initialArtifactId = active.id,
+                cwd = cwd,
+                pluginId = resolvedPluginId,
+                onDismiss = {
+                    studioArtifact = null
+                    studioPluginId = null
+                },
+            )
+        }
     }
 }
 
@@ -4001,7 +4679,12 @@ private fun attachmentSizeLabel(bytes: Int): String = when {
 }
 
 @Composable
-private fun PendingImageChip(attachment: ImageAttachment, onPreview: () -> Unit, onRemove: () -> Unit) {
+private fun PendingImageChip(
+    attachment: ImageAttachment,
+    onPreview: () -> Unit,
+    onAnnotate: (() -> Unit)? = null,
+    onRemove: () -> Unit,
+) {
     val dataUrl = remember(attachment.base64, attachment.mimeType) { attachment.dataUrl }
     var thumbnail by remember(dataUrl) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(dataUrl) {
@@ -4025,6 +4708,16 @@ private fun PendingImageChip(attachment: ImageAttachment, onPreview: () -> Unit,
                 Column(Modifier.widthIn(max = 128.dp)) {
                     Text(attachment.name, fontSize = 11.sp, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(attachmentSizeLabel(attachment.bytes), fontSize = 10.sp, color = G.inkMuted, maxLines = 1)
+                }
+            }
+            if (onAnnotate != null) {
+                Box(
+                    modifier = Modifier.size(26.dp).clip(CircleShape)
+                        .semantics { contentDescription = "标注图片" }
+                        .clickable(role = Role.Button, onClick = onAnnotate),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(GaliaisIcons.Edit, contentDescription = null, tint = G.accent, modifier = Modifier.size(12.dp))
                 }
             }
             Box(
@@ -4230,7 +4923,7 @@ private fun ModelSwitcherPopoverContent(
                 color = G.ink,
                 modifier = Modifier.weight(1f),
             )
-            val providerChipLabel = activeProvider?.name ?: when (engine.id) {
+            val providerChipLabel = activeProvider?.name ?: when (engine.baseEngineId) {
                 "codex" -> "OpenAI 官方"
                 "claude" -> "Anthropic 官方"
                 "antigravity" -> "Google 官方"
@@ -4399,7 +5092,7 @@ private fun formatCompactTokens(n: Long): String = when {
     else -> n.toString()
 }
 
-/** 顶部弹性下拉 / 加载历史指示胶囊：拉动阶段在 graphicsLayer 与 Canvas 中直读位移，零重组 120Hz 跟手。 */
+/** 顶部弹性下拉 / 加载历史指示胶囊：拉动与加载复用同一 Canvas 环，全链路仅在 graphicsLayer / draw 阶段读取位移，零重组 120Hz 跟手。 */
 @Composable
 private fun HistoryPullIndicator(
     pullOffsetProvider: () -> Float,
@@ -4409,37 +5102,38 @@ private fun HistoryPullIndicator(
     loading: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val visible by remember(pullOffsetProvider) {
+        derivedStateOf { pullOffsetProvider() > 1.5f }
+    }
+    if (!visible) return
     val accent = G.accent
     val track = G.border
     val borderColor by animateColorAsState(
         targetValue = if (armed && !loading) accent.copy(alpha = 0.55f) else G.border,
-        animationSpec = tween(150),
+        animationSpec = tween(140),
         label = "pullBorder",
     )
     val labelColor by animateColorAsState(
         targetValue = if (armed && !loading) accent else G.inkMuted,
-        animationSpec = tween(150),
+        animationSpec = tween(140),
         label = "pullLabel",
     )
-    val visible by remember {
-        derivedStateOf { pullOffsetProvider() > 1.5f }
-    }
-    if (!visible) return
+    val clockMs = rememberAmbientElapsedMsState(smoothMotion = true, active = loading)
     Surface(
         modifier = modifier.graphicsLayer {
             val px = pullOffsetProvider()
             val denom = (if (loading) holdPx else triggerPx).coerceAtLeast(1f)
             val progress = (px / denom).coerceIn(0f, 1f)
-            alpha = (px / (denom * 0.65f)).coerceIn(0f, 1f)
-            val s = 0.88f + 0.12f * progress
+            alpha = (px / (denom * 0.52f)).coerceIn(0f, 1f)
+            val s = 0.90f + 0.10f * progress
             scaleX = s
             scaleY = s
-            translationY = ((px - holdPx) * 0.35f).coerceIn(-12f, 10f)
+            translationY = ((px - size.height) * 0.5f).coerceAtLeast(-size.height * 0.35f)
         },
         shape = D.chipShape,
         color = G.surfaceElevated,
         border = BorderStroke(D.borderWidth, borderColor),
-        shadowElevation = 0.dp,
+        shadowElevation = 1.dp,
         tonalElevation = 0.dp,
     ) {
         Row(
@@ -4447,22 +5141,42 @@ private fun HistoryPullIndicator(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            if (loading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(13.dp),
-                    strokeWidth = 1.8.dp,
-                    color = accent,
+            Canvas(modifier = Modifier.size(14.dp)) {
+                val stroke = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round)
+                val pad = stroke.width / 2f
+                val arcSize = androidx.compose.ui.geometry.Size(size.width - stroke.width, size.height - stroke.width)
+                val topLeft = Offset(pad, pad)
+                drawArc(
+                    color = track.copy(alpha = 0.55f),
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = stroke,
                 )
-            } else {
-                Canvas(modifier = Modifier.size(13.dp)) {
-                    val progress = (pullOffsetProvider() / triggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                    val stroke = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round)
-                    drawCircle(color = track, style = stroke)
+                if (loading) {
+                    val now = clockMs.value
+                    val phase = AmbientAnimationClock.phaseOf(now, 880)
+                    val sweep = 100f + 56f * AmbientAnimationClock.breathOf(now, 1760)
                     drawArc(
                         color = accent,
-                        startAngle = -90f + 120f * progress,
-                        sweepAngle = (290f * progress).coerceAtLeast(24f),
+                        startAngle = -90f + phase * 360f,
+                        sweepAngle = sweep,
                         useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = stroke,
+                    )
+                } else {
+                    val progress = (pullOffsetProvider() / triggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    drawArc(
+                        color = accent.copy(alpha = 0.55f + 0.45f * progress),
+                        startAngle = -90f + 135f * progress,
+                        sweepAngle = (280f * progress).coerceAtLeast(24f),
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
                         style = stroke,
                     )
                 }
@@ -4664,6 +5378,90 @@ private class IndexedChatTimelineScope(
         if (key != null) repeat(count) { index -> itemOffsets[key(index)] = nextIndex + index }
         delegate.items(count, key, contentType, itemContent)
         nextIndex += count
+    }
+}
+
+private val CLAUDE_BACKGROUNDABLE_TOOLS = setOf("Agent", "Task", "Bash", "BashOutput", "Subagent")
+
+/** 仅在 Claude Code 运行中且当前轮次存在正在阻塞执行的 Bash / 子代理前景任务时才显示「转入后台 (Ctrl+B)」。 */
+internal fun hasBackgroundableClaudeForegroundTask(
+    items: List<TimelineItem>,
+    running: Boolean,
+): Boolean {
+    if (!running || items.isEmpty()) return false
+    for (idx in items.lastIndex downTo 0) {
+        when (val item = items[idx]) {
+            is TimelineItem.UserMessage -> break
+            is TimelineItem.CommandRun -> if (item.status == com.galiais.agent.engine.ItemStatus.RUNNING) return true
+            is TimelineItem.ToolCall -> if (item.status == com.galiais.agent.engine.ItemStatus.RUNNING &&
+                item.name in CLAUDE_BACKGROUNDABLE_TOOLS
+            ) return true
+            else -> Unit
+        }
+    }
+    return false
+}
+
+/** 输入框上方任务上下文快捷胶囊栏（活跃目标、队列、后台任务、预测提示词）。 */
+@Composable
+private fun ChatComposerShortcutStrip(
+    activeGoal: String?,
+    queueCount: Int,
+    activeClaudeBgCount: Int,
+    showClaudeBg: Boolean,
+    prediction: String?,
+    onOpenGoal: () -> Unit,
+    onOpenQueueTasks: () -> Unit,
+    onBackgroundClaudeTasks: () -> Unit,
+    onApplyPrediction: (String) -> Unit,
+) {
+    val hasGoal = !activeGoal.isNullOrBlank()
+    val hasPred = !prediction.isNullOrBlank()
+    if (!hasGoal && queueCount <= 0 && activeClaudeBgCount <= 0 && !showClaudeBg && !hasPred) {
+        return
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (hasGoal) {
+            CompactActionButton(text = "目标：${activeGoal.orEmpty().take(24)}", tonal = true, onClick = onOpenGoal)
+        }
+        if (queueCount > 0) {
+            TagPill(
+                text = "队列中 $queueCount 条",
+                fg = G.codex,
+                bg = G.surfaceSubtle,
+                onClick = onOpenQueueTasks,
+            )
+        }
+        if (activeClaudeBgCount > 0) {
+            TagPill(
+                text = "后台任务 $activeClaudeBgCount",
+                fg = G.claude,
+                bg = G.claudeTint,
+                onClick = onOpenQueueTasks,
+            )
+        }
+        if (showClaudeBg) {
+            TagPill(
+                text = "转入后台 (Ctrl+B)",
+                fg = G.claude,
+                bg = G.surfaceSubtle,
+                onClick = onBackgroundClaudeTasks,
+            )
+        }
+        if (hasPred) {
+            val predText = prediction.orEmpty()
+            CompactActionButton(
+                text = "建议：${predText.take(28)}",
+                onClick = { onApplyPrediction(predText) },
+            )
+        }
     }
 }
 

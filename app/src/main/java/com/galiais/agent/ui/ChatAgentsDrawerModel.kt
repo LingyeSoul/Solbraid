@@ -82,11 +82,18 @@ internal fun isNativeSubagentToolCall(item: TimelineItem.ToolCall): Boolean {
     if (lower.isEmpty()) return false
     if (lower in SOLBRAID_DELEGATE_TOOLS || lower.contains("delegate_to_")) return false
     if (lower in NON_EXEC_SUBAGENT_TOOLS) return false
+    if (lower == "swarm") {
+        val action = runCatching {
+            val raw = item.input.trim()
+            if (raw.startsWith("{")) JSONObject(raw).optString("action").trim().lowercase() else ""
+        }.getOrDefault("")
+        return action.isEmpty() || action == "add"
+    }
     return lower == "agent" ||
         lower == "task" ||
         lower == "invoke_subagent" ||
         lower == "spawn_agent" ||
-        lower == "swarm" ||
+        lower == "run_workflow" ||
         lower.contains("subagent") ||
         lower.contains("collab") ||
         clean.startsWith("子代理")

@@ -3,13 +3,20 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {execFile, execFileSync} from "node:child_process";
+import {execFile, execFileSync, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {fileURLToPath} from "node:url";
 
 const execFileAsync = promisify(execFile);
 import {PluginKernel, startPluginControlServer} from "../runtime/plugin-kernel.mjs";
 import {callHostControl} from "../runtime/solbraid-ctl-client.mjs";
+import {
+  buildSessionLink,
+  parseSessionRef,
+  extractSessionLinks,
+  listCrossEngineSessions,
+  readCrossEngineSession,
+} from "../runtime/history-search.mjs";
 import {createDelegateMcpHandler} from "../runtime/delegate-mcp.mjs";
 import {createPluginControlMcpHandler} from "../runtime/plugin-mcp.mjs";
 import {resolveExecutableInPath} from "../runtime/toolchain-hub.mjs";
@@ -613,8 +620,15 @@ async function testFullAuditP0Regressions() {
         );
         assert.equal(serverSawRequest, 0, "server MUST NOT receive HTTP request when TLS fingerprint mismatches");
 
-        const okBody = await new Promise((resolve, reject) => {
-          const req = https.request({hostname: "127.0.0.1", port: tlsPort, path: "/ping", method: "GET", agent: goodAgent}, res => {
+        const requestWithAgent = (agent, extraHeaders = {}) => new Promise((resolve, reject) => {
+          const req = https.request({
+            hostname: "127.0.0.1",
+            port: tlsPort,
+            path: "/ping",
+            method: "GET",
+            agent,
+            headers: extraHeaders,
+          }, res => {
             const chunks = [];
             res.on("data", c => chunks.push(c));
             res.on("end", () => resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))));
@@ -622,8 +636,13 @@ async function testFullAuditP0Regressions() {
           req.on("error", reject);
           req.end();
         });
-        assert.equal(okBody.ok, true);
-        assert.equal(serverSawRequest, 1);
+        const okBody1 = await requestWithAgent(goodAgent, {connection: "close"});
+        const okBody2 = await requestWithAgent(goodAgent, {connection: "close"});
+        const okBody3 = await requestWithAgent(goodAgent);
+        assert.equal(okBody1.ok, true);
+        assert.equal(okBody2.ok, true);
+        assert.equal(okBody3.ok, true);
+        assert.equal(serverSawRequest, 3, "PinnedTlsAgent must pass fingerprint pinning across repeated fresh TLS connections");
       } finally {
         badAgent.destroy();
         goodAgent.destroy();
@@ -752,12 +771,240 @@ async function testFullAuditP0Regressions() {
   }
 }
 
+async function testLargeSessionForkAndCrossSessionLinks() {
+  // 1. Session link parsing, extraction & traversal defense
+  const agyLink = buildSessionLink("antigravity", "683d13a7-04f6-4b05-ae95-921d661e9c46");
+  assert.equal(agyLink, "solbraid://session/antigravity/683d13a7-04f6-4b05-ae95-921d661e9c46");
+  assert.deepEqual(parseSessionRef(`(${agyLink})。`), {
+    engine: "antigravity",
+    sessionId: "683d13a7-04f6-4b05-ae95-921d661e9c46",
+    sessionLink: agyLink,
+    shortLink: "sb://s/agy/683d13a7",
+  });
+  assert.deepEqual(parseSessionRef("sb://s/agy/683d13a7"), {
+    engine: "antigravity",
+    sessionId: "683d13a7",
+    sessionLink: "solbraid://session/antigravity/683d13a7",
+    shortLink: "sb://s/agy/683d13a7",
+  });
+  assert.equal(parseSessionRef("solbraid://session/antigravity/../secret"), null);
+  assert.equal(parseSessionRef("sb://s/agy/../secret"), null);
+  const extracted = extractSessionLinks(`参考 ${agyLink} 与 sb://s/cx/codex-abc-123！`);
+  assert.equal(extracted.length, 2);
+  assert.equal(extracted[1].engine, "codex");
+  assert.equal(extracted[1].sessionId, "codex-abc-123");
+
+  // 2. Cross-engine list/read (Antigravity JSON + Codex JSONL + Claude JSONL) + real spawned agent-hub >10MB fork & chunked load
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-fork-link-"));
+  try {
+    const agyDir = path.join(tmpHome, ".galiais", "agent-sessions", "antigravity");
+    const codexDir = path.join(tmpHome, ".codex", "sessions", "2026", "12", "08");
+    const claudeDir = path.join(tmpHome, ".claude", "projects", "demo");
+    fs.mkdirSync(agyDir, {recursive: true});
+    fs.mkdirSync(codexDir, {recursive: true});
+    fs.mkdirSync(claudeDir, {recursive: true});
+
+    // Build a >10 MB Antigravity session (exceeds MAXIMUM_FRAME = 8 MiB - 1024)
+    const bigSessionId = "11111111-2222-3333-4444-555555555555";
+    const bigBlob = "X".repeat(120 * 1024);
+    const bigMessages = [
+      {id: "u1", role: "user", text: "第一条用户消息：排查构建问题", ts: 1000},
+      {id: "a1", role: "agent", text: "第一条助手回复：已完成初步分析", ts: 1001},
+    ];
+    for (let i = 0; i < 90; i++) {
+      bigMessages.push({id: `t-${i}`, role: "tool", kind: "read", name: `read_${i}`, result: bigBlob, status: "completed", ts: 1100 + i});
+    }
+    bigMessages.push({id: "err-1", role: "notice", text: "Error 400: simulated error notice", error: true, ts: 1999});
+    bigMessages.push({id: "u2", role: "user", text: "最终结论是什么？关键词 ALPHA_MARKER", ts: 2000});
+    bigMessages.push({id: "a2", role: "agent", text: "最终结论：已定位根因并修复 BETA_MARKER", ts: 2001});
+    const bigSessionPath = path.join(agyDir, `${bigSessionId}.json`);
+    fs.writeFileSync(bigSessionPath, JSON.stringify({
+      agentId: "antigravity",
+      driverName: "Antigravity",
+      id: bigSessionId,
+      remoteSessionId: null,
+      title: null,
+      preview: "最终结论：已定位根因",
+      cwd: tmpHome,
+      updatedAt: Date.now(),
+      model: "gemini-4-neon",
+      mode: "default",
+      messages: bigMessages,
+      firstPromptPreview: "第一条用户消息：排查构建问题",
+      archived: false,
+    }));
+    assert.ok(fs.statSync(bigSessionPath).size > 10 * 1024 * 1024, "test session must exceed 10MB");
+
+    // Codex JSONL with system wrappers that must be filtered out
+    const codexId = "01a253b3-2eef-7d83-83ec-d2139b1e4e0a";
+    fs.writeFileSync(path.join(codexDir, `rollout-2026-12-08T03-29-41-${codexId}.jsonl`), [
+      JSON.stringify({type: "session_meta", payload: {id: codexId, cwd: tmpHome}}),
+      JSON.stringify({type: "response_item", payload: {type: "message", role: "user", content: [{type: "input_text", text: "<environment_context><cwd>/tmp</cwd></environment_context>"}]}}),
+      JSON.stringify({type: "response_item", payload: {type: "message", role: "user", content: [{type: "input_text", text: "请审计 Codex 耗电问题"}]}}),
+      JSON.stringify({type: "response_item", payload: {type: "reasoning", summary: [{text: "内部思考摘要"}]}}),
+      JSON.stringify({type: "response_item", payload: {type: "message", role: "assistant", content: [{type: "output_text", text: "Codex 审计完成：发现 3 个 P0 问题"}]}}),
+    ].join("\n") + "\n");
+
+    // Claude JSONL
+    const claudeId = "claude-sess-777";
+    fs.writeFileSync(path.join(claudeDir, `${claudeId}.jsonl`), [
+      JSON.stringify({summary: "Claude 架构评审", cwd: tmpHome}),
+      JSON.stringify({type: "user", isMeta: true, message: {role: "user", content: "meta hidden"}}),
+      JSON.stringify({type: "user", message: {role: "user", content: [{type: "text", text: "帮我检查架构边界"}]}}),
+      JSON.stringify({type: "assistant", message: {role: "assistant", content: [{type: "tool_use", name: "Bash", input: {cmd: "ls"}}, {type: "text", text: "架构边界清晰无泄漏"}]}}),
+    ].join("\n") + "\n");
+
+    // Direct cross-engine list & read verification
+    const listed = await listCrossEngineSessions({home: tmpHome, limit: 20});
+    assert.equal(listed.ok, true);
+    assert.equal(listed.sessions.length, 3);
+    const agyRow = listed.sessions.find(s => s.sessionId === bigSessionId);
+    assert.equal(agyRow.title, "第一条用户消息：排查构建问题", "tail metadata scan must recover firstPromptPreview on >10MB JSON");
+
+    const codexRead = await readCrossEngineSession({home: tmpHome, ref: `solbraid://session/codex/${codexId}`});
+    const agyShortRead = await readCrossEngineSession({home: tmpHome, ref: "sb://s/agy/11111111"});
+    assert.equal(agyShortRead.ok, true, "short prefix link must resolve full UUID session");
+    assert.equal(agyShortRead.sessionId, bigSessionId);
+    assert.equal(agyShortRead.shortLink, "sb://s/agy/11111111");
+    assert.ok(agyShortRead.messages.some(m => m.role === "error" && m.text.includes("simulated error notice")), "error notice must be preserved in session read");
+    assert.equal(codexRead.ok, true);
+    assert.equal(codexRead.totalMessages, 2, "Codex system wrappers must be filtered out");
+    assert.equal(codexRead.messages[0].text, "请审计 Codex 耗电问题");
+    const codexWithThoughts = await readCrossEngineSession({home: tmpHome, ref: `solbraid://session/codex/${codexId}`, includeThoughts: true});
+    assert.equal(codexWithThoughts.totalMessages, 3);
+
+    const claudeRead = await readCrossEngineSession({home: tmpHome, ref: `solbraid://session/claude/${claudeId}`, includeTools: true});
+    assert.equal(claudeRead.ok, true);
+    assert.equal(claudeRead.title, "Claude 架构评审");
+    assert.ok(claudeRead.messages.some(m => m.role === "tool"));
+    assert.ok(claudeRead.transcript.includes("架构边界清晰无泄漏"));
+
+    // Spawn real agent-hub.mjs and verify >10MB sessions/fork + unpaginated sessions/load + solbraid session CLI under SOLBRAID_DELEGATE_DISABLED=1
+    const hubProc = spawn(process.execPath, [path.join(ROOT, "runtime", "agent-hub.mjs")], {
+      env: {...process.env, HOME: tmpHome},
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const pending = new Map();
+    let rpcSeq = 1;
+    let outBuf = "";
+    let hubStderr = "";
+    hubProc.stderr.setEncoding("utf8");
+    hubProc.stderr.on("data", d => { hubStderr += d; });
+    hubProc.stdout.setEncoding("utf8");
+    hubProc.stdout.on("data", chunk => {
+      outBuf += chunk;
+      let nl;
+      while ((nl = outBuf.indexOf("\n")) >= 0) {
+        const line = outBuf.slice(0, nl).trim();
+        outBuf = outBuf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id != null && pending.has(msg.id)) {
+          const {resolve, reject} = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+          else resolve({result: msg.result, rawBytes: Buffer.byteLength(line, "utf8")});
+        }
+      }
+    });
+    const hubCall = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = rpcSeq++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`hubCall ${method} timed out (stderr=${hubStderr.slice(-300)})`));
+      }, 25000);
+      pending.set(id, {
+        resolve: v => { clearTimeout(timer); resolve(v); },
+        reject: e => { clearTimeout(timer); reject(e); },
+      });
+      hubProc.stdin.write(JSON.stringify({jsonrpc: "2.0", id, method, params}) + "\n");
+    });
+
+    try {
+      await hubCall("initialize", {home: tmpHome});
+
+      // Fork the >10MB session — MUST NOT trigger "Agent Hub transport output limit exceeded"!
+      const forkResp = await hubCall("sessions/fork", {agentId: "antigravity", sessionId: bigSessionId});
+      assert.ok(forkResp.rawBytes < 64 * 1024, `sessions/fork frame must stay lightweight (<64KB), got ${forkResp.rawBytes}`);
+      assert.equal(forkResp.result.session.messages, undefined, "sessions/fork must omit messages array");
+      assert.equal(forkResp.result.session.messageCount, bigMessages.length);
+      assert.equal(forkResp.result.session.title, "第一条用户消息：排查构建问题（分支）", "forked Antigravity session must preserve clean branch title");
+      assert.equal(forkResp.result.session.parentSessionId, bigSessionId, "forked session must persist parentSessionId");
+      assert.equal(forkResp.result.session.parentKind, "fork", "forked session must persist parentKind=fork");
+      const forkedId = forkResp.result.session.id;
+      const forkedLink = forkResp.result.session.sessionLink;
+      assert.equal(forkedLink, buildSessionLink("antigravity", forkedId));
+      assert.ok(fs.existsSync(path.join(agyDir, `${forkedId}.json`)), "forked session file must be persisted on disk");
+
+      // Corrupt nativeTitle on a disk session must be sanitized in sessions/list (no internal bridge prefix / U+FFFD mojibake)
+      const dirtyId = "22222222-3333-4444-5555-666666666666";
+      fs.writeFileSync(path.join(agyDir, `${dirtyId}.json`), JSON.stringify({
+        agentId: "antigravity",
+        id: dirtyId,
+        title: null,
+        nativeTitle: "[以下为此会话此前的对话上下文，请自然承接继续回答，勿\uFFFD...",
+        firstPromptPreview: "干净的原始首条标题",
+        preview: "",
+        cwd: tmpHome,
+        updatedAt: Date.now(),
+        messages: [],
+        archived: false,
+      }));
+      const hubList = await hubCall("sessions/list", {agentId: "antigravity"});
+      const forkedListed = hubList.result.sessions.find(s => s.id === forkedId);
+      assert.equal(forkedListed.title, "第一条用户消息：排查构建问题（分支）");
+      assert.equal(forkedListed.parentSessionId, bigSessionId);
+      assert.equal(forkedListed.parentKind, "fork");
+      const dirtyListed = hubList.result.sessions.find(s => s.id === dirtyId);
+      assert.equal(dirtyListed.title, "干净的原始首条标题", "corrupted bridge/U+FFFD nativeTitle must be rejected");
+
+      // Unpaginated sessions/load on >10MB session MUST transparently chunk via historyResponse (no transport limit crash!)
+      const loadFirst = await hubCall("sessions/load", {agentId: "antigravity", sessionId: forkedId});
+      assert.ok(loadFirst.result.transfer, "unpaginated >10MB sessions/load must return chunked transfer envelope");
+      assert.ok(loadFirst.rawBytes < 2 * 1024 * 1024, "chunked load frame must stay well below 8MB MAXIMUM_FRAME");
+
+      // Read the forked >10MB session via real solbraid CLI even when SOLBRAID_DELEGATE_DISABLED=1
+      const cliPath = path.join(ROOT, "runtime", "solbraid-cli.mjs");
+      const cliEnv = {
+        ...process.env,
+        HOME: tmpHome,
+        SOLBRAID_PLUGIN_CTL_SOCKET: path.join(tmpHome, ".galiais", "run", "plugin-ctl.sock"),
+        SOLBRAID_PLUGIN_CTL_TOKEN_FILE: path.join(tmpHome, ".galiais", "run", "plugin-ctl.token"),
+        SOLBRAID_DELEGATE_DISABLED: "1",
+      };
+      const {stdout: listOut} = await execFileAsync(process.execPath, [cliPath, "session", "list", "--raw"], {env: cliEnv});
+      const listJson = JSON.parse(listOut);
+      assert.equal(listJson.ok, true);
+      assert.ok(listJson.sessions.some(s => s.sessionLink === forkedLink), "solbraid session list must expose forked sessionLink");
+
+      const {stdout: readOut} = await execFileAsync(
+        process.execPath,
+        [cliPath, "session", "read", forkedLink, "--tail", "2", "--query", "MARKER", "--raw"],
+        {env: cliEnv},
+      );
+      const readJson = JSON.parse(readOut);
+      assert.equal(readJson.ok, true);
+      assert.equal(readJson.sessionLink, forkedLink);
+      assert.equal(readJson.returnedCount, 2);
+      assert.ok(readJson.transcript.includes("BETA_MARKER"));
+    } finally {
+      hubProc.kill("SIGTERM");
+      await new Promise(r => setTimeout(r, 150));
+      if (!hubProc.killed) try { hubProc.kill("SIGKILL"); } catch {}
+    }
+  } finally {
+    fs.rmSync(tmpHome, {recursive: true, force: true});
+  }
+}
+
 async function main() {
   testPackagingAndShellWrappers();
   await testUnifiedControlBusCliAndInProcessHandlers();
   await testSixSystemWideRefactorings();
   await testNodeBrowserCdpPoolAndRichActions();
   await testFullAuditP0Regressions();
+  await testLargeSessionForkAndCrossSessionLinks();
   console.log("NATIVE_CTL_TESTS_PASSED");
 }
 

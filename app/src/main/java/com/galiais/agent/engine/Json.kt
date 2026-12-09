@@ -6,6 +6,13 @@ import org.json.JSONObject
 /** 读取可空字符串：缺失或 JSON null 都返回 null。 */
 fun JSONObject.str(key: String): String? = if (isNull(key)) null else optString(key).takeIf { has(key) }
 
+/** 读取清洗后的展示字符串：缺失、JSON null、空白以及字面量 "null" / "undefined" 统一返回 null。 */
+fun JSONObject.cleanStr(key: String): String? {
+    val raw = str(key)?.trim() ?: return null
+    if (raw.isEmpty()) return null
+    return if (raw.equals("null", ignoreCase = true) || raw.equals("undefined", ignoreCase = true)) null else raw
+}
+
 fun JSONObject.obj(key: String): JSONObject? = optJSONObject(key)
 
 fun JSONObject.arr(key: String): JSONArray = optJSONArray(key) ?: JSONArray()

@@ -15,6 +15,7 @@ enum class ArtifactKind(val wire: String, val label: String, val extension: Stri
     REACT("react", "React 组件", "jsx"),
     MARKDOWN("markdown", "文档报告", "md"),
     CSV("csv", "数据图表", "csv"),
+    SDUI("sdui", "原生交互组件", "json"),
     CODE("code", "代码产物", "txt");
 
     companion object {
@@ -24,6 +25,10 @@ enum class ArtifactKind(val wire: String, val label: String, val extension: Stri
             val l = (language ?: "").lowercase().trim()
             return when {
                 subtype == "vnd.ant.code" || subtype == "code" -> CODE
+                subtype in setOf("sdui", "solbraid-sdui", "solbraid-ui", "ui-json", "vnd.solbraid.sdui+json", "vnd.solbraid.sdui") ||
+                    subtype.endsWith(".sdui") ||
+                    subtype.contains("solbraid.sdui") ||
+                    l in setOf("sdui", "solbraid-sdui", "solbraid-ui", "ui-json") -> SDUI
                 subtype == "mermaid" || subtype == "x-mermaid" || subtype.endsWith(".mermaid") || l in setOf("mermaid", "mmd") -> MERMAID
                 subtype in setOf("chart", "echarts", "chartjs", "plot", "vega", "vega-lite") ||
                     subtype.endsWith(".chart") ||
@@ -304,11 +309,13 @@ private fun extractRawArtifactsForItem(item: TimelineItem): List<ChatArtifact> {
                                     "latex", "tex" -> ArtifactKind.LATEX
                                     "jsx", "tsx" -> if (code.length >= 60) ArtifactKind.REACT else null
                                     "csv", "tsv" -> if ('\n' in code) ArtifactKind.CSV else null
+                                    "sdui", "solbraid-sdui", "solbraid-ui", "ui-json" -> ArtifactKind.SDUI
                                     else -> null
                                 } ?: return@forEach
                                 val title = when (kind) {
                                     ArtifactKind.LATEX -> LATEX_TITLE_RE.find(code)?.groupValues?.get(1) ?: "LaTeX 排版 #${fenceIdx + 1}"
                                     ArtifactKind.HTML -> HTML_TITLE_RE.find(code)?.groupValues?.get(1) ?: "交互网页 #${fenceIdx + 1}"
+                                    ArtifactKind.SDUI -> runCatching { JSONObject(code).optString("title") }.getOrNull()?.takeIf { it.isNotBlank() } ?: "原生交互组件 #${fenceIdx + 1}"
                                     else -> "${kind.label} #${fenceIdx + 1}"
                                 }
                                 if (code.isNotBlank() || item.streaming) {
@@ -332,13 +339,20 @@ private fun extractRawArtifactsForItem(item: TimelineItem): List<ChatArtifact> {
         }
         is TimelineItem.ToolCall -> {
             val obj = runCatching { JSONObject(item.input) }.getOrNull()
+            val sduiNodes = obj?.optJSONArray("nodes")
             val code = obj?.optString("widget_code")?.ifBlank { null }
                 ?: obj?.optString("html")?.ifBlank { null }
                 ?: obj?.optString("content")?.ifBlank { null }
                 ?: obj?.optString("code")?.ifBlank { null }
+                ?: if (sduiNodes != null && sduiNodes.length() > 0) obj.toString() else null
             if (obj != null && !code.isNullOrBlank()) {
                 val title = obj.optString("title").ifBlank { "交互组件 ${item.name}" }
-                val kind = ArtifactKind.fromMimeOrLang(obj.optString("type"), if (code.trimStart().startsWith("<svg")) "svg" else "html")
+                val fallbackLang = when {
+                    sduiNodes != null && sduiNodes.length() > 0 -> "sdui"
+                    code.trimStart().startsWith("<svg") -> "svg"
+                    else -> "html"
+                }
+                val kind = ArtifactKind.fromMimeOrLang(obj.optString("type"), fallbackLang)
                 out += ChatArtifact(
                     id = "${item.id}:widget",
                     identifier = obj.optString("identifier").ifBlank { "widget-${item.id}" },
@@ -438,6 +452,14 @@ val visualArtifactTemplates: List<VisualArtifactTemplate> = listOf(
         subtitle = "梳理跨服务/客户端请求、鉴权与状态流转",
         kind = ArtifactKind.MERMAID,
         prompt = "请绘制以下交互流程的 Mermaid sequenceDiagram 时序图，标注关键请求参数、状态变更与异常分支：\n",
+    ),
+    VisualArtifactTemplate(
+        id = "sdui-interactive-panel",
+        category = "交互与界面",
+        title = "原生 Compose SDUI 交互仪表盘 / 向导",
+        subtitle = "零 WebView 原生控件：图表、表格、标签页、滑块、DAG 与表单回传",
+        kind = ArtifactKind.SDUI,
+        prompt = "请使用 ```sdui JSON 代码块生成一个原生交互面板（顶层包含 title、subtitle、nodes 数组；支持 metric/chart/table/tabs/accordion/stepper/timeline/dag/slider/select/checklist/toggle/input/tree/callout/button，按钮支持 type: set/prompt/submit/copy/notify 并可用 {{key}} 插值表单值），主题围绕：\n",
     ),
     VisualArtifactTemplate(
         id = "interactive-dashboard",

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -27,6 +28,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -403,6 +406,17 @@ fun RequestCard(
                     InlineDiffList(request.changes, inlineCompact = false)
                 }
                 is PendingRequest.ToolApproval -> {
+                    if (!request.mcpServerName.isNullOrBlank() || !request.matchedAskRule.isNullOrBlank()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            request.mcpServerName?.takeIf { it.isNotBlank() }?.let { srv ->
+                                val src = request.mcpServerSource?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                                TagPill("MCP · $srv$src", fg = G.accent, bg = G.accentContainer)
+                            }
+                            request.matchedAskRule?.takeIf { it.isNotBlank() }?.let { rule ->
+                                TagPill("命中规则：$rule", fg = G.warning, bg = G.warningTint)
+                            }
+                        }
+                    }
                     request.description?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = G.ink) }
                     request.blockedPath?.takeIf { it.isNotBlank() }?.let {
                         Text("涉及路径：$it", fontFamily = Mono, fontSize = 12.sp, color = G.warning)
@@ -511,7 +525,7 @@ fun RequestCard(
                     Markdown(request.task)
                     Text(
                         "由 ${request.target.label} 在独立子会话中执行（不限制总时长），结果回传给 ${request.engine.label}。" +
-                            if (request.target == EngineKind.CLAUDE) "允许即信任该工作目录，项目配置和钩子可能执行命令。" else "",
+                            if (request.target.isClaudeFamily) "允许即信任该工作目录，项目配置和钩子可能执行命令。" else "",
                         style = MaterialTheme.typography.bodySmall,
                         color = G.inkMuted,
                     )
@@ -561,23 +575,35 @@ internal data class ApprovalScopeOption(val label: String, val detail: String, v
 internal fun approvalScopeOptions(request: PendingRequest): List<ApprovalScopeOption> = buildList {
     when (request) {
         is PendingRequest.CommandApproval -> {
-            add(ApprovalScopeOption("本会话允许", "仅在当前会话内允许同类操作。", Decision.AllowForSession))
+            if (request.allowSessionGrant) {
+                add(ApprovalScopeOption("本会话允许", "仅在当前会话内允许同类操作。", Decision.AllowForSession))
+            }
             if (request.proposedExecPolicy.isNotEmpty()) {
                 val prefix = JSONArray(request.proposedExecPolicy).toString()
                 add(ApprovalScopeOption("保存命令规则", "以后允许匹配以下参数前缀的命令。\n$prefix",
                     Decision.AllowWithRule(execPolicy = request.proposedExecPolicy)))
             }
             if (request.allowNetworkAmendment && !request.networkHost.isNullOrBlank()) {
-                add(ApprovalScopeOption("保存网络规则", "以后允许访问此主机。\n${request.networkHost}",
+                add(ApprovalScopeOption("保存网络允许规则", "以后允许访问此主机。\n${request.networkHost}",
                     Decision.AllowWithRule(networkHost = request.networkHost, networkAction = "allow")))
+            }
+            if (!request.networkDenyHost.isNullOrBlank()) {
+                add(ApprovalScopeOption("保存网络拒绝规则", "以后拦截访问此主机。\n${request.networkDenyHost}",
+                    Decision.AllowWithRule(networkHost = request.networkDenyHost, networkAction = "deny")))
             }
         }
         is PendingRequest.FileApproval -> add(ApprovalScopeOption("本会话允许",
             listOfNotNull("仅在当前会话内允许同类文件操作。", request.grantRoot).joinToString("\n"), Decision.AllowForSession))
-        is PendingRequest.PermissionGrant -> add(ApprovalScopeOption("本会话允许",
-            "以下权限持续到当前会话结束。\n${request.permissions.toString(2)}", Decision.AllowForSession))
+        is PendingRequest.PermissionGrant -> {
+            add(ApprovalScopeOption("本会话允许",
+                "以下权限持续到当前会话结束。\n${request.permissions.toString(2)}", Decision.AllowForSession))
+            if (request.supportsStrictAutoReview) {
+                add(ApprovalScopeOption("允许并严格自动审校",
+                    "允许本轮权限并启用严格自动审校。", Decision.AllowStrictAutoReview))
+            }
+        }
         is PendingRequest.ToolApproval -> {
-            if (request.engine.id !in setOf("codex", "claude") && request.permissionOptions.isNotEmpty()) {
+            if (!request.engine.isCodexFamily && !request.engine.isClaudeFamily && request.permissionOptions.isNotEmpty()) {
                 request.permissionOptions.filter { it.kind == "allow_always" }.forEach { option ->
                     add(ApprovalScopeOption(option.name, "持续授权 · ${request.toolName}\n${option.name}",
                         Decision.Answers(mapOf("optionId" to listOf(option.id)))))
@@ -645,7 +671,7 @@ private fun DecisionButtonsRow(
                 SecondaryPillButton("拒绝", onClick = onOpenDeny, danger = true)
             }
             is PendingRequest.ToolApproval -> {
-                if (request.engine.id !in setOf("codex", "claude") && request.permissionOptions.isNotEmpty()) {
+                if (!request.engine.isCodexFamily && !request.engine.isClaudeFamily && request.permissionOptions.isNotEmpty()) {
                     request.permissionOptions.filter { it.kind == "allow_once" }.forEachIndexed { idx, option ->
                         val select = { onDecision(Decision.Answers(mapOf("optionId" to listOf(option.id)))) }
                         val lbl = if (dwellReady) option.name else "确认中…"
@@ -898,6 +924,8 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
     }
 
     val allAnswered = request.questions.all { !current[it.id].isNullOrEmpty() }
+    val answeredMap = current.filterValues { it.isNotEmpty() }
+    val skippedIds = request.questions.map { it.id }.filter { current[it].isNullOrEmpty() }.toSet()
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (multiStep && safeStep > 0) {
             SecondaryPillButton("上一题", enabled = enabled, onClick = { activeStep = safeStep - 1 })
@@ -908,7 +936,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                 PrimaryPillButton("提交全部（${request.questions.size}）", enabled = enabled, onClick = { onDecision(Decision.Answers(current)) })
                 SecondaryPillButton("下一题", enabled = enabled, onClick = { activeStep = safeStep + 1 })
             } else {
-                PrimaryPillButton("下一题", enabled = enabled && curAnswered, onClick = { activeStep = safeStep + 1 })
+                PrimaryPillButton("下一题", enabled = enabled && (curAnswered || request.allowPartialSkip), onClick = { activeStep = safeStep + 1 })
             }
         } else {
             PrimaryPillButton(
@@ -917,9 +945,19 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                 onClick = { onDecision(Decision.Answers(current)) },
             )
         }
+        if (request.allowPartialSkip && !allAnswered && answeredMap.isNotEmpty()) {
+            SecondaryPillButton(
+                text = "提交已答（${answeredMap.size}/${request.questions.size}）",
+                enabled = enabled,
+                onClick = { onDecision(Decision.SkipQuestions(values = answeredMap, skippedQuestions = skippedIds)) },
+            )
+        }
         SecondaryPillButton("跳过", enabled = enabled, onClick = {
-            if (request.isClaudeAskUserQuestion) onDecision(Decision.Deny("用户跳过选择", interrupt = false))
-            else onDecision(Decision.Answers(emptyMap()))
+            when {
+                request.allowPartialSkip -> onDecision(Decision.SkipQuestions(values = emptyMap(), skippedQuestions = request.questions.map { it.id }.toSet()))
+                request.isClaudeAskUserQuestion -> onDecision(Decision.Deny("用户跳过选择", interrupt = false))
+                else -> onDecision(Decision.Answers(emptyMap()))
+            }
         })
     }
 }
@@ -937,6 +975,7 @@ private fun ElicitationSchemaForm(request: PendingRequest.Elicitation, onDecisio
         submitLabel = "提交",
         cancelLabel = "拒绝",
         cancelDanger = true,
+        allowEnumWriteIn = true,
         onSubmit = { obj -> onDecision(Decision.FormSubmit(obj)) },
         onCancel = { onDecision(Decision.Deny("用户拒绝提供输入", interrupt = false)) },
     )
@@ -951,6 +990,7 @@ fun JsonSchemaForm(
     submitLabel: String = "保存",
     cancelLabel: String = "取消",
     cancelDanger: Boolean = false,
+    allowEnumWriteIn: Boolean = false,
     onSubmit: (JSONObject) -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -999,6 +1039,8 @@ fun JsonSchemaForm(
             }
         }
     }
+    val customEnumInputs = remember(formKey) { mutableStateMapOf<String, String>() }
+    val customEnumActive = remember(formKey) { mutableStateMapOf<String, Boolean>() }
 
     fields.forEach { field ->
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1084,6 +1126,35 @@ fun JsonSchemaForm(
                                 }
                             }
                         }
+                        if (allowEnumWriteIn) {
+                            val otherActive = customEnumActive[field.name] == true
+                            val otherText = customEnumInputs[field.name].orEmpty()
+                            val rowShape = D.shape(10.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(rowShape)
+                                    .background(if (otherActive) G.accentContainer.copy(alpha = 0.55f) else G.surfaceSubtle)
+                                    .border(1.dp, if (otherActive) G.accent else G.border, rowShape)
+                                    .clickable { customEnumActive[field.name] = !otherActive }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                GaliaisCheckbox(otherActive)
+                                Text("其他自定义输入", style = MaterialTheme.typography.labelLarge, color = if (otherActive) G.accent else G.ink)
+                            }
+                            if (otherActive) {
+                                GaliaisTextField(
+                                    value = otherText,
+                                    onValueChange = { customEnumInputs[field.name] = it },
+                                    placeholder = { Text("输入自定义选项…") },
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
                     }
                 }
                 "enum" -> {
@@ -1106,7 +1177,7 @@ fun JsonSchemaForm(
                                 val rawLabel = field.enumNames.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: value
                                 val (displayLabel, isRecommended) = parseRecommendedLabel(rawLabel)
                                 val optDesc = field.enumDescriptions.getOrNull(idx)?.takeIf { it.isNotBlank() }
-                                val picked = selected == value
+                                val picked = selected == value && customEnumActive[field.name] != true
                                 val rowShape = D.shape(10.dp)
                                 Row(
                                     modifier = Modifier
@@ -1114,7 +1185,10 @@ fun JsonSchemaForm(
                                         .clip(rowShape)
                                         .background(if (picked) G.accentContainer.copy(alpha = 0.55f) else G.surfaceSubtle)
                                         .border(1.dp, if (picked) G.accent else G.border, rowShape)
-                                        .clickable { textValues[field.name] = value }
+                                        .clickable {
+                                            customEnumActive[field.name] = false
+                                            textValues[field.name] = value
+                                        }
                                         .padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.Top,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1139,59 +1213,251 @@ fun JsonSchemaForm(
                                 }
                             }
                         }
+                        if (allowEnumWriteIn) {
+                            val otherActive = customEnumActive[field.name] == true
+                            val otherText = customEnumInputs[field.name].orEmpty()
+                            val rowShape = D.shape(10.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(rowShape)
+                                    .background(if (otherActive) G.accentContainer.copy(alpha = 0.55f) else G.surfaceSubtle)
+                                    .border(1.dp, if (otherActive) G.accent else G.border, rowShape)
+                                    .clickable {
+                                        customEnumActive[field.name] = true
+                                        textValues[field.name] = otherText
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                GaliaisRadio(otherActive)
+                                Text("其他自定义输入", style = MaterialTheme.typography.labelLarge, color = if (otherActive) G.accent else G.ink)
+                            }
+                            if (otherActive) {
+                                GaliaisTextField(
+                                    value = otherText,
+                                    onValueChange = { v ->
+                                        customEnumInputs[field.name] = v
+                                        textValues[field.name] = v
+                                    },
+                                    placeholder = { Text("输入自定义回答…") },
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
                     } else {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             field.enumValues.forEachIndexed { idx, value ->
                                 val rawLabel = field.enumNames.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: value
                                 val (displayLabel, _) = parseRecommendedLabel(rawLabel)
-                                val picked = selected == value
+                                val picked = selected == value && customEnumActive[field.name] != true
                                 SelectableChip(
                                     text = displayLabel,
                                     selected = picked,
-                                    onClick = { textValues[field.name] = value },
+                                    onClick = {
+                                        customEnumActive[field.name] = false
+                                        textValues[field.name] = value
+                                    },
                                 )
                             }
+                            if (allowEnumWriteIn) {
+                                val otherActive = customEnumActive[field.name] == true
+                                SelectableChip(
+                                    text = "其他",
+                                    selected = otherActive,
+                                    onClick = {
+                                        customEnumActive[field.name] = true
+                                        textValues[field.name] = customEnumInputs[field.name].orEmpty()
+                                    },
+                                )
+                            }
+                        }
+                        if (allowEnumWriteIn && customEnumActive[field.name] == true) {
+                            GaliaisTextField(
+                                value = customEnumInputs[field.name].orEmpty(),
+                                onValueChange = { v ->
+                                    customEnumInputs[field.name] = v
+                                    textValues[field.name] = v
+                                },
+                                placeholder = { Text("输入自定义回答…") },
+                                shape = D.fieldShape,
+                                colors = galiaisTextFieldColors(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     }
                 }
                 "string_array" -> {
-                    GaliaisTextField(
-                        value = textValues[field.name] ?: field.defaultMultiValues.joinToString("\n"),
-                        onValueChange = { textValues[field.name] = it },
-                        label = { Text(field.title + if (field.required) " *（每行或逗号分隔）" else "（每行或逗号分隔）") },
-                        supportingText = if (field.description.isNotBlank()) ({ Text(field.description) }) else null,
-                        shape = D.fieldShape,
-                        colors = galiaisTextFieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    val rawStr = textValues[field.name] ?: field.defaultMultiValues.joinToString("\n")
+                    var reorderMode by remember(formKey, field.name) {
+                        mutableStateOf(field.format.equals("reorder", ignoreCase = true) || field.format.equals("list", ignoreCase = true))
+                    }
+                    var newItemDraft by remember(formKey, field.name) { mutableStateOf("") }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(field.title + if (field.required) " *" else "", style = MaterialTheme.typography.labelMedium, color = G.ink, modifier = Modifier.weight(1f))
+                        CompactActionButton(if (reorderMode) "文本模式" else "排序模式", onClick = { reorderMode = !reorderMode })
+                    }
+                    if (reorderMode) {
+                        val itemsList = rawStr.split('\n', ',', '，').map { it.trim() }.filter { it.isNotEmpty() }
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            itemsList.forEachIndexed { idx, entry ->
+                                Row(
+                                    Modifier.fillMaxWidth().clip(D.shape(8.dp)).background(G.surfaceSubtle).padding(horizontal = 9.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text("${idx + 1}.", fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted)
+                                    Text(entry, style = MaterialTheme.typography.bodySmall, color = G.ink, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (idx > 0) {
+                                        CompactActionButton("↑", onClick = {
+                                            val m = itemsList.toMutableList()
+                                            val tmp = m[idx - 1]; m[idx - 1] = m[idx]; m[idx] = tmp
+                                            textValues[field.name] = m.joinToString("\n")
+                                        })
+                                    }
+                                    if (idx < itemsList.lastIndex) {
+                                        CompactActionButton("↓", onClick = {
+                                            val m = itemsList.toMutableList()
+                                            val tmp = m[idx + 1]; m[idx + 1] = m[idx]; m[idx] = tmp
+                                            textValues[field.name] = m.joinToString("\n")
+                                        })
+                                    }
+                                    CompactActionButton("×", onClick = {
+                                        textValues[field.name] = itemsList.filterIndexed { i, _ -> i != idx }.joinToString("\n")
+                                    })
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                GaliaisTextField(
+                                    value = newItemDraft,
+                                    onValueChange = { newItemDraft = it },
+                                    placeholder = { Text("添加新项…") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                SecondaryPillButton("添加", enabled = newItemDraft.isNotBlank(), onClick = {
+                                    textValues[field.name] = (itemsList + newItemDraft.trim()).joinToString("\n")
+                                    newItemDraft = ""
+                                })
+                            }
+                        }
+                    } else {
+                        GaliaisTextField(
+                            value = rawStr,
+                            onValueChange = { textValues[field.name] = it },
+                            label = { Text(field.title + if (field.required) " *（每行或逗号分隔）" else "（每行或逗号分隔）") },
+                            supportingText = if (field.description.isNotBlank()) ({ Text(field.description) }) else null,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
                 else -> {
                     val isNumeric = field.type == "number" || field.type == "integer"
-                    val isSecret = field.format.equals("password", ignoreCase = true) ||
+                    val fmt = field.format?.lowercase().orEmpty()
+                    val isSlider = isNumeric && ((field.minimum != null && field.maximum != null) || fmt == "slider" || fmt == "range")
+                    val isColor = fmt == "color"
+                    val isDateLike = fmt in setOf("date", "date-time", "time")
+                    val isPathLike = fmt in setOf("file", "file_path", "path", "directory", "dir_path")
+                    val isSecret = fmt == "password" ||
                         field.name.contains("secret", ignoreCase = true) ||
                         field.name.contains("token", ignoreCase = true) ||
                         field.name.contains("password", ignoreCase = true)
-                    GaliaisTextField(
-                        value = textValues[field.name] ?: "",
-                        onValueChange = { textValues[field.name] = it },
-                        label = { Text(field.title + if (field.required) " *" else "") },
-                        supportingText = if (field.description.isNotBlank()) ({ Text(field.description) }) else null,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = when {
-                                field.type == "integer" -> KeyboardType.Number
-                                field.type == "number" -> KeyboardType.Decimal
-                                field.format.equals("email", ignoreCase = true) -> KeyboardType.Email
-                                field.format.equals("uri", ignoreCase = true) -> KeyboardType.Uri
-                                isSecret -> KeyboardType.Password
-                                else -> KeyboardType.Text
+                    if (isSlider) {
+                        val minV = (field.minimum ?: 0.0).toFloat()
+                        val maxV = (field.maximum ?: 100.0).toFloat().coerceAtLeast(minV + 0.01f)
+                        val stepV = (field.step ?: if (field.type == "integer") 1.0 else 0.0).toFloat()
+                        val curV = textValues[field.name]?.toFloatOrNull()?.coerceIn(minV, maxV) ?: ((minV + maxV) / 2f)
+                        val stepsCount = if (stepV > 0f && (maxV - minV) / stepV <= 100f) (((maxV - minV) / stepV).toInt() - 1).coerceAtLeast(0) else 0
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(field.title + if (field.required) " *" else "", style = MaterialTheme.typography.labelMedium, color = G.ink, modifier = Modifier.weight(1f))
+                            TagPill(
+                                if (field.type == "integer") curV.toInt().toString() else formatChartCompactValue(curV.toDouble()),
+                                fg = G.accent,
+                                bg = G.accentContainer,
+                            )
+                        }
+                        if (field.description.isNotBlank()) {
+                            Text(field.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                        }
+                        Slider(
+                            value = curV,
+                            onValueChange = { v ->
+                                val snapped = if (stepV > 0f) (((v - minV) / stepV).toInt() * stepV + minV).coerceIn(minV, maxV) else v
+                                textValues[field.name] = if (field.type == "integer") snapped.toInt().toString() else String.format(java.util.Locale.ROOT, "%.2f", snapped).trimEnd('0').trimEnd('.')
                             },
-                        ),
-                        visualTransformation = if (isSecret) PasswordVisualTransformation() else VisualTransformation.None,
-                        singleLine = isNumeric || isSecret,
-                        shape = D.fieldShape,
-                        colors = galiaisTextFieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                            valueRange = minV..maxV,
+                            steps = stepsCount,
+                            colors = SliderDefaults.colors(thumbColor = G.accent, activeTrackColor = G.accent, inactiveTrackColor = G.surfaceSubtle),
+                        )
+                    } else {
+                        if (isColor) {
+                            val swatches = listOf("#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#EC4899", "#06B6D4", "#111827")
+                            val curHex = textValues[field.name].orEmpty()
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                swatches.forEach { hex ->
+                                    val c = parseSduiHexColor(hex) ?: G.accent
+                                    val sel = curHex.equals(hex, ignoreCase = true)
+                                    Box(
+                                        Modifier
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(c)
+                                            .border(if (sel) 2.5.dp else 1.dp, if (sel) G.ink else G.border, CircleShape)
+                                            .clickable { textValues[field.name] = hex },
+                                    )
+                                }
+                            }
+                        } else if (isDateLike) {
+                            val now = System.currentTimeMillis()
+                            val pattern = when (fmt) {
+                                "time" -> "HH:mm"
+                                "date-time" -> "yyyy-MM-dd'T'HH:mm"
+                                else -> "yyyy-MM-dd"
+                            }
+                            val df = java.text.SimpleDateFormat(pattern, java.util.Locale.ROOT)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("今天/现在" to 0L, "明天" to 86_400_000L, "7天后" to 7 * 86_400_000L).forEach { (lbl, delta) ->
+                                    val formatted = df.format(java.util.Date(now + delta))
+                                    SelectableChip(text = lbl, selected = textValues[field.name] == formatted, onClick = { textValues[field.name] = formatted })
+                                }
+                            }
+                        } else if (isPathLike) {
+                            val cwdHint = LocalImageDirectory.current
+                            if (cwdHint.isNotBlank()) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SelectableChip(text = "填入工作目录", selected = textValues[field.name] == cwdHint, onClick = { textValues[field.name] = cwdHint })
+                                }
+                            }
+                        }
+                        GaliaisTextField(
+                            value = textValues[field.name] ?: "",
+                            onValueChange = { textValues[field.name] = it },
+                            label = { Text(field.title + if (field.required) " *" else "") },
+                            supportingText = if (field.description.isNotBlank()) ({ Text(field.description) }) else null,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = when {
+                                    field.type == "integer" -> KeyboardType.Number
+                                    field.type == "number" -> KeyboardType.Decimal
+                                    fmt == "email" -> KeyboardType.Email
+                                    fmt == "uri" -> KeyboardType.Uri
+                                    isSecret -> KeyboardType.Password
+                                    else -> KeyboardType.Text
+                                },
+                            ),
+                            visualTransformation = if (isSecret) PasswordVisualTransformation() else VisualTransformation.None,
+                            singleLine = isNumeric || isSecret,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
         }
@@ -1200,7 +1466,11 @@ fun JsonSchemaForm(
     val valid = fields.all { field ->
         when (field.type) {
             "boolean" -> true
-            "multi_enum" -> !field.required || !multiValues[field.name].isNullOrEmpty()
+            "multi_enum" -> {
+                val base = multiValues[field.name].orEmpty()
+                val extra = if (allowEnumWriteIn && customEnumActive[field.name] == true) customEnumInputs[field.name]?.trim().orEmpty() else ""
+                !field.required || base.isNotEmpty() || extra.isNotEmpty()
+            }
             "string_array" -> !field.required || textValues[field.name].orEmpty().split('\n', ',', '，').any { it.isNotBlank() }
             "integer" -> {
                 val raw = textValues[field.name]?.trim().orEmpty()
@@ -1223,7 +1493,13 @@ fun JsonSchemaForm(
                 fields.forEach { field ->
                     when (field.type) {
                         "boolean" -> obj.put(field.name, boolValues[field.name] == true)
-                        "multi_enum" -> obj.put(field.name, JSONArray(multiValues[field.name].orEmpty()))
+                        "multi_enum" -> {
+                            val list = multiValues[field.name].orEmpty().toMutableList()
+                            if (allowEnumWriteIn && customEnumActive[field.name] == true) {
+                                customEnumInputs[field.name]?.trim()?.takeIf { it.isNotEmpty() && it !in list }?.let(list::add)
+                            }
+                            obj.put(field.name, JSONArray(list))
+                        }
                         "string_array" -> {
                             val list = textValues[field.name].orEmpty().split('\n', ',', '，').map { it.trim() }.filter { it.isNotEmpty() }
                             if (list.isNotEmpty() || field.required) obj.put(field.name, JSONArray(list))

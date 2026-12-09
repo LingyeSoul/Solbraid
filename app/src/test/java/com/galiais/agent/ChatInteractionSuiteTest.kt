@@ -219,6 +219,45 @@ class ChatInteractionSuiteTest {
     }
 
     @Test
+    fun `groupIntoTurnBlocks keeps mid-turn and in-progress form receipts in chronological trace position`() {
+        val items = listOf(
+            TimelineItem.UserMessage("u1", "开发 ComfyUI Android 客户端"),
+            TimelineItem.Reasoning("r1", "分析需求"),
+            TimelineItem.InteractionReceipt("rc-form", "elicitation", "已提交补充信息", listOf("架构方案" to "1", "界面布局" to "1")),
+            TimelineItem.Reasoning("r2", "开始编写界面"),
+            TimelineItem.FileEdit("fe1", listOf(com.galiais.agent.engine.FileDiff("StudioScreen.kt", "update", "+code")), ItemStatus.COMPLETED),
+            TimelineItem.CommandRun("cmd1", "./gradlew assembleDebug", null, "", null, ItemStatus.RUNNING),
+        )
+        // 运行中：表单回执必须留在 traceItems 原位置（r1 之后、r2/fe1/cmd1 之前），不得浮到底部 receipts
+        val runningBlocks = groupIntoTurnBlocks(items, emptyMap(), running = true)
+        assertEquals(1, runningBlocks.size)
+        assertTrue(runningBlocks[0].receipts.isEmpty())
+        assertEquals(
+            listOf("r1", "rc-form", "r2", "fe1", "cmd1"),
+            runningBlocks[0].traceItems.map { it.id },
+        )
+
+        // 即使尚未产生后续步骤，运行中刚提交的表单回执也保持在 traceItems 内避免跳动
+        val justSubmitted = groupIntoTurnBlocks(items.take(3), emptyMap(), running = true)
+        assertTrue(justSubmitted[0].receipts.isEmpty())
+        assertEquals(listOf("r1", "rc-form"), justSubmitted[0].traceItems.map { it.id })
+
+        // 轮次结束后，因表单回执后仍有工具与文件修改，展开执行记录时仍严格保持在原始时间顺序位
+        val completedItems = items.dropLast(1) + listOf(
+            TimelineItem.CommandRun("cmd1", "./gradlew assembleDebug", null, "OK", 0, ItemStatus.COMPLETED),
+            TimelineItem.AgentMessage("a-final", "构建完成"),
+        )
+        val finishedBlocks = groupIntoTurnBlocks(completedItems, emptyMap(), running = false)
+        assertEquals(1, finishedBlocks.size)
+        assertTrue(finishedBlocks[0].receipts.isEmpty())
+        assertEquals(
+            listOf("r1", "rc-form", "r2", "fe1", "cmd1"),
+            finishedBlocks[0].traceItems.map { it.id },
+        )
+        assertEquals("a-final", finishedBlocks[0].finalMessage?.id)
+    }
+
+    @Test
     fun `all built-in agents advertise revert capability for edit-and-resend`() {
         assertTrue(AgentCatalog.capabilitiesOf(EngineKind.CODEX).revert)
         assertTrue(AgentCatalog.capabilitiesOf(EngineKind.CLAUDE).revert)

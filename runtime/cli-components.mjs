@@ -8,6 +8,7 @@ import {Readable, Transform} from "node:stream";
 import {gunzipSync} from "node:zlib";
 import {pathToFileURL} from "node:url";
 import {downloadEnvironment, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
+import {downloadFileResumable, formatDownloadError, measureCachedBytes} from "./resumable-download.mjs";
 
 const CURL_CANDIDATES = [
   "/opt/galiais-codex/usr/lib/chatgpt/resources/curl",
@@ -198,19 +199,25 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     return {...original, ...downloadEnvironment(getNetwork(), original)};
   }
   function curlArgs() { return ["--fail", "--silent", "--show-error", "--location", "--connect-timeout", "15", ...(getNetwork().preferIpv4 ? ["--ipv4"] : [])]; }
-  async function textAt(url) {
+  async function textAt(url, extraHeaders = []) {
     if (!url.startsWith("https://")) throw new Error("更新元数据必须使用 HTTPS");
     const curlBin = await resolveToolBinary(CURL_CANDIDATES);
     if (curlBin) {
-      return (await run(curlBin, [...curlArgs(), "--proto", "=https", "--proto-redir", "=https", "--max-time", "25", "--max-filesize", "4194304", url], {env: environment()})).stdout.trim();
+      const hdrArgs = extraHeaders.flatMap(h => ["-H", h]);
+      return (await run(curlBin, [...curlArgs(), ...hdrArgs, "--proto", "=https", "--proto-redir", "=https", "--max-time", "25", "--max-filesize", "4194304", url], {env: environment()})).stdout.trim();
     }
-    const resp = await fetch(url, {headers: {"User-Agent": "Solbraid-CLI-Updater/1.0"}, signal: AbortSignal.timeout(25_000)});
+    const headers = {"User-Agent": "Solbraid-CLI-Updater/1.0"};
+    for (const h of extraHeaders) {
+      const idx = h.indexOf(":");
+      if (idx > 0) headers[h.slice(0, idx).trim()] = h.slice(idx + 1).trim();
+    }
+    const resp = await fetch(url, {headers, signal: AbortSignal.timeout(25_000)});
     if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
     const body = await resp.text();
     if (Buffer.byteLength(body, "utf8") > 4 * 1024 * 1024) throw new Error("更新元数据超过大小上限");
     return body.trim();
   }
-  async function jsonAt(url) { return JSON.parse(await textAt(url)); }
+  async function jsonAt(url, extraHeaders = []) { return JSON.parse(await textAt(url, extraHeaders)); }
   function initialize() {
     if (!initialization) initialization = boot.then(async running => {
       for (const id of IDS) {
@@ -258,20 +265,95 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       return {id, version, files, sourceUrl: release.html_url};
     }
     if (id === "claude") {
-      const version = await textAt(CLAUDE_DOWNLOADS + "/latest");
-      if (!VERSION.test(version)) throw new Error("Claude 发布版本无效");
-      const manifest = await jsonAt(CLAUDE_DOWNLOADS + "/" + version + "/manifest.json");
       const platform = arm ? "linux-arm64" : "linux-x64";
-      const binary = manifest.platforms?.[platform];
-      if (manifest.version !== version || !/^[a-f0-9]{64}$/.test(binary?.checksum || "") || binary.binary !== "claude") throw new Error("Claude 发布缺少当前架构的校验信息");
-      const sdk = await jsonAt("https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/latest");
-      if (sdk.claudeCodeVersion !== version || !VERSION.test(sdk.version) || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(sdk.dist?.integrity || "") ||
-          !sdk.dist.tarball?.startsWith("https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/")) throw new Error("官方 CLI 与 SDK 尚无匹配版本，请稍后检查");
-      return {id, version, sdkVersion: sdk.version, sourceUrl: "https://code.claude.com/docs/en/setup",
+      const SDK_BASE = "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk";
+      const isValidSdk = pkg => Boolean(
+        pkg && typeof pkg === "object" &&
+        VERSION.test(pkg.version || "") &&
+        VERSION.test(pkg.claudeCodeVersion || "") &&
+        /^sha512-[A-Za-z0-9+/]{86}==$/.test(pkg.dist?.integrity || "") &&
+        pkg.dist?.tarball?.startsWith(SDK_BASE + "/"),
+      );
+      const loadCliBinary = async ver => {
+        const m = await jsonAt(CLAUDE_DOWNLOADS + "/" + ver + "/manifest.json");
+        const b = m?.platforms?.[platform];
+        if (m?.version !== ver || !/^[a-f0-9]{64}$/.test(b?.checksum || "") || b?.binary !== "claude") return null;
+        return b;
+      };
+      const cliLatest = await textAt(CLAUDE_DOWNLOADS + "/latest");
+      if (!VERSION.test(cliLatest)) throw new Error("Claude 发布版本无效");
+      const fetchedSdks = [];
+      const seenSdkVersions = new Set();
+      const probeSdk = async ref => {
+        const pkg = await jsonAt(`${SDK_BASE}/${encodeURIComponent(ref)}`).catch(() => null);
+        if (isValidSdk(pkg) && !seenSdkVersions.has(pkg.version)) {
+          seenSdkVersions.add(pkg.version);
+          fetchedSdks.push(pkg);
+        }
+        return isValidSdk(pkg) ? pkg : null;
+      };
+      // 1. 优先检查 npm latest 与 next（Anthropic 常先将匹配新 CLI 的 SDK 发至 next tag）
+      let matchedSdk = await probeSdk("latest");
+      if (matchedSdk?.claudeCodeVersion !== cliLatest) {
+        const nextSdk = await probeSdk("next");
+        if (nextSdk?.claudeCodeVersion === cliLatest) matchedSdk = nextSdk;
+        else matchedSdk = null;
+      }
+      // 2. 若 latest 与 next 均未命中，则查精简包索引中最新若干版本的完整元数据
+      if (!matchedSdk) {
+        const index = await jsonAt(SDK_BASE, ["Accept: application/vnd.npm.install-v1+json"]).catch(() => null);
+        const recentVersions = Object.keys(index?.versions || {})
+          .filter(v => VERSION.test(v) && !v.includes("-") && !seenSdkVersions.has(v))
+          .sort((a, b) => compareCliVersions(b, a))
+          .slice(0, 4);
+        for (const ver of recentVersions) {
+          const pkg = await probeSdk(ver);
+          if (pkg?.claudeCodeVersion === cliLatest) {
+            matchedSdk = pkg;
+            break;
+          }
+        }
+      }
+      // 3. 优先采用与最新 CLI 精确匹配的组合；若官方 CLI 抢先发布而 SDK 尚未跟进，则自动回退到最新已匹配且带有效校验的 (CLI, SDK) 对
+      let resolvedVersion = null;
+      let resolvedBinary = null;
+      let resolvedSdk = null;
+      if (matchedSdk) {
+        const bin = await loadCliBinary(cliLatest);
+        if (!bin) throw new Error("Claude 发布缺少当前架构的校验信息");
+        resolvedVersion = cliLatest;
+        resolvedBinary = bin;
+        resolvedSdk = matchedSdk;
+      } else {
+        const fallbackCandidates = fetchedSdks
+          .filter(pkg => compareCliVersions(pkg.claudeCodeVersion, cliLatest) <= 0)
+          .sort((a, b) => compareCliVersions(b.claudeCodeVersion, a.claudeCodeVersion) || compareCliVersions(b.version, a.version));
+        const triedCli = new Set();
+        for (const cand of fallbackCandidates) {
+          if (triedCli.has(cand.claudeCodeVersion)) continue;
+          triedCli.add(cand.claudeCodeVersion);
+          const bin = await loadCliBinary(cand.claudeCodeVersion).catch(() => null);
+          if (bin) {
+            resolvedVersion = cand.claudeCodeVersion;
+            resolvedBinary = bin;
+            resolvedSdk = cand;
+            break;
+          }
+        }
+      }
+      if (!resolvedVersion || !resolvedBinary || !resolvedSdk) {
+        throw new Error("官方 CLI 与 SDK 尚无匹配版本，请稍后检查");
+      }
+      return {
+        id,
+        version: resolvedVersion,
+        sdkVersion: resolvedSdk.version,
+        sourceUrl: "https://code.claude.com/docs/en/setup",
         files: [
-          {name: "claude", url: CLAUDE_DOWNLOADS + "/" + version + "/" + platform + "/claude", digest: binary.checksum, algorithm: "sha256", size: binary.size},
-          {name: "sdk", url: sdk.dist.tarball, digest: sdk.dist.integrity.slice(7), algorithm: "sha512", encoding: "base64", sdk: true},
-        ]};
+          {name: "claude", url: CLAUDE_DOWNLOADS + "/" + resolvedVersion + "/" + platform + "/claude", digest: resolvedBinary.checksum, algorithm: "sha256", size: resolvedBinary.size},
+          {name: "sdk", url: resolvedSdk.dist.tarball, digest: resolvedSdk.dist.integrity.slice(7), algorithm: "sha512", encoding: "base64", sdk: true},
+        ],
+      };
     }
     const manifest = await jsonAt(AGY_DOWNLOADS + (arm ? "linux_arm64" : "linux_amd64") + ".json");
     if (!VERSION.test(manifest.version) || !/^[a-f0-9]{128}$/.test(manifest.sha512 || "") || !manifest.url?.startsWith("https://storage.googleapis.com/antigravity-public/antigravity-cli/")) throw new Error("Antigravity 发布清单无效");
@@ -295,9 +377,13 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       const release = await latest(id);
       candidates.set(id, {...release, checkedAt: Date.now()});
       const installed = await resolveCliInstallation(id);
+      const cacheDir = path.join(CLI_ROOT, id, ".cache", release.version);
+      const cachedBytes = await measureCachedBytes(cacheDir, release.files).catch(() => 0);
+      const knownTotal = release.files.every(f => f.size) ? release.files.reduce((sum, f) => sum + f.size, 0) : null;
       return publish(id, {phase: "idle", checkedAt: Date.now(), latestVersion: release.version,
         installedVersion: installed.version, updateAvailable: compareCliVersions(release.version, installed.version) > 0,
         bundled: installed.bundled, canRestore: !installed.bundled || Boolean(installed.warning), pendingRestart: installed.release !== running.get(id).release,
+        cachedBytes, totalBytes: knownTotal, speedBytesPerSec: 0, detail: null,
         sourceUrl: release.sourceUrl, error: installed.warning || null});
     } catch (error) {
       candidates.delete(id);
@@ -312,39 +398,24 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
   }
   async function status() { await initialize(); return {updates: [...statuses.values()]}; }
 
-  async function download(file, destination, progress, owned) {
+  async function download(file, cacheDir, onProgress, onDetail, owned) {
     cancelled();
-    const source = githubDownloadUrl(file.url, getNetwork());
-    let tracking = false;
-    const timer = setInterval(() => {
-      if (tracking) return;
-      tracking = true;
-      fs.stat(destination).then(stat => progress(stat.size), error => {
-        if (error.code !== "ENOENT") { owned.failure = error; signal(owned.child); }
-      }).finally(() => { tracking = false; });
-    }, 400);
-    try {
-      const curlBin = await resolveToolBinary(CURL_CANDIDATES);
-      const maxSize = file.size || 700 * 1024 * 1024;
-      if (curlBin) {
-        await run(curlBin, [...curlArgs(), "--proto", "=http,https", "--proto-redir", "=http,https", "--retry", "2",
-          "--max-filesize", String(maxSize), "--max-time", "600", "--output", destination, source], {env: environment(), timeout: 610_000}, owned);
-      } else {
-        const resp = await fetch(source, {headers: {"User-Agent": "Solbraid-CLI-Updater/1.0"}, signal: AbortSignal.timeout(600_000)});
-        if (!resp.ok || !resp.body) throw new Error(`下载失败 HTTP ${resp.status}`);
-        let received = 0;
-        const guard = new Transform({transform(chunk, encoding, done) {
-          received += chunk.length;
-          if (received > maxSize) done(new Error("下载文件超过大小上限"));
-          else done(null, chunk);
-        }});
-        await pipeline(Readable.fromWeb(resp.body), guard, createWriteStream(destination, {flags: "w", mode: 0o600}));
-      }
-      cancelled();
-      if (owned.failure) throw owned.failure;
-      progress((await fs.stat(destination)).size);
-      if (await hashFile(destination, file.algorithm, file.encoding || "hex") !== file.digest) throw new Error("下载校验失败，未修改现有版本");
-    } finally { clearInterval(timer); }
+    const mirrored = githubDownloadUrl(file.url, getNetwork());
+    const urls = mirrored !== file.url ? [mirrored, file.url] : [file.url];
+    const curlBin = await resolveToolBinary(CURL_CANDIDATES);
+    return await downloadFileResumable({
+      file,
+      urls,
+      cacheDir,
+      curlBin,
+      baseCurlArgs: curlArgs(),
+      env: environment(),
+      owned,
+      globalChildren: children,
+      checkCancelled: cancelled,
+      onProgress,
+      onDetail,
+    });
   }
 
   async function extractNative(archive, destination, name, owned) {
@@ -441,9 +512,10 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     let release = candidates.get(id);
     if (!release || Date.now() - release.checkedAt > 10 * 60_000) { await checkOne(id); release = candidates.get(id); }
     if (!release || release.version !== version || !statuses.get(id).updateAvailable) throw new Error("可用版本已变化，请重新检查更新");
-    const owned = {id, child: null, cancelled: false, phase: "downloading"};
+    const owned = {id, child: null, children: new Set(), cancelled: false, phase: "downloading"};
     operation = owned;
-    let stage, publishedDir, committed = false;
+    let stage, publishedDir, cacheRoot, cacheDir, committed = false;
+    let knownTotalBytes = release.files.every(file => file.size) ? release.files.reduce((sum, file) => sum + file.size, 0) : null;
     try {
       const stateRoot = path.join(AGENT_HOME, ".galiais");
       await fs.mkdir(stateRoot, {recursive: true, mode: 0o700});
@@ -452,25 +524,81 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       await fs.mkdir(path.join(root, "versions"), {recursive: true, mode: 0o700});
       if (await fs.realpath(root) !== root) throw new Error("CLI 更新目录不能是符号链接");
       if (await fs.realpath(path.join(root, "versions")) !== path.join(root, "versions")) throw new Error("CLI 版本目录不能是符号链接");
+      cacheRoot = path.join(root, ".cache");
+      cacheDir = path.join(cacheRoot, release.version);
+      await fs.mkdir(cacheDir, {recursive: true, mode: 0o700});
+      if (await fs.realpath(cacheRoot) !== cacheRoot || await fs.realpath(cacheDir) !== cacheDir) {
+        throw new Error("CLI 缓存目录不能是符号链接");
+      }
+      // 清理旧版本残余下载缓存，仅保留当前目标版本的断点缓存
+      const cacheEntries = await fs.readdir(cacheRoot, {withFileTypes: true}).catch(() => []);
+      for (const ent of cacheEntries) {
+        if (ent.name !== release.version) {
+          await fs.rm(path.join(cacheRoot, ent.name), {recursive: true, force: true}).catch(() => {});
+        }
+      }
       const space = await fs.statfs(root);
       const required = Math.max(1024 * 1024 * 1024, release.files.reduce((sum, file) => sum + (file.size || 150 * 1024 * 1024), 0) * 4);
       if (space.bavail * space.bsize < required) throw new Error("存储空间不足，更新至少需要 " + Math.ceil(required / 1024 / 1024) + " MB");
       stage = await fs.mkdtemp(path.join(root, ".staging-"));
-      publish(id, {phase: "downloading", error: null, downloadedBytes: 0, totalBytes: release.files.every(file => file.size) ? release.files.reduce((sum, file) => sum + file.size, 0) : null});
-      let downloaded = 0;
-      for (const file of release.files) {
-        const archive = path.join(stage, file.name + ".download");
-        const completedBefore = downloaded;
-        await download(file, archive, bytes => publish(id, {downloadedBytes: completedBefore + bytes}), owned);
-        downloaded += (await fs.stat(archive)).size;
+      const initialCached = await measureCachedBytes(cacheDir, release.files).catch(() => 0);
+      publish(id, {
+        phase: "downloading",
+        error: null,
+        downloadedBytes: initialCached,
+        cachedBytes: initialCached,
+        totalBytes: knownTotalBytes,
+        speedBytesPerSec: 0,
+        detail: initialCached > 0 ? "正在从本地断点继续下载" : "正在连接下载源",
+      });
+      const speedSamples = [];
+      let completedBytes = 0;
+      const fileKnownSizes = release.files.map(f => f.size || null);
+      const calcSpeed = totalNow => {
+        const now = Date.now();
+        speedSamples.push({t: now, b: totalNow});
+        while (speedSamples.length > 2 && now - speedSamples[0].t > 3500) speedSamples.shift();
+        const first = speedSamples[0];
+        const dt = (now - first.t) / 1000;
+        if (dt < 0.4) return 0;
+        return Math.max(0, Math.round((totalNow - first.b) / dt));
+      };
+      for (let idx = 0; idx < release.files.length; idx++) {
+        const file = release.files[idx];
+        const completedBefore = completedBytes;
+        const fileLabel = release.files.length > 1 ? `(${idx + 1}/${release.files.length}) ` : "";
+        const res = await download(
+          file,
+          cacheDir,
+          (fileBytes, discoveredSize) => {
+            if (discoveredSize && !fileKnownSizes[idx]) {
+              fileKnownSizes[idx] = discoveredSize;
+              if (fileKnownSizes.every(Boolean)) {
+                knownTotalBytes = fileKnownSizes.reduce((s, n) => s + n, 0);
+              }
+            }
+            const agg = completedBefore + fileBytes;
+            publish(id, {
+              downloadedBytes: agg,
+              totalBytes: knownTotalBytes,
+              speedBytesPerSec: calcSpeed(agg),
+            });
+          },
+          detailMsg => publish(id, {detail: `${fileLabel}${detailMsg}`}),
+          owned,
+        );
+        completedBytes += res.size;
         cancelled();
-        if (file.sdk) await extractSdk(archive, path.join(stage, "sdk"), release);
-        else if (file.archive) await extractNative(archive, path.join(stage, file.name), file.name, owned);
-        else await fs.rename(archive, path.join(stage, file.name));
-        await fs.rm(archive, {force: true});
+        publish(id, {downloadedBytes: completedBytes, totalBytes: knownTotalBytes, speedBytesPerSec: 0, detail: `${fileLabel}正在解包与校验`});
+        if (file.sdk) await extractSdk(res.path, path.join(stage, "sdk"), release);
+        else if (file.archive) await extractNative(res.path, path.join(stage, file.name), file.name, owned);
+        else {
+          const target = path.join(stage, file.name);
+          await fs.link(res.path, target).catch(() => fs.copyFile(res.path, target));
+        }
       }
       cancelled();
-      publish(id, {phase: "verifying"});
+      publish(id, {phase: "verifying", speedBytesPerSec: 0, detail: "正在校验可执行文件与版本号"});
       for (const name of id === "codex" ? ["codex", "codex-code-mode-host"] : [BIN_NAMES[id]]) await verifyBinary(path.join(stage, name));
       const validationHome = path.join(stage, ".validation");
       await fs.mkdir(validationHome);
@@ -481,17 +609,29 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       await fs.rm(validationHome, {recursive: true, force: true});
       cancelled();
       owned.phase = "publishing";
-      publish(id, {phase: "publishing"});
+      publish(id, {phase: "publishing", speedBytesPerSec: 0, detail: "正在写入新版本"});
       await writeJson(path.join(stage, "release.json"), {id, version: release.version, sdkVersion: release.sdkVersion || null, sourceUrl: release.sourceUrl});
       const directoryName = release.version + "-" + randomUUID().slice(0, 8);
       publishedDir = path.join(root, "versions", directoryName);
       await fs.rename(stage, publishedDir); stage = null;
       await writeJson(activeFile(id), {version: release.version, release: directoryName, previous: before.release, installedAt: Date.now()});
       committed = true;
-      return {update: publish(id, {phase: "completed", installedVersion: release.version, bundled: false, canRestore: true, updateAvailable: false, pendingRestart: true, error: null})};
+      await fs.rm(cacheRoot, {recursive: true, force: true}).catch(() => {});
+      return {update: publish(id, {
+        phase: "completed", installedVersion: release.version, bundled: false, canRestore: true,
+        updateAvailable: false, pendingRestart: true, cachedBytes: 0, speedBytesPerSec: 0, detail: null, error: null,
+      })};
     } catch (error) {
-      publish(id, {phase: owned.cancelled ? "cancelled" : "failed", error: owned.cancelled ? null : redactNetworkText(error.message)});
-      throw error;
+      const remainingCache = cacheDir ? await measureCachedBytes(cacheDir, release.files).catch(() => 0) : 0;
+      const friendlyErr = owned.cancelled ? null : formatDownloadError(error, {cachedBytes: remainingCache, totalBytes: knownTotalBytes});
+      publish(id, {
+        phase: owned.cancelled ? "cancelled" : "failed",
+        cachedBytes: remainingCache,
+        speedBytesPerSec: 0,
+        detail: null,
+        error: friendlyErr,
+      });
+      throw owned.cancelled ? error : new Error(friendlyErr, {cause: error});
     } finally {
       try {
         if (stage) await fs.rm(stage, {recursive: true, force: true});
@@ -504,10 +644,14 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     if (!operation || operation.id !== agentId) return {ok: true, cancelled: false};
     if (operation.phase === "publishing") throw new Error("正在完成更新，请等待结果");
     operation.cancelled = true;
-    publish(agentId, {phase: "cancelling"});
-    const child = operation.child;
-    signal(child);
-    setTimeout(() => { if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }, 2000).unref();
+    publish(agentId, {phase: "cancelling", speedBytesPerSec: 0, detail: "正在停止下载并保留断点缓存"});
+    const toKill = new Set([...(operation.children || []), ...(operation.child ? [operation.child] : [])]);
+    for (const child of toKill) signal(child);
+    setTimeout(() => {
+      for (const child of toKill) {
+        if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
+    }, 2000).unref();
     return {ok: true, cancelled: true};
   }
 

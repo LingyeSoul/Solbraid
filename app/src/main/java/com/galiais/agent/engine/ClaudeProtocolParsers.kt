@@ -1,8 +1,37 @@
 package com.galiais.agent.engine
 
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.round
+
+private fun formatClaudeResetTimestamp(obj: JSONObject, vararg keys: String): String? {
+    for (k in keys) {
+        if (!obj.has(k) || obj.isNull(k)) continue
+        val raw = obj.opt(k)
+        when (raw) {
+            is Number -> {
+                val n = raw.toLong()
+                if (n > 0L) {
+                    val ms = if (n < 100_000_000_000L) n * 1000L else n
+                    return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+                }
+            }
+            is String -> {
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) continue
+                val asNum = trimmed.toLongOrNull()
+                if (asNum != null && asNum > 0L) {
+                    val ms = if (asNum < 100_000_000_000L) asNum * 1000L else asNum
+                    return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+                }
+                return trimmed.replace('T', ' ').substringBefore('.').removeSuffix("Z").take(16)
+            }
+        }
+    }
+    return null
+}
 
 internal fun parseClaudeRateLimitWindows(rl: JSONObject?): List<RateLimitSummary> {
     if (rl == null) return emptyList()
@@ -112,25 +141,43 @@ internal fun formatClaudeStartupFailure(
 internal fun formatClaudeRateLimitEventNotice(message: JSONObject): Pair<String, Boolean>? {
     val info = message.optJSONObject("rate_limit_info") ?: message
     val status = info.str("status")?.lowercase().orEmpty()
-    if (status.isBlank() || status == "allowed") return null
-    val limitType = info.str("rate_limit_type") ?: info.str("rateLimitType") ?: ""
+    val overageStatus = info.str("overageStatus")?.lowercase() ?: info.str("overage_status")?.lowercase().orEmpty()
+    val errorCode = info.str("errorCode")?.lowercase() ?: info.str("error_code")?.lowercase().orEmpty()
+    val effectiveStatus = when {
+        status in setOf("rejected", "blocked", "allowed_warning", "warning") -> status
+        errorCode == "credits_required" -> "rejected"
+        overageStatus in setOf("rejected", "blocked", "allowed_warning", "warning") -> overageStatus
+        else -> status
+    }
+    if (effectiveStatus.isBlank() || effectiveStatus == "allowed") return null
+    val isOverageOnly = status == "allowed" && overageStatus.isNotBlank() && overageStatus != "allowed"
+    val limitType = info.str("rateLimitType") ?: info.str("rate_limit_type") ?: if (isOverageOnly) "overage" else ""
     val typeLabel = when (limitType) {
         "five_hour" -> "5 小时窗口"
         "seven_day" -> "7 天总窗口"
         "seven_day_sonnet" -> "7 天 Sonnet 窗口"
         "seven_day_opus" -> "7 天 Opus 窗口"
+        "seven_day_overage_included" -> "7 天含额外用量窗口"
         "overage" -> "额外用量额度"
         else -> limitType.ifBlank { "订阅配额" }
     }
+    val scopeSuffix = when (info.str("limitScope")?.lowercase() ?: info.str("limit_scope")?.lowercase()) {
+        "group_pool" -> "·团队共享配额池"
+        "channel" -> "·通道限额"
+        else -> ""
+    }
     val pct = info.optDouble("utilization", Double.NaN).takeIf { !it.isNaN() && it >= 0.0 }
         ?.let { "（已用 ${round(it * if (it <= 1.0) 100.0 else 1.0).toInt().coerceIn(0, 100)}%）" } ?: ""
-    val reset = (info.str("resets_at") ?: info.str("resetsAt"))
-        ?.takeIf { it.isNotBlank() }?.replace('T', ' ')?.substringBefore('.')?.removeSuffix("Z")?.take(16)
+    val reset = formatClaudeResetTimestamp(info, "resetsAt", "resets_at", "overageResetsAt", "overage_resets_at")
         ?.let { "，重置于 $it" } ?: ""
-    return when (status) {
-        "rejected", "blocked" -> "Claude 配额已触顶（$typeLabel$pct$reset）" to true
-        "allowed_warning", "warning" -> "Claude 配额接近上限（$typeLabel$pct$reset）" to false
-        else -> "Claude 限额状态更新：$status（$typeLabel$pct$reset）" to false
+    val disabledReason = (info.str("overageDisabledReason") ?: info.str("overage_disabled_reason"))
+        ?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: ""
+    val creditsHint = if (errorCode == "credits_required") "，需要补充点数" else ""
+    val detail = "$typeLabel$scopeSuffix$pct$reset$disabledReason$creditsHint"
+    return when (effectiveStatus) {
+        "rejected", "blocked" -> "Claude 配额已触顶（$detail）" to true
+        "allowed_warning", "warning" -> "Claude 配额接近上限（$detail）" to false
+        else -> "Claude 限额状态更新：$effectiveStatus（$detail）" to false
     }
 }
 
@@ -152,19 +199,36 @@ internal fun formatClaudeCacheBreakReason(reason: String?): String? {
     }
 }
 
-/** 格式化 Claude Code `compact_result` 压缩结果提示。 */
+/** 格式化 Claude Code `system/status` (`compact_result`/`compact_error`) 与兼容格式的压缩结果提示。 */
 internal fun formatClaudeCompactResultNotice(message: JSONObject): Pair<String, Boolean>? {
-    val status = message.str("status")?.lowercase().orEmpty()
-    val err = message.str("error") ?: message.str("reason") ?: ""
+    val status = (message.str("compact_result") ?: message.str("status"))?.lowercase().orEmpty()
+    val err = message.str("compact_error") ?: message.str("error") ?: message.str("reason") ?: ""
     return when {
         status == "failed" || status == "error" || message.optBoolean("is_error", false) ->
-            ("上下文自动压缩失败" + if (err.isNotBlank()) "：${err.take(140)}" else "") to true
-        status == "succeeded" || status == "completed" -> {
+            ("上下文自动压缩失败" + if (err.isNotBlank()) "：${err.take(160)}" else "") to true
+        status == "success" || status == "succeeded" || status == "completed" -> {
             val before = message.optLong("pre_tokens", message.optLong("before_tokens", 0L))
             val after = message.optLong("post_tokens", message.optLong("after_tokens", 0L))
             val detail = if (before > 0L && after > 0L) "（${before / 1000}k → ${after / 1000}k tokens）" else ""
             "上下文已完成压缩$detail" to false
         }
         else -> null
+    }
+}
+
+/** 格式化 Claude Code `system/model_refusal_no_fallback` 拒绝提示（对齐 SDK 0.3.336 字段）。 */
+internal fun formatClaudeRefusalNoFallbackNotice(message: JSONObject): String {
+    val category = message.str("api_refusal_category")?.takeIf { it.isNotBlank() }
+    val explanation = message.str("api_refusal_explanation")?.takeIf { it.isNotBlank() }
+        ?: message.str("content")?.takeIf { it.isNotBlank() }
+        ?: message.str("reason")?.takeIf { it.isNotBlank() }
+    val model = message.str("original_model")?.takeIf { it.isNotBlank() }
+    return buildString {
+        append("模型触发安全策略拒绝且无可用回退模型")
+        if (model != null) append("（$model")
+        if (category != null) append(if (model != null) " · $category" else "（$category")
+        if (model != null || category != null) append("）")
+        if (explanation != null) append("：${explanation.take(180)}")
+        append("。可长按上一条消息编辑后重新发送。")
     }
 }

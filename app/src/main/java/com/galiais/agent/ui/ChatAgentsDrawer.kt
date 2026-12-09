@@ -375,7 +375,7 @@ internal fun ChatAgentsDrawerOverlay(
                     items(snapshot.runningNativeSubagents, key = { "nat-run-${it.id}" }, contentType = { "native-subagent" }) { entry ->
                         NativeSubagentDrawerCard(
                             entry = entry,
-                            canOpenClaudeInspector = snapshot.rootKey.engine == EngineKind.CLAUDE,
+                            canOpenClaudeInspector = snapshot.rootKey.engine.isClaudeFamily || snapshot.rootKey.engine.isAntigravityFamily || snapshot.rootKey.engine.isCodexFamily,
                             onInspectClaude = { aid ->
                                 drawerState.close()
                                 onOpenClaudeSubagents(aid)
@@ -433,7 +433,7 @@ internal fun ChatAgentsDrawerOverlay(
                         items(snapshot.finishedNativeSubagents, key = { "hist-nat-${it.id}" }, contentType = { "native-subagent" }) { entry ->
                             NativeSubagentDrawerCard(
                                 entry = entry,
-                                canOpenClaudeInspector = snapshot.rootKey.engine == EngineKind.CLAUDE,
+                                canOpenClaudeInspector = snapshot.rootKey.engine.isClaudeFamily || snapshot.rootKey.engine.isAntigravityFamily || snapshot.rootKey.engine.isCodexFamily,
                                 onInspectClaude = { aid ->
                                     drawerState.close()
                                     onOpenClaudeSubagents(aid)
@@ -442,10 +442,10 @@ internal fun ChatAgentsDrawerOverlay(
                         }
                     }
 
-                    if (snapshot.rootKey.engine == EngineKind.CLAUDE) {
+                    if (snapshot.rootKey.engine.isClaudeFamily || snapshot.rootKey.engine.isAntigravityFamily || snapshot.rootKey.engine.isCodexFamily) {
                         item(key = "claude-native-btn", contentType = "footer-action") {
                             SecondaryPillButton(
-                                text = "查看 Claude 原生子代理日志",
+                                text = "查看原生子代理记录",
                                 onClick = {
                                     drawerState.close()
                                     onOpenClaudeSubagents(null)

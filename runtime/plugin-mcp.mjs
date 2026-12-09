@@ -880,11 +880,11 @@ export const PLUGIN_MCP_TOOLS = [
   },
   {
     name: "solbraid_ctl",
-    description: "Solbraid 精简统一宿主控制网关：用单一工具调用全部宿主动作（如 list / selfBuild / mobileScreenshot / pcHosts / toolchains / compile / delegateStart 等），避免上下文膨胀。",
+    description: "Solbraid 精简统一宿主控制网关：用单一工具调用全部宿主动作（如 list / sessionList / sessionRead / selfBuild / mobileScreenshot / pcHosts / toolchains / compile / delegateStart 等），避免上下文膨胀。",
     inputSchema: {
       type: "object",
       properties: {
-        action: {type: "string", description: "宿主控制总线动作名，例如 list、selfBuild、mobileStatus、pcHosts、toolchains、compile、hostHealth"},
+        action: {type: "string", description: "宿主控制总线动作名，例如 list、sessionList、sessionRead、selfBuild、mobileStatus、pcHosts、toolchains、compile、hostHealth"},
         params: {type: "object", description: "传给动作的参数对象（可选）"},
         inlineImage: {type: "boolean", description: "截图动作是否内联返回 Base64 图片（默认 true；传 false 仅返回落盘 imagePath，大幅降低传输开销）"},
       },

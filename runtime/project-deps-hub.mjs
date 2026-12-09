@@ -78,7 +78,8 @@ async function runProcess(cmd, args, {cwd, env, timeoutMs = 300_000, onLine = ()
     });
     return {ok: true, exitCode: 0, ms: Date.now() - started, stdout, stderr};
   } catch (error) {
-    return {ok: false, exitCode: -1, ms: Date.now() - started, stdout,
+    const code = Number.isInteger(error?.exitCode) ? error.exitCode : -1;
+    return {ok: false, exitCode: code, ms: Date.now() - started, stdout,
       stderr: stderr || redactNetworkText(error.code === "ENOENT" ? `找不到 ${cmd}，请先安装对应工具链` : error.message)};
   }
 }
@@ -139,6 +140,48 @@ function parsePythonDeps(reqText, pyprojectText) {
         deps.push({name: p[1], version: (p[2] || "*").trim(), dev: false});
       }
     }
+  }
+  return deps;
+}
+
+function parsePubspecDeps(text) {
+  const deps = [];
+  let section = "";
+  for (const raw of text.split(/\r?\n/)) {
+    const noComment = raw.replace(/#.*$/, "");
+    if (!noComment.trim()) continue;
+    const top = /^([A-Za-z0-9_]+):\s*$/.exec(noComment);
+    if (top) { section = top[1]; continue; }
+    if (section === "dependencies" || section === "dev_dependencies") {
+      const m = /^\s{2}([A-Za-z0-9_]+):\s*(.*)$/.exec(noComment);
+      if (m && m[1] !== "sdk") {
+        deps.push({name: m[1], version: (m[2] || "*").trim().replace(/^["']|["']$/g, "") || "*", dev: section === "dev_dependencies"});
+      }
+    }
+  }
+  return deps;
+}
+
+function parsePomXmlDeps(text) {
+  const deps = [];
+  for (const m of text.matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)) {
+    const body = m[1];
+    const g = /<groupId>([^<]+)<\/groupId>/.exec(body)?.[1]?.trim() || "";
+    const a = /<artifactId>([^<]+)<\/artifactId>/.exec(body)?.[1]?.trim() || "";
+    const v = /<version>([^<]+)<\/version>/.exec(body)?.[1]?.trim() || "*";
+    const scope = /<scope>([^<]+)<\/scope>/.exec(body)?.[1]?.trim() || "";
+    if (a) deps.push({name: g ? `${g}:${a}` : a, version: v, dev: scope === "test"});
+  }
+  return deps;
+}
+
+function parseCsprojDeps(text) {
+  const deps = [];
+  for (const m of text.matchAll(/<PackageReference\b([^>]+?)\/?\s*>/g)) {
+    const attrs = m[1];
+    const name = /Include="([^"]+)"/.exec(attrs)?.[1]?.trim();
+    const ver = /Version="([^"]+)"/.exec(attrs)?.[1]?.trim() || "*";
+    if (name) deps.push({name, version: ver, dev: false});
   }
   return deps;
 }
@@ -320,31 +363,35 @@ export async function scanProjectDeps({home, cwd} = {}) {
       compileTargets.push({id: `zig:${rel}:build`, label: `Zig ReleaseSafe${suffix}`, ecosystem: "zig", cwd: d, command: "zig", args: ["build", "-Doptimize=ReleaseSafe"], requiredToolchain: "zig", crossCompile: true});
     }
     if (fss.existsSync(path.join(d, "pom.xml"))) {
+      const pomDeps = parsePomXmlDeps(await fs.readFile(path.join(d, "pom.xml"), "utf8").catch(() => ""));
       ecosystems.push({
         id: `maven:${rel}`, ecosystem: "maven", label: `Maven / JVM${suffix}`, manager: "mvn",
         cwd: d, manifest: "pom.xml", lockfile: "", envReady: true,
-        requiredToolchain: "maven", depCount: 0, deps: [],
+        requiredToolchain: "maven", depCount: pomDeps.length, deps: pomDeps.slice(0, 120),
       });
       compileTargets.push({id: `maven:${rel}:test`, label: `Maven 测试${suffix}`, ecosystem: "maven", cwd: d, command: "mvn", args: ["-q", "test"], requiredToolchain: "maven", crossCompile: false});
       compileTargets.push({id: `maven:${rel}:pkg`, label: `Maven 打包${suffix}`, ecosystem: "maven", cwd: d, command: "mvn", args: ["-q", "package", "-DskipTests"], requiredToolchain: "maven", crossCompile: false});
     }
     if (fss.existsSync(path.join(d, "pubspec.yaml"))) {
+      const dartDeps = parsePubspecDeps(await fs.readFile(path.join(d, "pubspec.yaml"), "utf8").catch(() => ""));
       ecosystems.push({
         id: `dart:${rel}`, ecosystem: "dart", label: `Dart${suffix}`, manager: "dart pub",
         cwd: d, manifest: "pubspec.yaml", lockfile: fss.existsSync(path.join(d, "pubspec.lock")) ? "pubspec.lock" : "",
         envReady: fss.existsSync(path.join(d, ".dart_tool")),
-        requiredToolchain: "dart", depCount: 0, deps: [],
+        requiredToolchain: "dart", depCount: dartDeps.length, deps: dartDeps.slice(0, 120),
       });
       compileTargets.push({id: `dart:${rel}:test`, label: `Dart 测试${suffix}`, ecosystem: "dart", cwd: d, command: "dart", args: ["test"], requiredToolchain: "dart", crossCompile: false});
     }
     const dirFiles = await fs.readdir(d).catch(() => []);
     const dotnetManifest = dirFiles.find(f => f.endsWith(".sln") || f.endsWith(".csproj") || f.endsWith(".fsproj"));
     if (dotnetManifest) {
+      const csproj = dirFiles.find(f => f.endsWith(".csproj") || f.endsWith(".fsproj")) || dotnetManifest;
+      const dnDeps = parseCsprojDeps(await fs.readFile(path.join(d, csproj), "utf8").catch(() => ""));
       ecosystems.push({
         id: `dotnet:${rel}`, ecosystem: "dotnet", label: `.NET${suffix}`, manager: "dotnet",
         cwd: d, manifest: dotnetManifest, lockfile: fss.existsSync(path.join(d, "packages.lock.json")) ? "packages.lock.json" : "",
         envReady: fss.existsSync(path.join(d, "obj")),
-        requiredToolchain: "dotnet", depCount: 0, deps: [],
+        requiredToolchain: "dotnet", depCount: dnDeps.length, deps: dnDeps.slice(0, 120),
       });
       compileTargets.push({id: `dotnet:${rel}:build`, label: `.NET 构建${suffix}`, ecosystem: "dotnet", cwd: d, command: "dotnet", args: ["build", "-c", "Release"], requiredToolchain: "dotnet", crossCompile: false});
       compileTargets.push({id: `dotnet:${rel}:test`, label: `.NET 测试${suffix}`, ecosystem: "dotnet", cwd: d, command: "dotnet", args: ["test"], requiredToolchain: "dotnet", crossCompile: false});
@@ -556,7 +603,7 @@ async function compileProject({home, cwd, ecosystem = "auto", command = "", args
     const absFile = await resolveSafeHomePath(String(file), {cwd: dir, allowedRoot: home, allowMissing: false});
     const ext = path.extname(absFile).toLowerCase();
     const baseOut = resolvedOut || path.join(dir, path.basename(absFile, ext) + (normOs === "windows" ? ".exe" : ""));
-    if (ext === ".c" || ext === ".cpp" || ext === ".cc") {
+    if (ext === ".c" || ext === ".cpp" || ext === ".cc" || ext === ".cxx") {
       const zigCur = path.join(home, ".galiais", "toolchains", "zig", "current", "zig");
       if (fss.existsSync(zigCur)) {
         cmd = "zig";
@@ -569,6 +616,17 @@ async function compileProject({home, cwd, ecosystem = "auto", command = "", args
         cmd = ext === ".c" ? "gcc" : "g++";
         cmdArgs = ["-O2", absFile, "-o", baseOut];
       }
+      resolvedOut = baseOut;
+    } else if (ext === ".zig") {
+      cmd = "zig";
+      const zigTarget = normOs && normArch
+        ? ["-target", `${normArch === "arm64" ? "aarch64" : "x86_64"}-${normOs === "darwin" ? "macos" : normOs}`]
+        : [];
+      cmdArgs = ["build-exe", "-O", "ReleaseSafe", ...zigTarget, absFile, `-femit-bin=${baseOut}`];
+      resolvedOut = baseOut;
+    } else if (ext === ".ts" || ext === ".tsx") {
+      cmd = "bun";
+      cmdArgs = ["build", "--compile", absFile, "--outfile", baseOut];
       resolvedOut = baseOut;
     } else if (ext === ".go") {
       cmd = "go";
@@ -630,9 +688,28 @@ async function compileProject({home, cwd, ecosystem = "auto", command = "", args
     }
   }
 
-  onProgress({id: "compile", stage: "compile", percent: 45, message: `正在执行：${cmd} ${cmdArgs.join(" ")}`});
+  if (cmd === "zig" && cmdArgs[0] === "build" && normOs && normArch && !cmdArgs.some(a => a.startsWith("-Dtarget="))) {
+    cmdArgs = [...cmdArgs, `-Dtarget=${normArch === "arm64" ? "aarch64" : "x86_64"}-${normOs === "darwin" ? "macos" : normOs}`];
+  }
+  if (cmd === "cargo" && cmdArgs[0] === "build" && normOs && normArch && !cmdArgs.includes("--target")) {
+    const rustTriple = normOs === "linux"
+      ? `${normArch === "arm64" ? "aarch64" : "x86_64"}-unknown-linux-musl`
+      : normOs === "windows"
+        ? `${normArch === "arm64" ? "aarch64" : "x86_64"}-pc-windows-gnu`
+        : `${normArch === "arm64" ? "aarch64" : "x86_64"}-apple-darwin`;
+    cmdArgs = [...cmdArgs, "--target", rustTriple];
+  }
+
+  let compPct = 45;
+  onProgress({id: "compile", stage: "compile", percent: compPct, message: `正在执行：${cmd} ${cmdArgs.join(" ")}`});
   const useShell = cmd === "./gradlew" && !(await fs.access(path.join(dir, "gradlew"), fss.constants.X_OK).then(() => true).catch(() => false));
-  const res = await runProcess(useShell ? "sh" : cmd, useShell ? ["./gradlew", ...cmdArgs] : cmdArgs, {cwd: dir, env, onLine: l => onProgress({id: "compile", stage: "compile", percent: 75, message: "编译进行中…", logLine: l})});
+  const res = await runProcess(useShell ? "sh" : cmd, useShell ? ["./gradlew", ...cmdArgs] : cmdArgs, {
+    cwd: dir, env,
+    onLine: l => {
+      compPct = Math.min(92, compPct + 3);
+      onProgress({id: "compile", stage: "compile", percent: compPct, message: "编译进行中…", logLine: l});
+    },
+  });
   let artifactSize = 0;
   if (resolvedOut && fss.existsSync(resolvedOut)) {
     try { artifactSize = (await fs.stat(resolvedOut)).size; } catch {}

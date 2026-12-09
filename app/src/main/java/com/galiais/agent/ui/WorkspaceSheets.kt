@@ -68,6 +68,7 @@ fun GitOverviewSheet(
     var branches by remember { mutableStateOf<List<String>>(emptyList()) }
     var commitMessage by remember { mutableStateOf("") }
     var showDiffs by remember { mutableStateOf(false) }
+    var showConflicts by remember { mutableStateOf(false) }
     var showBranchDialog by remember { mutableStateOf(false) }
     var newBranchInput by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -166,16 +167,7 @@ fun GitOverviewSheet(
                                 Text("当前分支尚无提交记录。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                             }
                         } else {
-                            commits.forEach { c ->
-                                CrispCard {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        TagPill(c.hash, fg = G.accent, bg = G.accentContainer)
-                                        Text(c.subject, style = MaterialTheme.typography.bodyMedium, color = G.ink, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    }
-                                    Spacer(Modifier.height(4.dp))
-                                    Text("${c.author} · ${c.relTime}", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
-                                }
-                            }
+                            GitCommitGraphList(commits = commits)
                         }
                     } else {
                         Row(
@@ -212,6 +204,15 @@ fun GitOverviewSheet(
                                 CodeContent(AnnotatedString(info.statusText.ifBlank { "暂无未提交改动。" }, SpanStyle(color = G.codeInk)))
                             }
                         }
+                        val conflictedPaths = remember(info.statusText) { parseConflictedPathsFromGitStatus(info.statusText) }
+                        if (conflictedPaths.isNotEmpty()) {
+                            Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint, border = BorderStroke(1.dp, G.danger.copy(alpha = 0.35f))) {
+                                Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("检测到 ${conflictedPaths.size} 个合并冲突文件", style = MaterialTheme.typography.bodySmall, color = G.danger, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    PrimaryPillButton("可视化解决", onClick = { showConflicts = true })
+                                }
+                            }
+                        }
                         if (info.diffs.isEmpty()) {
                             Text("暂无文件差异。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                         } else {
@@ -226,6 +227,16 @@ fun GitOverviewSheet(
 
     if (showDiffs) {
         DiffOverviewSheet(null, overview?.diffs.orEmpty(), cwd = cwd, onDismiss = { showDiffs = false })
+    }
+    val activeConflicts = remember(overview?.statusText) { parseConflictedPathsFromGitStatus(overview?.statusText.orEmpty()) }
+    if (showConflicts && activeConflicts.isNotEmpty()) {
+        MergeConflictResolverSheet(
+            cwd = cwd,
+            conflictPaths = activeConflicts,
+            files = files,
+            onResolved = { reload() },
+            onDismiss = { showConflicts = false },
+        )
     }
 
     if (showBranchDialog) {

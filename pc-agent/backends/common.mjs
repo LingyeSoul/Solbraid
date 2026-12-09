@@ -266,3 +266,66 @@ export async function handleFilesAction(params = {}) {
 
   throw new Error(`未知文件动作：${act}`);
 }
+
+/** 跨平台只读调试诊断动作（支持 Windows / macOS / Linux，受 observe 权限档位保护）。 */
+export async function handleDebugAction(params = {}) {
+  const act = String(params.action || "os_info").trim().toLowerCase();
+  const plat = process.platform;
+  if (act === "os_info") {
+    const info = collectSystemInfo();
+    const cmd = plat === "win32"
+      ? "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture,LastBootUpTime | Format-List; wsl -l -v 2>$null; nvidia-smi --query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total --format=csv,noheader 2>$null"
+      : plat === "darwin"
+        ? "sw_vers && uname -m && pmset -g batt 2>/dev/null; xcode-select -p 2>/dev/null; brew --version 2>/dev/null | head -n 2"
+        : "cat /etc/os-release 2>/dev/null | head -n 8; uname -a; df -h /; nvidia-smi --query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null || true";
+    const r = await runShellCommand({command: cmd, timeoutMs: 10_000}).catch(() => ({stdout: ""}));
+    return {
+      ok: true,
+      hostname: info.hostname,
+      platform: plat,
+      arch: process.arch,
+      memTotalMb: Math.round(os.totalmem() / (1024 * 1024)),
+      memUsedMb: Math.round((os.totalmem() - os.freemem()) / (1024 * 1024)),
+      uptimeSec: Math.round(os.uptime()),
+      summary: String(r.stdout || "").trim(),
+    };
+  }
+  if (act === "logs") {
+    const n = Math.min(Math.max(Number(params.lines) || 120, 20), 300);
+    const src = String(params.source || "system").trim().toLowerCase();
+    const cmd = plat === "win32"
+      ? `Get-WinEvent -LogName ${src === "application" ? "Application" : "System"} -MaxEvents ${n} | ForEach-Object { $_.TimeCreated.ToString('MM-dd HH:mm:ss') + ' [' + $_.LevelDisplayName + '/' + $_.ProviderName + '] ' + ($_.Message -replace '\\r?\\n',' ') }`
+      : plat === "darwin"
+        ? `log show --last 10m --style compact 2>/dev/null | tail -n ${n}`
+        : src === "dmesg"
+          ? `dmesg 2>/dev/null | tail -n ${n}`
+          : `journalctl -n ${n} --no-pager 2>/dev/null || tail -n ${n} /var/log/syslog 2>/dev/null`;
+    const r = await runShellCommand({command: cmd, timeoutMs: 15_000});
+    return {ok: true, source: src, text: String(r.stdout || "")};
+  }
+  if (act === "ports") {
+    const cmd = plat === "win32" ? "netstat -ano" : plat === "darwin" ? "lsof -nP -iTCP -sTCP:LISTEN" : "ss -tulpn 2>/dev/null || netstat -tulpn 2>/dev/null";
+    const r = await runShellCommand({command: cmd, shell: plat === "win32" ? "cmd" : "sh", timeoutMs: 10_000});
+    return {ok: true, platform: plat, raw: String(r.stdout || "")};
+  }
+  if (act === "services") {
+    const cmd = plat === "win32"
+      ? "Get-Service | Select-Object -First 80 | ForEach-Object { $_.Name + \"`t\" + $_.Status + \"`t\" + $_.StartType + \"`t\" + $_.DisplayName }"
+      : plat === "darwin"
+        ? "launchctl list | head -n 80"
+        : "systemctl list-units --type=service --no-pager --no-legend 2>/dev/null | head -n 80";
+    const r = await runShellCommand({command: cmd, timeoutMs: 10_000});
+    return {ok: true, platform: plat, raw: String(r.stdout || "")};
+  }
+  if (act === "containers") {
+    const cmd = plat === "win32"
+      ? "docker ps -a --format \"{{.ID}}`t{{.Names}}`t{{.Image}}`t{{.Status}}`t{{.Ports}}\" 2>$null"
+      : "docker ps -a --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || podman ps -a --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null";
+    const r = await runShellCommand({command: cmd, timeoutMs: 10_000}).catch(() => ({stdout: ""}));
+    const containers = String(r.stdout || "").split("\n").map(line => line.replace(/\r$/, "").split("\t")).filter(p => p.length >= 4).map(p => ({
+      id: p[0].trim(), name: p[1].trim(), image: p[2].trim(), status: p[3].trim(), ports: (p[4] || "").trim(),
+    }));
+    return {ok: true, containers};
+  }
+  throw new Error(`未知调试动作：${act}`);
+}

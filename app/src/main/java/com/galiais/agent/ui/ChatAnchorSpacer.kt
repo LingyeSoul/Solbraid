@@ -61,3 +61,34 @@ internal object ChatAnchorSpacerMath {
         return (realItem.offset + realItem.size) > viewportEnd + 4
     }
 }
+
+/**
+ * 顶部下拉加载更早历史的阻尼、反算、预加载阈值与同步露头几何计算器。
+ */
+internal object ChatHistoryPullMath {
+    private const val DAMPING_SCALE = 1.45f
+
+    /** 平滑指数橡胶阻尼：`rawPx -> [0, maxPx)`，单调递增且起始段轻盈跟手。 */
+    fun dampedPullPx(rawPx: Float, maxPx: Float): Float {
+        if (rawPx <= 0f || maxPx <= 0f) return 0f
+        return (maxPx * (1.0 - kotlin.math.exp((-rawPx / (maxPx * DAMPING_SCALE)).toDouble()))).toFloat()
+    }
+
+    /** 由当前视觉位移反算等效原始拉动距离，用于回弹中途二次接住拖拽时无缝衔接、零跳变。 */
+    fun inverseDampedPullPx(visualPx: Float, maxPx: Float): Float {
+        if (visualPx <= 0f || maxPx <= 0f) return 0f
+        val clampedRatio = (visualPx / maxPx).coerceIn(0f, 0.985f)
+        return (-maxPx * DAMPING_SCALE * kotlin.math.ln((1.0 - clampedRatio))).toFloat()
+    }
+
+    /** 临近顶部静默预加载的项下标阈值：随列表总项数动态放宽（6..14），提前触发分页减少撞顶等待。 */
+    fun prefetchTriggerIndex(totalItemsCount: Int): Int {
+        if (totalItemsCount <= 0) return -1
+        return maxOf(6, totalItemsCount / 4).coerceAtMost(14)
+    }
+
+    /** 顶部新页到达后，单帧同步收回拉动位移并露出更早消息边缘的总滚距（单调下行、零回弹）。 */
+    fun computePeekScrollPx(currentPullPx: Float, peekExtraPx: Float, minPeekPx: Float): Float {
+        return maxOf(currentPullPx.coerceAtLeast(0f) + peekExtraPx.coerceAtLeast(0f), minPeekPx.coerceAtLeast(0f))
+    }
+}

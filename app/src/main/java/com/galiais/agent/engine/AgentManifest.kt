@@ -250,6 +250,8 @@ data class AgentManifest(
     val launch: AgentLaunchSpec = AgentLaunchSpec(),
     val providerBridge: AgentProviderBridge? = null,
     val capabilities: AgentCapabilities = AgentCapabilities.BRIDGE_DEFAULT,
+    val baseEngineId: String? = null,
+    val profileId: String? = null,
 ) {
     val engineKind: EngineKind get() = EngineKind(id, name)
 
@@ -265,6 +267,8 @@ data class AgentManifest(
         .put("install", install.toJson())
         .put("launch", launch.toJson())
         .apply { providerBridge?.let { put("providerBridge", it.toJson()) } }
+        .apply { baseEngineId?.let { put("baseEngineId", it) } }
+        .apply { profileId?.let { put("profileId", it) } }
         .put("capabilities", capabilities.toJson())
 
     companion object {
@@ -444,11 +448,57 @@ object BuiltInAgents {
     val EXTERNAL: List<AgentManifest> = ALL.filterNot { it.protocol.isNative }
 }
 
-/** Agent 目录与协议路由；旧配置不会重新注册已移除的 Agent。 */
-object AgentCatalog {
-    fun all(): List<AgentManifest> = BuiltInAgents.ALL
+/** 将用户创建的独立隔离克隆分身转为标准 AgentManifest，继承基础引擎完整能力矩阵，绝不修改默认三基准清单。 */
+fun AgentProfile.toManifest(): AgentManifest {
+    val base = BuiltInAgents.ALL.firstOrNull { it.id == baseEngineId } ?: BuiltInAgents.CLAUDE
+    val accent = badgeColorHex.takeIf { it.isNotBlank() }?.let { AgentManifest.parseAccentHex(it, base.accentHex) } ?: base.accentHex
+    return base.copy(
+        id = id,
+        name = name,
+        description = description.ifBlank {
+            val grp = groupName.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            "克隆自 ${base.name}$grp，配置与会话独立隔离"
+        },
+        accentHex = accent,
+        builtIn = false,
+        baseEngineId = baseEngineId,
+        profileId = id,
+        launch = base.launch.copy(
+            args = base.launch.args + extraCliArgs,
+            env = base.launch.env + extraEnv,
+        ),
+    )
+}
 
-    fun external(): List<AgentManifest> = BuiltInAgents.EXTERNAL
+/** Agent 目录与协议路由：默认三 Agent 作为只读基准层，动态叠加用户克隆分身。 */
+object AgentCatalog {
+    @Volatile
+    private var clonedProfiles: List<AgentProfile> = emptyList()
+
+    fun setClonedProfiles(profiles: List<AgentProfile>) {
+        clonedProfiles = profiles.filterNot { it.isBase }
+    }
+
+    fun baseOnly(): List<AgentManifest> = BuiltInAgents.ALL
+
+    fun clones(): List<AgentProfile> = clonedProfiles
+
+    fun profileOf(id: String): AgentProfile? = clonedProfiles.firstOrNull { it.id == id }
+
+    fun isClonedProfile(id: String): Boolean =
+        id !in setOf("codex", "claude", "antigravity") &&
+            (profileOf(id) != null || id.startsWith("cx_") || id.startsWith("cc_") || id.startsWith("ag_"))
+
+    fun baseEngineOf(id: String): String = profileOf(id)?.baseEngineId ?: when {
+        id.startsWith("cx_") -> "codex"
+        id.startsWith("cc_") -> "claude"
+        id.startsWith("ag_") -> "antigravity"
+        else -> id
+    }
+
+    fun all(): List<AgentManifest> = BuiltInAgents.ALL + clonedProfiles.map { it.toManifest() }
+
+    fun external(): List<AgentManifest> = all().filterNot { it.protocol.isNative }
 
     fun find(id: String): AgentManifest? = all().firstOrNull { it.id == id }
 

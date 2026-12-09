@@ -195,12 +195,27 @@ fun PluginSduiSheet(
                             onOpenSurface(target.first, target.second)
                         }
                     }
+                    "set" -> {
+                        val key = action.optString("key")
+                        if (key.isNotBlank() && action.has("value")) action.opt("value")?.let { formState[key] = it }
+                    }
+                    "reset" -> formState.clear()
+                    "notify" -> {
+                        val msg = interpolateSduiTemplate(action.optString("message").ifBlank { action.optString("text") }, formState)
+                        if (msg.isNotBlank()) app.conversations.notify(msg)
+                    }
                     "prompt" -> {
-                        val text = action.optString("text")
+                        val text = interpolateSduiTemplate(action.optString("text"), formState)
                         if (text.isNotBlank()) { onInjectPrompt(text); onDismiss() }
                     }
+                    "submit" -> {
+                        val prefix = interpolateSduiTemplate(action.optString("prefix").ifBlank { "已提交表单参数：" }, formState)
+                        val body = formState.entries.joinToString("\n") { (k, v) -> "- $k: $v" }
+                        onInjectPrompt("$prefix\n$body")
+                        onDismiss()
+                    }
                     "copy" -> {
-                        val text = action.optString("text")
+                        val text = interpolateSduiTemplate(action.optString("text"), formState)
                         if (text.isNotBlank()) {
                             clipboard.setClipEntry(ClipData.newPlainText("sdui", text).toClipEntry())
                             app.conversations.notify("已复制到剪贴板")
@@ -328,12 +343,21 @@ fun PluginSduiBannerCard(
                                             onRefresh()
                                         }
                                     }
+                                    "set" -> {
+                                        val key = act.optString("key")
+                                        if (key.isNotBlank() && act.has("value")) act.opt("value")?.let { formState[key] = it }
+                                    }
+                                    "reset" -> formState.clear()
+                                    "notify" -> {
+                                        val m = interpolateSduiTemplate(act.optString("message").ifBlank { act.optString("text") }, formState)
+                                        if (m.isNotBlank()) app.conversations.notify(m)
+                                    }
                                     "prompt" -> {
-                                        val t = act.optString("text")
+                                        val t = interpolateSduiTemplate(act.optString("text"), formState)
                                         if (t.isNotBlank() && onInjectPrompt != null) onInjectPrompt(t)
                                     }
                                     "copy" -> {
-                                        val t = act.optString("text")
+                                        val t = interpolateSduiTemplate(act.optString("text"), formState)
                                         if (t.isNotBlank()) {
                                             clipboard.setClipEntry(ClipData.newPlainText("sdui", t).toClipEntry())
                                             app.conversations.notify("已复制到剪贴板")
@@ -581,7 +605,16 @@ fun PluginFullTabScreen(
                     "navigate" -> parsePluginNavigateTarget(action, slot.pluginId)?.let { (pid, sid) ->
                         if (pluginNav != null) pluginNav(pid, sid) else openingSurface = pid to sid
                     }
-                    "copy" -> action.optString("text").takeIf { it.isNotBlank() }?.let { txt ->
+                    "set" -> {
+                        val key = action.optString("key")
+                        if (key.isNotBlank() && action.has("value")) action.opt("value")?.let { formState[key] = it }
+                    }
+                    "reset" -> formState.clear()
+                    "notify" -> {
+                        val msg = interpolateSduiTemplate(action.optString("message").ifBlank { action.optString("text") }, formState)
+                        if (msg.isNotBlank()) app.conversations.notify(msg)
+                    }
+                    "copy" -> interpolateSduiTemplate(action.optString("text"), formState).takeIf { it.isNotBlank() }?.let { txt ->
                         clipboard.setClipEntry(ClipData.newPlainText("sdui", txt).toClipEntry())
                         app.conversations.notify("已复制到剪贴板")
                     }
@@ -728,7 +761,7 @@ internal fun PluginSduiNode(
                 "mono" -> MaterialTheme.typography.bodySmall.copy(fontFamily = Mono)
                 else -> MaterialTheme.typography.bodyMedium
             }
-            Text(node.optString("text"), style = style, color = fg, modifier = modifier)
+            Text(interpolateSduiTemplate(node.optString("text"), formState), style = style, color = fg, modifier = modifier)
         }
         "badge" -> {
             val (fg, bg) = sduiToneColors(node.optString("tone", "muted"))
@@ -835,6 +868,9 @@ internal fun PluginSduiNode(
                 colors = galiaisTextFieldColors(),
                 modifier = modifier.fillMaxWidth(),
             )
+        }
+        else -> {
+            SduiExtendedNode(node = node, formState = formState, onAction = onAction, modifier = modifier)
         }
     }
 }

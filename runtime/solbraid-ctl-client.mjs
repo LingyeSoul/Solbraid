@@ -75,6 +75,8 @@ export const ACTION_TIMEOUT_MS = Object.freeze({
   delegateRun: 0,
   delegateCancel: 15_000,
   delegateRecord: 10_000,
+  sessionList: 20_000,
+  sessionRead: 30_000,
   jobStart: 20_000,
   jobStatus: 15_000,
   jobList: 15_000,
@@ -98,6 +100,8 @@ export const IDEMPOTENT_READ_ACTIONS = new Set([
   "pcHosts",
   "delegateStatus",
   "delegateList",
+  "sessionList",
+  "sessionRead",
   "jobStatus",
   "jobList",
 ]);

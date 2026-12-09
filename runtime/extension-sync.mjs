@@ -24,7 +24,7 @@ const PLUGINS_DIR = path.join(EXT_ROOT, "plugins");
 const CODEX_CONFIG = path.join(HOME, ".codex", "config.toml");
 const CODEX_SKILLS_DIR = path.join(HOME, ".agents", "skills");
 const CLAUDE_SKILLS_DIR = path.join(HOME, ".claude", "skills");
-const AGY_SKILLS_DIR = path.join(HOME, ".gemini", "antigravity", "skills");
+const AGY_SKILLS_DIR = path.join(HOME, ".gemini", "config", "skills");
 const AGY_SETTINGS_FILE = path.join(HOME, ".gemini", "antigravity-cli", "settings.json");
 const AGY_MCP_CONFIG_FILE = path.join(HOME, ".gemini", "config", "mcp_config.json");
 const CLAUDE_MD_FILE = path.join(HOME, ".claude", "CLAUDE.md");
@@ -34,8 +34,9 @@ const CLAUDE_AGENTS_DIR = path.join(HOME, ".claude", "agents");
 const CODEX_AGENTS_DIR = path.join(HOME, ".codex", "agents");
 const SHARED_AGENTS_DIR = path.join(HOME, ".agents", "agents");
 const CODEX_HOOKS_FILE = path.join(HOME, ".codex", "hooks.json");
-const SHARED_HOOKS_FILE = path.join(HOME, ".agents", "hooks.json");
+const AGY_HOOKS_FILE = path.join(HOME, ".gemini", "config", "hooks.json");
 const CLAUDE_SETTINGS_FILE = path.join(HOME, ".claude", "settings.json");
+const MANAGED_HOOKS_STATE_FILE = path.join(EXT_ROOT, "managed-hooks.json");
 
 const TOML_START = "# >>> solbraid-managed-mcp-start >>>";
 const TOML_END = "# <<< solbraid-managed-mcp-end <<<";
@@ -224,9 +225,9 @@ export async function loadMcpServersForClaude(cwd) {
   const result = {};
   for (const srv of list) {
     const key = tomlKey(srv.id);
-    if (srv.transport === "http" && srv.url) {
+    if ((srv.transport === "http" || srv.transport === "sse") && srv.url) {
       result[key] = {
-        type: "http",
+        type: srv.transport === "sse" ? "sse" : "http",
         url: srv.url,
         ...(Object.keys(srv.resolvedHeaders).length ? {headers: srv.resolvedHeaders} : {}),
       };
@@ -268,15 +269,12 @@ export async function loadMcpServersForAcp(agentId, cwd) {
   return result;
 }
 
-/** 仅替换 ~/.codex/config.toml 中 Solbraid 托管标记段，完整保留用户手写配置。 */
-async function syncCodexConfigToml(registry, secrets) {
-  const servers = await resolveEffectiveServers(registry, secrets, "codex", null);
+async function writeCodexTomlServers(configPath, servers, {createIfEmpty = false} = {}) {
   const lines = [];
   for (const srv of servers) {
-    if (srv.scope && srv.scope !== "global") continue;
     const key = tomlKey(srv.id);
     lines.push(`[mcp_servers.${key}]`);
-    if (srv.transport === "http" && srv.url) {
+    if ((srv.transport === "http" || srv.transport === "sse") && srv.url) {
       lines.push(`url = ${tomlString(srv.url)}`);
       if (Object.keys(srv.resolvedHeaders).length > 0) {
         const pairs = Object.entries(srv.resolvedHeaders).map(([k, v]) => `${tomlString(k)} = ${tomlString(v)}`).join(", ");
@@ -298,20 +296,45 @@ async function syncCodexConfigToml(registry, secrets) {
     lines.push("");
   }
   const managedBlock = lines.length > 0 ? `${TOML_START}\n${lines.join("\n").trimEnd()}\n${TOML_END}\n` : "";
-  await fs.mkdir(path.dirname(CODEX_CONFIG), {recursive: true});
+  await fs.mkdir(path.dirname(configPath), {recursive: true});
   let existing = "";
   try {
-    existing = await fs.readFile(CODEX_CONFIG, "utf8");
+    existing = await fs.readFile(configPath, "utf8");
   } catch (err) {
     if (err.code !== "ENOENT") throw err;
   }
   const blockRe = new RegExp(`${TOML_START}[\\s\\S]*?${TOML_END}\\r?\\n?`, "g");
   const stripped = existing.replace(blockRe, "").trimEnd();
+  if (!createIfEmpty && !managedBlock && !existing) return {count: 0, changed: false};
   const next = managedBlock
     ? (stripped ? `${stripped}\n\n${managedBlock}` : managedBlock)
     : (stripped ? `${stripped}\n` : "");
-  const changed = await writeAtomic(CODEX_CONFIG, next);
+  const changed = await writeAtomic(configPath, next);
   return {count: servers.length, changed};
+}
+
+/** 仅替换 ~/.codex/config.toml（及项目级 .codex/config.toml）中 Solbraid 托管标记段，完整保留用户手写配置。 */
+async function syncCodexConfigToml(registry, secrets) {
+  const globalServers = (await resolveEffectiveServers(registry, secrets, "codex", null))
+    .filter(srv => !srv.scope || srv.scope === "global");
+  const globalRes = await writeCodexTomlServers(CODEX_CONFIG, globalServers, {createIfEmpty: true});
+  const projectDirs = new Set(
+    (registry.mcpServers || [])
+      .map(s => (typeof s?.scope === "string" && s.scope.startsWith("project:")) ? s.scope.slice("project:".length).trim() : "")
+      .filter(p => path.isAbsolute(p)),
+  );
+  let totalCount = globalRes.count;
+  let anyChanged = globalRes.changed;
+  for (const dir of projectDirs) {
+    const okDir = await fs.stat(dir).then(s => s.isDirectory()).catch(() => false);
+    if (!okDir) continue;
+    const projectServers = (await resolveEffectiveServers(registry, secrets, "codex", dir))
+      .filter(srv => srv.scope === `project:${dir}`);
+    const res = await writeCodexTomlServers(path.join(dir, ".codex", "config.toml"), projectServers).catch(() => ({count: 0, changed: false}));
+    totalCount += res.count;
+    anyChanged = anyChanged || res.changed;
+  }
+  return {count: totalCount, changed: anyChanged};
 }
 
 async function syncSkillSymlinkDir(targetDir, entries) {
@@ -503,12 +526,39 @@ async function syncSubagentDir(dir, items) {
   return items.length;
 }
 
+async function syncCodexSubagentDir(dir, items) {
+  await fs.mkdir(dir, {recursive: true});
+  const desired = new Set();
+  for (const ag of items) {
+    const safeId = sanitizeId(ag.id || ag.name);
+    const fname = `solbraid-${safeId}.toml`;
+    desired.add(fname);
+    const lines = [
+      `name = ${tomlString(String(ag.name || safeId).replace(/[\r\n]/g, " "))}`,
+      `description = ${tomlString(String(ag.description || "").replace(/[\r\n]/g, " "))}`,
+    ];
+    if (ag.model && String(ag.model).trim()) lines.push(`model = ${tomlString(String(ag.model).trim())}`);
+    if (ag.effort && String(ag.effort).trim()) lines.push(`model_reasoning_effort = ${tomlString(String(ag.effort).trim())}`);
+    if (ag.sandboxMode && String(ag.sandboxMode).trim()) lines.push(`sandbox_mode = ${tomlString(String(ag.sandboxMode).trim())}`);
+    const instructions = String(ag.prompt || "").trim();
+    if (instructions) lines.push(`developer_instructions = ${tomlString(instructions)}`);
+    await writeAtomic(path.join(dir, fname), lines.join("\n") + "\n", 0o644);
+  }
+  const existing = await fs.readdir(dir).catch(() => []);
+  for (const f of existing) {
+    if (f.startsWith("solbraid-") && ((f.endsWith(".toml") && !desired.has(f)) || f.endsWith(".md"))) {
+      await fs.rm(path.join(dir, f), {force: true}).catch(() => {});
+    }
+  }
+  return items.length;
+}
+
 async function syncAllSubagents(registry) {
   const all = (registry.subagents || []).filter(a => a && a.enabled !== false && String(a.name || "").trim());
   const globalItems = all.filter(a => !a.scope || a.scope === "global");
   const forTarget = (list, agentId) => list.filter(a => matchesTarget(a.targets, agentId));
   const c1 = await syncSubagentDir(CLAUDE_AGENTS_DIR, forTarget(globalItems, "claude"));
-  const c2 = await syncSubagentDir(CODEX_AGENTS_DIR, forTarget(globalItems, "codex"));
+  const c2 = await syncCodexSubagentDir(CODEX_AGENTS_DIR, forTarget(globalItems, "codex"));
   const c3 = await syncSubagentDir(SHARED_AGENTS_DIR, forTarget(globalItems, "antigravity"));
   const projectDirs = new Set(
     (registry.subagents || [])
@@ -520,33 +570,91 @@ async function syncAllSubagents(registry) {
     if (!okDir) continue;
     const pItems = all.filter(a => a.scope === `project:${dir}`);
     await syncSubagentDir(path.join(dir, ".claude", "agents"), forTarget(pItems, "claude")).catch(() => {});
-    await syncSubagentDir(path.join(dir, ".codex", "agents"), forTarget(pItems, "codex")).catch(() => {});
+    await syncCodexSubagentDir(path.join(dir, ".codex", "agents"), forTarget(pItems, "codex")).catch(() => {});
     await syncSubagentDir(path.join(dir, ".agents", "agents"), forTarget(pItems, "antigravity")).catch(() => {});
   }
   return {claudeSubagents: c1, codexSubagents: c2, antigravitySubagents: c3};
 }
 
-async function syncHooksJsonFile(filePath, items) {
+function hookEntryFingerprint(event, entry) {
+  const matcher = String(entry?.matcher || "");
+  const cmds = Array.isArray(entry?.hooks) ? entry.hooks.map(h => `${h?.type || "command"}:${h?.command || ""}:${h?.timeout || ""}`).join("|") : "";
+  return `${event}::${matcher}::${cmds}`;
+}
+
+async function syncHooksJsonFile(filePath, items, managedState) {
   const existing = await readJsonSafe(filePath, {});
   const hooksObj = existing?.hooks && typeof existing.hooks === "object" ? {...existing.hooks} : {};
+  const prevManaged = new Set(Array.isArray(managedState[filePath]) ? managedState[filePath] : []);
   for (const ev of Object.keys(hooksObj)) {
     if (Array.isArray(hooksObj[ev])) {
-      hooksObj[ev] = hooksObj[ev].filter(entry => !entry?._solbraidManaged);
+      hooksObj[ev] = hooksObj[ev].filter(entry => !entry?._solbraidManaged && !prevManaged.has(hookEntryFingerprint(ev, entry)));
       if (hooksObj[ev].length === 0) delete hooksObj[ev];
     }
   }
+  const nextManaged = [];
   for (const h of items) {
     const ev = String(h.event || "PreToolUse").trim();
     if (!Array.isArray(hooksObj[ev])) hooksObj[ev] = [];
     const timeoutSec = Math.max(1, Math.min(300, Number(h.timeoutSec) || 30));
-    hooksObj[ev].push({
-      _solbraidManaged: true,
-      matcher: String(h.matcher || "*"),
+    const rawMatcher = String(h.matcher || "").trim();
+    const matcher = (!rawMatcher || rawMatcher === "*") ? "" : rawMatcher;
+    const entry = {
+      ...(matcher ? {matcher} : {}),
       hooks: [{type: "command", command: String(h.command || ""), timeout: timeoutSec}],
-    });
+    };
+    hooksObj[ev].push(entry);
+    nextManaged.push(hookEntryFingerprint(ev, entry));
   }
+  managedState[filePath] = nextManaged;
   if (Object.keys(hooksObj).length > 0 || existing?.hooks) {
     await writeJsonAtomic(filePath, {...existing, hooks: hooksObj}, 0o600);
+  }
+  return items.length;
+}
+
+const AGY_GROUPED_HOOK_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
+const AGY_FLAT_HOOK_EVENTS = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop", "Notification", "PreCompact"]);
+
+async function syncAgyHooksJsonFile(filePath, items) {
+  const existing = await readJsonSafe(filePath, {});
+  const nextRoot = existing && typeof existing === "object" && !Array.isArray(existing) ? {...existing} : {};
+  // Clean legacy invalid Claude-style {"hooks": ...} entries previously written by Solbraid
+  if (nextRoot.hooks && typeof nextRoot.hooks === "object") {
+    const cleaned = {...nextRoot.hooks};
+    for (const ev of Object.keys(cleaned)) {
+      if (Array.isArray(cleaned[ev])) {
+        cleaned[ev] = cleaned[ev].filter(entry => !entry?._solbraidManaged);
+        if (cleaned[ev].length === 0) delete cleaned[ev];
+      }
+    }
+    if (Object.keys(cleaned).length === 0) delete nextRoot.hooks;
+    else nextRoot.hooks = cleaned;
+  }
+  delete nextRoot["solbraid-managed"];
+  if (items.length > 0) {
+    const managed = {enabled: true};
+    for (const h of items) {
+      const ev = String(h.event || "PreToolUse").trim();
+      const timeoutSec = Math.max(1, Math.min(300, Number(h.timeoutSec) || 30));
+      const handler = {type: "command", command: String(h.command || ""), timeout: timeoutSec};
+      if (AGY_GROUPED_HOOK_EVENTS.has(ev)) {
+        if (!Array.isArray(managed[ev])) managed[ev] = [];
+        const rawMatcher = String(h.matcher || "").trim();
+        const matcher = (!rawMatcher || rawMatcher === "*") ? "" : rawMatcher;
+        managed[ev].push({...(matcher ? {matcher} : {}), hooks: [handler]});
+      } else if (AGY_FLAT_HOOK_EVENTS.has(ev)) {
+        if (!Array.isArray(managed[ev])) managed[ev] = [];
+        managed[ev].push(handler);
+      } else {
+        if (!Array.isArray(managed[ev])) managed[ev] = [];
+        managed[ev].push(handler);
+      }
+    }
+    nextRoot["solbraid-managed"] = managed;
+  }
+  if (Object.keys(nextRoot).length > 0 || Object.keys(existing || {}).length > 0) {
+    await writeJsonAtomic(filePath, nextRoot, 0o600);
   }
   return items.length;
 }
@@ -554,9 +662,10 @@ async function syncHooksJsonFile(filePath, items) {
 async function syncAllHooks(registry) {
   const all = (registry.hooks || []).filter(h => h && h.enabled !== false && String(h.command || "").trim());
   const globalItems = all.filter(h => !h.scope || h.scope === "global");
-  const c1 = await syncHooksJsonFile(CODEX_HOOKS_FILE, globalItems.filter(h => matchesTarget(h.targets, "codex")));
-  const c2 = await syncHooksJsonFile(SHARED_HOOKS_FILE, globalItems.filter(h => matchesTarget(h.targets, "antigravity")));
-  const c3 = await syncHooksJsonFile(CLAUDE_SETTINGS_FILE, globalItems.filter(h => matchesTarget(h.targets, "claude")));
+  const managedState = await readJsonSafe(MANAGED_HOOKS_STATE_FILE, {});
+  const c1 = await syncHooksJsonFile(CODEX_HOOKS_FILE, globalItems.filter(h => matchesTarget(h.targets, "codex")), managedState);
+  const c2 = await syncAgyHooksJsonFile(AGY_HOOKS_FILE, globalItems.filter(h => matchesTarget(h.targets, "antigravity")));
+  const c3 = await syncHooksJsonFile(CLAUDE_SETTINGS_FILE, globalItems.filter(h => matchesTarget(h.targets, "claude")), managedState);
   const projectDirs = new Set(
     (registry.hooks || [])
       .map(h => (typeof h?.scope === "string" && h.scope.startsWith("project:")) ? h.scope.slice("project:".length).trim() : "")
@@ -566,28 +675,39 @@ async function syncAllHooks(registry) {
     const okDir = await fs.stat(dir).then(s => s.isDirectory()).catch(() => false);
     if (!okDir) continue;
     const pItems = all.filter(h => h.scope === `project:${dir}`);
-    await syncHooksJsonFile(path.join(dir, ".codex", "hooks.json"), pItems.filter(h => matchesTarget(h.targets, "codex"))).catch(() => {});
-    await syncHooksJsonFile(path.join(dir, ".agents", "hooks.json"), pItems.filter(h => matchesTarget(h.targets, "antigravity"))).catch(() => {});
-    await syncHooksJsonFile(path.join(dir, ".claude", "settings.json"), pItems.filter(h => matchesTarget(h.targets, "claude"))).catch(() => {});
+    await syncHooksJsonFile(path.join(dir, ".codex", "hooks.json"), pItems.filter(h => matchesTarget(h.targets, "codex")), managedState).catch(() => {});
+    await syncAgyHooksJsonFile(path.join(dir, ".agents", "hooks.json"), pItems.filter(h => matchesTarget(h.targets, "antigravity"))).catch(() => {});
+    await syncHooksJsonFile(path.join(dir, ".claude", "settings.json"), pItems.filter(h => matchesTarget(h.targets, "claude")), managedState).catch(() => {});
   }
+  await writeJsonAtomic(MANAGED_HOOKS_STATE_FILE, managedState, 0o600).catch(() => {});
   return {codexHooks: c1, antigravityHooks: c2, claudeHooks: c3};
 }
 
-/** 在受控超时与样例 JSON Stdin 下现场试运行单条生命周期钩子（验证退出码 0 放行 / 2 阻断与标准输出）。 */
-export async function testHookCommand({event = "PostToolUse", matcher = "*", command = "", cwd = HOME, timeoutSec = 10, sampleInput = null}) {
+/** 在受控超时与样例 JSON Stdin 下现场试运行单条生命周期钩子（兼容 Claude/Codex 退出码 0/2 与 Antigravity protojson decision）。 */
+export async function testHookCommand({event = "PostToolUse", matcher = "*", command = "", cwd = HOME, timeoutSec = 10, sampleInput = null, engine = ""}) {
   const cmd = String(command || "").trim();
   if (!cmd) return {ok: false, exitCode: -1, blocked: false, latencyMs: 0, stdout: "", stderr: "钩子命令为空"};
   const started = Date.now();
   const effectiveCwd = (typeof cwd === "string" && path.isAbsolute(cwd)) ? cwd : HOME;
   const userEnv = await loadEffectiveUserEnv(effectiveCwd).catch(() => ({}));
-  const payload = sampleInput || {
+  const isAgy = String(engine || "").toLowerCase() === "antigravity";
+  const sampleTool = (!matcher || matcher === "*") ? (isAgy ? "edit_file" : "Edit") : matcher.split("|")[0];
+  const payload = sampleInput || (isAgy ? {
+    hookEventName: event,
+    conversationId: "dry-run-conv",
+    rootConversationId: "dry-run-conv",
+    stepIdx: 0,
+    cwd: effectiveCwd,
+    toolCall: {id: "dry-run-call", name: sampleTool, args: {Path: path.join(effectiveCwd, "sample.txt")}},
+    solbraidDryRun: true,
+  } : {
     hook_event_name: event,
     matcher,
     cwd: effectiveCwd,
-    tool_name: matcher === "*" ? "Edit" : matcher.split("|")[0],
+    tool_name: sampleTool,
     tool_input: {file_path: path.join(effectiveCwd, "sample.txt")},
     solbraid_dry_run: true,
-  };
+  });
   const timeoutMs = Math.max(1000, Math.min(30_000, (Number(timeoutSec) || 10) * 1000));
   return await new Promise(resolve => {
     let settled = false;
@@ -614,10 +734,19 @@ export async function testHookCommand({event = "PostToolUse", matcher = "*", com
       settled = true;
       clearTimeout(timer);
       const errOut = extraErr ? `${stderr}${stderr ? "\n" : ""}${extraErr}` : stderr;
+      let agyDecision = null;
+      if (isAgy && stdout.trim().startsWith("{")) {
+        try {
+          const parsedOut = JSON.parse(stdout.trim());
+          if (typeof parsedOut?.decision === "string") agyDecision = parsedOut.decision.trim().toLowerCase();
+        } catch {}
+      }
+      const blocked = exitCode === 2 || agyDecision === "deny";
       resolve({
-        ok: exitCode === 0,
+        ok: exitCode === 0 && agyDecision !== "deny",
         exitCode,
-        blocked: exitCode === 2,
+        blocked,
+        decision: agyDecision,
         latencyMs: Date.now() - started,
         stdout: stdout.slice(0, 4096),
         stderr: errOut.slice(0, 4096),
@@ -743,12 +872,19 @@ description: Solbraid 零子进程原生控制命令（\`solbraid\` CLI）。用
   - 查询状态 / 列表（支持跨会话、跨 Agent 读取，\`--mine\` 仅看当前会话）：\`solbraid delegate status --job <jobId>\` / \`solbraid delegate list\`
 - 提示：长文本提示词请用 \`--task-file <path>\` 或 \`--stdin\`，避免 shell 转义问题。
 
-## 2. 本机构建 APK 与回滚
+## 2. 跨会话读取（支持短链 \`sb://s/agy/<id>\` 与长链 \`solbraid://session/<engine>/<sessionId>\`）
+- **列出所有引擎会话及其链接**：
+  \`solbraid session list [--agent antigravity|codex|claude] [--query 关键词] [--limit 30]\`
+- **读取任意其他会话上下文（Antigravity / Codex / Claude 均可互读，支持 8 位短链前缀）**：
+  \`solbraid session read "sb://s/agy/<id>" [--tail 24] [--offset N --limit N] [--max-chars 32000] [--query 关键词] [--include-tools] [--include-thoughts]\`
+- 提示：当用户在消息中粘贴 \`sb://s/...\` 或 \`solbraid://session/...\` 链接时，优先直接执行上述命令拉取对应会话记录，无需手动翻找磁盘文件。
+
+## 3. 本机构建 APK 与回滚
 - \`solbraid self-build status\`
 - \`solbraid self-build build-and-apply --variant debug\`
 - \`solbraid self-build build --variant debug\` / \`solbraid self-build rollback\`
 
-## 3. 插件自进化、手机操控、电脑操控与工具链
+## 4. 插件自进化、手机操控、电脑操控与工具链
 - 健康检查：\`solbraid health\`
 - 插件管理：\`solbraid plugin list | read <id> | validate --json-file ... | apply --json-file ... | reload [id] | test --json ... | rollback --id <id>\`
 - 手机操控：\`solbraid mobile status | screenshot | ui-tree | tap --json '{"x":500,"y":800}' | swipe --json '...' | type --json '{"text":"..."}'\`
@@ -1261,4 +1397,91 @@ export async function uninstallPluginFiles({pluginId}) {
   const safeId = sanitizeId(pluginId);
   await fs.rm(path.join(PLUGINS_DIR, safeId), {recursive: true, force: true});
   return {ok: true};
+}
+
+/**
+ * 克隆分身专属扩展投影：仅写入目标分身隔离目录（/opt/solbraid-profiles/<profileId>/），
+ * 严禁触碰默认三 Agent 的全局 ~/.codex / ~/.claude / ~/.gemini 目录。
+ */
+export async function syncProfileExtensions({baseEngineId, profilePaths, registry = {}, secrets = {}}) {
+  if (!profilePaths || profilePaths.isBase) throw new Error("syncProfileExtensions 仅用于克隆分身");
+  const base = String(baseEngineId || "").toLowerCase();
+  const extDir = profilePaths.extensionsDir;
+  await fs.mkdir(extDir, {recursive: true, mode: 0o700});
+  await fs.writeFile(path.join(extDir, "registry.json"), JSON.stringify(registry || {}, null, 2) + "\n", {mode: 0o600});
+  const rulesText = (Array.isArray(registry?.rules) ? registry.rules : [])
+    .filter(r => r && r.enabled !== false && typeof r.content === "string" && r.content.trim())
+    .map(r => `## ${r.name || r.id || "Rule"}\n\n${r.content.trim()}`)
+    .join("\n\n");
+  const mdBlock = rulesText ? `${MD_START}\n${rulesText}\n${MD_END}` : "";
+  const writeManagedMd = async (filePath) => {
+    await fs.mkdir(path.dirname(filePath), {recursive: true});
+    let prev = "";
+    try { prev = await fs.readFile(filePath, "utf8"); } catch {}
+    const stripped = prev.replace(new RegExp(`${MD_START.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?${MD_END.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n?`, "g"), "").trim();
+    const next = [stripped, mdBlock].filter(Boolean).join("\n\n");
+    await fs.writeFile(filePath, next ? next + "\n" : "", "utf8");
+  };
+  const servers = (Array.isArray(registry?.mcpServers) ? registry.mcpServers : []).filter(s => s && s.enabled !== false);
+  const resolveEnv = (s) => {
+    const out = {...(s.env || {})};
+    const bucket = secrets?.[s.id] || {};
+    for (const [k, v] of Object.entries(bucket)) out[k] = String(v);
+    return out;
+  };
+  if (base === "codex") {
+    await writeManagedMd(path.join(profilePaths.codexHome, "AGENTS.md"));
+    const cfgPath = path.join(profilePaths.codexHome, "config.toml");
+    let prev = "";
+    try { prev = await fs.readFile(cfgPath, "utf8"); } catch {}
+    const stripped = prev.replace(new RegExp(`${TOML_START.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?${TOML_END.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n?`, "g"), "").trim();
+    const lines = [];
+    if (servers.length) {
+      lines.push(TOML_START);
+      for (const s of servers) {
+        const key = tomlKey(s.id || s.name || "mcp");
+        lines.push(`[mcp_servers.${key}]`);
+        if (s.url) lines.push(`url = ${tomlString(s.url)}`);
+        else if (s.command) {
+          lines.push(`command = ${tomlString(s.command)}`);
+          if (Array.isArray(s.args) && s.args.length) lines.push(`args = [${s.args.map(tomlString).join(", ")}]`);
+        }
+        const envObj = resolveEnv(s);
+        if (Object.keys(envObj).length) {
+          lines.push(`[mcp_servers.${key}.env]`);
+          for (const [k, v] of Object.entries(envObj)) lines.push(`${tomlString(k)} = ${tomlString(v)}`);
+        }
+      }
+      lines.push(TOML_END);
+    }
+    const next = [stripped, lines.join("\n")].filter(Boolean).join("\n\n");
+    await fs.mkdir(profilePaths.codexHome, {recursive: true});
+    await fs.writeFile(cfgPath, next ? next + "\n" : "", "utf8");
+  } else if (base === "claude") {
+    await writeManagedMd(path.join(profilePaths.claudeConfigDir, "CLAUDE.md"));
+    const claudeJsonPath = profilePaths.claudeJsonFile || path.join(profilePaths.claudeConfigDir, ".claude.json");
+    const existingClaudeJson = await readJsonSafe(claudeJsonPath, {});
+    const mcpMap = {...(existingClaudeJson?.mcpServers || {})};
+    for (const s of servers) {
+      const name = String(s.name || s.id || "mcp");
+      mcpMap[name] = s.url
+        ? {type: s.transport === "sse" ? "sse" : "http", url: s.url, headers: s.headers || {}}
+        : {type: "stdio", command: s.command || "", args: Array.isArray(s.args) ? s.args : [], env: resolveEnv(s)};
+    }
+    await writeJsonAtomic(claudeJsonPath, {...existingClaudeJson, mcpServers: mcpMap}, 0o600);
+  } else {
+    await writeManagedMd(path.join(profilePaths.geminiDir, "config", "GEMINI.md"));
+    const mcpPath = path.join(profilePaths.geminiDir, "config", "mcp_config.json");
+    const existing = await readJsonSafe(mcpPath, {mcpServers: {}});
+    const mcpMap = {...(existing?.mcpServers || {})};
+    for (const s of servers) {
+      const name = String(s.name || s.id || "mcp");
+      mcpMap[name] = s.url
+        ? {serverUrl: s.url, headers: s.headers || {}}
+        : {command: s.command || "", args: Array.isArray(s.args) ? s.args : [], env: resolveEnv(s)};
+    }
+    await fs.mkdir(path.dirname(mcpPath), {recursive: true});
+    await fs.writeFile(mcpPath, JSON.stringify({...existing, mcpServers: mcpMap}, null, 2) + "\n", {mode: 0o600});
+  }
+  return {ok: true, profileId: profilePaths.id, mcpCount: servers.length};
 }

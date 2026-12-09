@@ -26,6 +26,9 @@ data class CliUpdateState(
     val checkedAt: Long?,
     val error: String?,
     val canRestore: Boolean,
+    val speedBytesPerSec: Long = 0L,
+    val cachedBytes: Long = 0L,
+    val detail: String? = null,
 ) {
     val working: Boolean get() = phase in setOf("checking", "downloading", "verifying", "publishing", "cancelling")
     val installing: Boolean get() = phase in setOf("downloading", "verifying", "publishing", "cancelling")
@@ -50,6 +53,9 @@ data class CliUpdateState(
                 value.optLong("downloadedBytes"), value.optLong("totalBytes").takeUnless { value.isNull("totalBytes") },
                 value.optLong("checkedAt").takeUnless { value.isNull("checkedAt") }, value.str("error"),
                 value.optBoolean("canRestore"),
+                value.optLong("speedBytesPerSec", 0L).coerceAtLeast(0L),
+                value.optLong("cachedBytes", 0L).coerceAtLeast(0L),
+                value.str("detail"),
             )
         }
     }
@@ -121,7 +127,7 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
     }
     fun install(id: String, version: String) = repo.scope.launch {
         try {
-            val response = runtime.hubRequest("cli/install", jsonOf("agentId" to id, "version" to version), timeoutMs = 1_500_000)
+            val response = runtime.hubRequest("cli/install", jsonOf("agentId" to id, "version" to version), timeoutMs = com.galiais.agent.CliRpcConnection.NO_TIMEOUT_MS)
             val updated = CliUpdateState.fromJson(response.getJSONObject("update"))
             statesFlow.value = statesFlow.value + (updated.id to updated)
             if (!updated.pendingRestart) {

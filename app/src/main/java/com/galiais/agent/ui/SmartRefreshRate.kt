@@ -115,6 +115,24 @@ internal object SmartRefreshRateController {
 
     internal fun currentRevealStepMs(): Long = currentTier.revealStepMs
 
+    internal data class RefreshDiagnostics(
+        val tier: RefreshTier,
+        val windowFocused: Boolean,
+        val hasAmbientSubscribers: Boolean,
+        val hasSmoothAmbientSubscribers: Boolean,
+        val interactiveHoldCount: Int,
+    )
+
+    internal fun diagnostics(): RefreshDiagnostics = synchronized(lock) {
+        RefreshDiagnostics(
+            tier = currentTier,
+            windowFocused = windowFocused,
+            hasAmbientSubscribers = hasAmbientSubscribers,
+            hasSmoothAmbientSubscribers = hasSmoothAmbientSubscribers,
+            interactiveHoldCount = interactiveHoldCount,
+        )
+    }
+
     internal fun onDispatchTouchEvent(actionMasked: Int) {
         when (actionMasked) {
             MotionEvent.ACTION_DOWN,

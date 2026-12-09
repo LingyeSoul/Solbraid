@@ -9,7 +9,7 @@ import path from "node:path";
 import http from "node:http";
 import https from "node:https";
 import {createHash, createHmac, randomBytes, timingSafeEqual} from "node:crypto";
-import {collectSystemInfo, handleFilesAction, runShellCommand} from "./backends/common.mjs";
+import {collectSystemInfo, handleDebugAction, handleFilesAction, runShellCommand} from "./backends/common.mjs";
 import {handleBrowserCdp, closeAllCdpConnections} from "./backends/browser-cdp.mjs";
 import {createUsbPhoneWatcher} from "./usb-watcher.mjs";
 import * as winBackend from "./backends/windows.mjs";
@@ -103,6 +103,10 @@ function requiredTierFor(method, params = {}) {
     if (!act || act === "info" || act === "monitors") return {tier: "observe", highRisk: false};
     if (["lock", "sleep", "restart", "shutdown"].includes(act)) return {tier: "admin", highRisk: true};
     return {tier: "operate", highRisk: false};
+  }
+  if (method === "pc/debug") {
+    if (!act || ["os_info", "logs", "ports", "services", "containers"].includes(act)) return {tier: "observe", highRisk: false};
+    return {tier: "admin", highRisk: true};
   }
   if (method === "pc/files") {
     if (!act || ["list", "stat", "read", "read_base64", "read_chunk", "search"].includes(act)) return {tier: "observe", highRisk: false};
@@ -272,6 +276,8 @@ export function createPcAgentApp(options = {}) {
       case "pc/browser":
       case "pc/background_browser":
         return await handleBrowserCdp(params, config.cdpPort, method === "pc/background_browser");
+      case "pc/debug":
+        return await handleDebugAction(params);
       default:
         throw Object.assign(new Error(`未知电脑代理方法：${method}`), {status: 404});
     }

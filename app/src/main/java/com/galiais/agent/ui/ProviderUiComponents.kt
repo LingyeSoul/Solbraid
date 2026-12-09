@@ -26,31 +26,9 @@ import com.galiais.agent.engine.CustomProvider
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ProviderAuthMode
 import com.galiais.agent.engine.ProviderProtocol
+import com.galiais.agent.engine.cleanStr
 import com.galiais.agent.engine.parseAntigravityUsageWindows
 import kotlinx.coroutines.launch
-
-/** 常用服务商一键预设，新建服务商时快速预填协议、地址与默认鉴权方式。 */
-@Immutable
-internal data class ProviderQuickPreset(
-    val id: String,
-    val label: String,
-    val name: String,
-    val baseUrl: String,
-    val protocol: ProviderProtocol,
-    val authMode: ProviderAuthMode,
-    val starterModels: List<String> = emptyList(),
-)
-
-internal val PROVIDER_QUICK_PRESETS: List<ProviderQuickPreset> = listOf(
-    ProviderQuickPreset("openai", "OpenAI", "OpenAI", "https://api.openai.com/v1", ProviderProtocol.OPENAI_RESPONSES, ProviderAuthMode.BEARER),
-    ProviderQuickPreset("anthropic", "Anthropic", "Anthropic", "https://api.anthropic.com/v1", ProviderProtocol.ANTHROPIC_MESSAGES, ProviderAuthMode.X_API_KEY),
-    ProviderQuickPreset("gemini", "Gemini", "Google Gemini", "https://generativelanguage.googleapis.com", ProviderProtocol.GOOGLE_GEMINI, ProviderAuthMode.X_GOOG_API_KEY),
-    ProviderQuickPreset("deepseek", "DeepSeek", "DeepSeek", "https://api.deepseek.com/v1", ProviderProtocol.OPENAI_CHAT, ProviderAuthMode.BEARER, listOf("deepseek-chat", "deepseek-reasoner")),
-    ProviderQuickPreset("openrouter", "OpenRouter", "OpenRouter", "https://openrouter.ai/api/v1", ProviderProtocol.OPENAI_CHAT, ProviderAuthMode.BEARER),
-    ProviderQuickPreset("siliconflow", "硅基流动", "硅基流动", "https://api.siliconflow.cn/v1", ProviderProtocol.OPENAI_CHAT, ProviderAuthMode.BEARER),
-    ProviderQuickPreset("zhipu", "智谱 GLM", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", ProviderProtocol.OPENAI_CHAT, ProviderAuthMode.BEARER),
-    ProviderQuickPreset("ollama", "Ollama 本地", "Ollama 本地", "http://127.0.0.1:11434/v1", ProviderProtocol.OPENAI_CHAT, ProviderAuthMode.NONE),
-)
 
 /** 精简展示服务商地址：保留本地/明文 http:// 警示，省略常规 https:// 与尾斜杠，提高卡片扫描效率。 */
 internal fun formatProviderHost(baseUrl: String): String {
@@ -412,6 +390,19 @@ internal fun AgentMultiAccountPoolCard(
     var forceNextQuotaRefresh by remember(agentId) { mutableStateOf(false) }
     var lastObservedAccountVersion by remember(agentId) { mutableLongStateOf(accountVersion) }
     var localTick by remember { mutableIntStateOf(0) }
+    var showSaveSheet by remember { mutableStateOf(false) }
+    var showAddSheet by remember { mutableStateOf(false) }
+    var showBackupSheet by remember { mutableStateOf(false) }
+    var editingAccount by remember { mutableStateOf<org.json.JSONObject?>(null) }
+    var removingAccount by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    fun refreshAfterMutation(forceQuota: Boolean = true) {
+        quotaJson = null
+        invalidateUsageQuotaCache()
+        forceNextQuotaRefresh = forceQuota
+        localTick++
+        onAccountChanged()
+    }
 
     LaunchedEffect(runtime.ready, agentId, refreshTrigger, localTick, accountVersion) {
         if (!runtime.ready) {
@@ -459,7 +450,13 @@ internal fun AgentMultiAccountPoolCard(
         }
     }
     val pendingSwitch = poolJson?.optJSONObject("pendingSwitch")
+    val hasLastBackup = poolJson?.optBoolean("hasLastBackup", false) == true
     val liveObj = poolJson?.optJSONObject("live")
+    val liveExists = liveObj?.optBoolean("exists", false) == true
+    val activeSlot = remember(accountList) { accountList.firstOrNull { it.optBoolean("isActive") } }
+    val switchableCount = remember(accountList) {
+        accountList.count { !it.optBoolean("isActive") && !it.optBoolean("disabled") && !it.optBoolean("needsReauth") && it.optBoolean("hasSavedBundle", true) }
+    }
     val accent = when (agentId) {
         "codex" -> G.codex
         "claude" -> G.claude
@@ -474,22 +471,50 @@ internal fun AgentMultiAccountPoolCard(
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(
-                        "多账号池与额度（${accountList.size}）",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = G.ink,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    val liveSummary = buildString {
-                        val email = liveObj?.optString("email").orEmpty()
-                        val hash = liveObj?.optString("credHash").orEmpty().take(8)
-                        if (email.isNotBlank()) append("当前凭据: $email")
-                        else if (liveObj?.optBoolean("exists") == true) append("当前凭据已生效")
-                        else append("未检测到在用凭据")
-                        if (hash.isNotBlank()) append(" [$hash]")
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "多账号池与额度",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = G.ink,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (accountList.isNotEmpty()) {
+                            TagPill("${accountList.size} 个", fg = G.inkMuted, bg = G.surfaceSubtle)
+                        }
                     }
-                    Text(liveSummary, style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                    val liveSummary = buildString {
+                        val email = liveObj?.cleanStr("email")
+                        val modeLabel = accountAuthModeLabel(liveObj?.cleanStr("authMode"))
+                        val hash = liveObj?.cleanStr("credHash")?.take(8)
+                        when {
+                            email != null -> append("当前凭据：$email")
+                            liveExists -> append("当前凭据已生效")
+                            else -> append("未检测到在用凭据")
+                        }
+                        if (liveExists && modeLabel.isNotBlank()) append(" · $modeLabel")
+                        if (hash != null) append(" · $hash")
+                    }
+                    Text(liveSummary, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (switchableCount > 0) {
+                    CompactActionButton(
+                        text = "下一号",
+                        enabled = !busy,
+                        onClick = {
+                            busy = true
+                            scope.launch {
+                                runCatching { app.conversations.hub.switchNextAccount(agentId) }
+                                    .onSuccess { res ->
+                                        val nextKey = res.cleanStr("activeKey").orEmpty()
+                                        app.conversations.notify(if (nextKey.isNotBlank()) "已轮换至：$nextKey" else "已轮换至下一可用账号")
+                                        refreshAfterMutation(forceQuota = true)
+                                    }
+                                    .onFailure { app.conversations.notify("轮换失败：${it.message}") }
+                                busy = false
+                            }
+                        },
+                    )
                 }
                 TagPill(
                     text = if (busy || quotaLoading) "同步中…" else "刷新额度",
@@ -520,113 +545,151 @@ internal fun AgentMultiAccountPoolCard(
             }
 
             if (pendingSwitch != null) {
+                val expectedMail = pendingSwitch.cleanStr("expectedEmail")
+                val pendingAlias = pendingSwitch.cleanStr("alias")
+                val remainSec = pendingSwitch.optInt("remainingSec", 0)
+                val pendingHint = buildString {
+                    append("已备份原账号")
+                    if (expectedMail != null) append("，请登录 $expectedMail")
+                    else if (pendingAlias != null) append("，请为「$pendingAlias」完成登录")
+                    else append("，请完成新账号登录")
+                    if (remainSec > 0) append("，剩余 ${remainSec / 60}分${remainSec % 60}秒")
+                }
                 Surface(Modifier.fillMaxWidth(), shape = D.shape(8.dp), color = G.warningTint) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            "已备份原账号，请完成新账号登录后点击「确认入池」或回滚。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = G.warning,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TagPill("确认入池", fg = G.onAccent, bg = accent, onClick = {
-                            scope.launch {
-                                runCatching { app.conversations.hub.completeAccountAdd(agentId) }
-                                    .onSuccess { res ->
-                                        if (res.optBoolean("ok")) {
-                                            app.conversations.notify("新账号已入池")
-                                            quotaJson = null
-                                            invalidateUsageQuotaCache()
-                                            forceNextQuotaRefresh = true
-                                            localTick++
-                                            onAccountChanged()
-                                        } else {
-                                            app.conversations.notify(res.optString("error", "未检测到新凭据"))
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(pendingHint, style = MaterialTheme.typography.labelSmall, color = G.warning)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TagPill("确认入池", fg = G.onAccent, bg = accent, onClick = {
+                                scope.launch {
+                                    runCatching { app.conversations.hub.completeAccountAdd(agentId) }
+                                        .onSuccess { res ->
+                                            if (res.optBoolean("ok")) {
+                                                app.conversations.notify("新账号已入池")
+                                                refreshAfterMutation(forceQuota = true)
+                                            } else {
+                                                app.conversations.notify(res.cleanStr("error") ?: "未检测到新凭据")
+                                            }
                                         }
-                                    }
-                                    .onFailure { app.conversations.notify("入池失败：${it.message}") }
-                            }
-                        })
-                        CompactActionButton(text = "回滚", danger = true, onClick = {
-                            scope.launch {
-                                runCatching { app.conversations.hub.rollbackAccountAdd(agentId) }
-                                    .onSuccess {
-                                        app.conversations.notify("已回滚恢复原账号凭据")
-                                        quotaJson = null
-                                        invalidateUsageQuotaCache()
-                                        forceNextQuotaRefresh = true
-                                        localTick++
-                                        onAccountChanged()
-                                    }
-                            }
-                        })
+                                        .onFailure { app.conversations.notify("入池失败：${it.message}") }
+                                }
+                            })
+                            CompactActionButton(text = "回滚原账号", danger = true, onClick = {
+                                scope.launch {
+                                    runCatching { app.conversations.hub.rollbackAccountAdd(agentId) }
+                                        .onSuccess {
+                                            app.conversations.notify("已回滚恢复原账号凭据")
+                                            refreshAfterMutation(forceQuota = true)
+                                        }
+                                        .onFailure { app.conversations.notify("回滚失败：${it.message}") }
+                                }
+                            })
+                        }
                     }
                 }
             }
 
             if (accountList.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     accountList.forEach { acc ->
-                        val key = acc.optString("key")
-                        val alias = acc.optString("alias").ifBlank { acc.optString("email").ifBlank { key } }
-                        val email = acc.optString("email")
-                        val tier = acc.optString("tier")
+                        val key = acc.cleanStr("key") ?: return@forEach
+                        val email = acc.cleanStr("email")
+                        val alias = acc.cleanStr("alias") ?: email ?: key
+                        val tier = acc.cleanStr("tier")
+                        val note = acc.cleanStr("note")
+                        val authLabel = accountAuthModeLabel(acc.cleanStr("authMode"))
                         val isActive = acc.optBoolean("isActive")
+                        val disabled = acc.optBoolean("disabled")
                         val needsReauth = acc.optBoolean("needsReauth")
+                        val tokenExpired = acc.optBoolean("tokenExpired")
+                        val tokenExpiringSoon = acc.optBoolean("tokenExpiringSoon")
+                        val hasBundle = acc.optBoolean("hasSavedBundle", true)
+                        val priority = acc.optInt("priority", 0)
+                        val slotQuota = acc.optJSONObject("quota")
+                        val slot5h = if (slotQuota != null && slotQuota.has("fiveHourUsedPercent") && !slotQuota.isNull("fiveHourUsedPercent")) {
+                            slotQuota.optInt("fiveHourUsedPercent", -1)
+                        } else -1
+                        val slot7d = if (slotQuota != null && slotQuota.has("weeklyUsedPercent") && !slotQuota.isNull("weeklyUsedPercent")) {
+                            slotQuota.optInt("weeklyUsedPercent", -1)
+                        } else -1
+
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = D.shape(9.dp),
                             color = if (isActive) tint.copy(alpha = 0.55f) else G.surfaceSubtle,
                             border = BorderStroke(D.borderWidth, if (isActive) accent.copy(alpha = 0.45f) else G.border),
                         ) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            Column(
+                                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(alias, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        if (isActive) TagPill("当前使用", fg = accent, bg = G.surface)
-                                        if (tier.isNotBlank()) TagPill(tier, fg = G.inkMuted, bg = G.surface)
-                                        if (needsReauth) TagPill("需重登", fg = G.danger, bg = G.dangerTint)
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(alias, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = if (disabled) G.inkSubtle else G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            if (isActive) TagPill("当前使用", fg = accent, bg = G.surface)
+                                            if (priority > 0) TagPill("优先", fg = accent, bg = tint)
+                                            if (tier != null) TagPill(tier, fg = G.inkMuted, bg = G.surface)
+                                            if (authLabel.isNotBlank()) TagPill(authLabel, fg = G.inkMuted, bg = G.surface)
+                                            if (disabled) TagPill("已停用", fg = G.inkMuted, bg = G.surface)
+                                            if (needsReauth || !hasBundle) TagPill("需重登", fg = G.danger, bg = G.dangerTint)
+                                            else if (tokenExpired) TagPill("令牌待刷新", fg = G.warning, bg = G.warningTint)
+                                            else if (tokenExpiringSoon) TagPill("即将刷新", fg = G.warning, bg = G.warningTint)
+                                        }
+                                        val subLine = buildList {
+                                            if (email != null && !email.equals(alias, ignoreCase = true)) add(email)
+                                            if (note != null) add(note)
+                                            if (slot5h >= 0) add("5h 已用 $slot5h%")
+                                            if (slot7d >= 0) add("7d 已用 $slot7d%")
+                                        }.joinToString(" · ")
+                                        if (subLine.isNotBlank()) {
+                                            Text(subLine, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
                                     }
-                                    if (email.isNotBlank() && email != alias) {
-                                        Text(email, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (!isActive && !disabled && !needsReauth && hasBundle) {
+                                        TagPill("快切", fg = G.onAccent, bg = accent, onClick = if (!busy) ({
+                                            busy = true
+                                            scope.launch {
+                                                runCatching { app.conversations.hub.switchAccount(agentId, key) }
+                                                    .onSuccess {
+                                                        app.conversations.notify("已切换至账号：$alias")
+                                                        refreshAfterMutation(forceQuota = true)
+                                                    }
+                                                    .onFailure { app.conversations.notify("切换已拦截：${it.message}") }
+                                                busy = false
+                                            }
+                                        }) else null)
                                     }
                                 }
-                                if (!isActive && !needsReauth) {
-                                    TagPill("快切", fg = G.onAccent, bg = accent, onClick = if (!busy) ({
-                                        busy = true
-                                        scope.launch {
-                                            runCatching { app.conversations.hub.switchAccount(agentId, key) }
-                                                .onSuccess {
-                                                    app.conversations.notify("已切换至账号：$alias")
-                                                    // 立即清空旧账号额度展示与全局用量缓存，并强制从云端拉取新账号实时配额
-                                                    quotaJson = null
-                                                    invalidateUsageQuotaCache()
-                                                    forceNextQuotaRefresh = true
-                                                    localTick++
-                                                    onAccountChanged()
-                                                }
-                                                .onFailure { app.conversations.notify("切换已拦截：${it.message}") }
-                                            busy = false
-                                        }
-                                    }) else null)
-                                }
-                                if (!isActive) {
-                                    CompactActionButton(text = "移除", danger = true, onClick = {
-                                        scope.launch {
-                                            runCatching { app.conversations.hub.removeAccount(agentId, key) }
-                                                .onSuccess {
-                                                    invalidateUsageQuotaCache()
-                                                    localTick++
-                                                }
-                                        }
-                                    })
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    CompactActionButton(text = "编辑", ghost = true, enabled = !busy, onClick = { editingAccount = acc })
+                                    CompactActionButton(
+                                        text = if (disabled) "启用" else "停用",
+                                        ghost = true,
+                                        enabled = !busy && !isActive,
+                                        onClick = {
+                                            busy = true
+                                            scope.launch {
+                                                runCatching { app.conversations.hub.updateAccount(agentId, key, disabled = !disabled) }
+                                                    .onSuccess {
+                                                        app.conversations.notify(if (disabled) "已启用账号：$alias" else "已停用账号：$alias")
+                                                        localTick++
+                                                    }
+                                                    .onFailure { app.conversations.notify("更新失败：${it.message}") }
+                                                busy = false
+                                            }
+                                        },
+                                    )
+                                    CompactActionButton(
+                                        text = "移除",
+                                        danger = true,
+                                        ghost = true,
+                                        enabled = !busy,
+                                        onClick = { removingAccount = key to alias },
+                                    )
                                 }
                             }
                         }
@@ -635,30 +698,28 @@ internal fun AgentMultiAccountPoolCard(
             }
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                TagPill("纳管当前凭据", fg = accent, bg = tint, onClick = {
-                    scope.launch {
-                        runCatching { app.conversations.hub.completeAccountAdd(agentId) }
-                            .onSuccess { res ->
-                                if (res.optBoolean("ok")) {
-                                    app.conversations.notify("已存入多账号池")
-                                    localTick++
-                                } else {
-                                    app.conversations.notify(res.optString("error", "未检测到有效凭据"))
-                                }
+                TagPill("保存当前凭据", fg = accent, bg = tint, onClick = { showSaveSheet = true })
+                CompactActionButton(text = "新增隔离账号", enabled = !busy, onClick = { showAddSheet = true })
+                CompactActionButton(text = "备份与导入", enabled = !busy, onClick = { showBackupSheet = true })
+                if (!liveExists && hasLastBackup && pendingSwitch == null) {
+                    CompactActionButton(
+                        text = "恢复上次备份",
+                        tonal = true,
+                        enabled = !busy,
+                        onClick = {
+                            busy = true
+                            scope.launch {
+                                runCatching { app.conversations.hub.restoreLastAccountBackup(agentId) }
+                                    .onSuccess {
+                                        app.conversations.notify("已恢复上次备份的账号凭据")
+                                        refreshAfterMutation(forceQuota = true)
+                                    }
+                                    .onFailure { app.conversations.notify("恢复失败：${it.message}") }
+                                busy = false
                             }
-                    }
-                })
-                CompactActionButton(text = "新增隔离账号", onClick = {
-                    scope.launch {
-                        runCatching { app.conversations.hub.prepareAccountAdd(agentId, clearLive = true) }
-                            .onSuccess {
-                                app.conversations.notify("已备份当前账号，请登录新账号")
-                                localTick++
-                                onAccountChanged()
-                            }
-                            .onFailure { app.conversations.notify("准备新增失败：${it.message}") }
-                    }
-                })
+                        },
+                    )
+                }
             }
 
             if (quotaLoading && quotaJson == null) {
@@ -668,7 +729,7 @@ internal fun AgentMultiAccountPoolCard(
             quotaJson?.let { q ->
                 Hairline()
                 val quotaWindows = parseAntigravityUsageWindows(q)
-                val qEmail = q.optString("email").orEmpty().takeIf { it.isNotBlank() && it != "null" }
+                val qEmail = q.cleanStr("email")
                 if (quotaWindows.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (qEmail != null) {
@@ -706,7 +767,7 @@ internal fun AgentMultiAccountPoolCard(
                         Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("5 小时窗口", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
                             Text(
-                                if (fivePct >= 0) "已用 $fivePct% (剩余 ${100 - fivePct}%)" else "${fiveReq} 次请求",
+                                if (fivePct >= 0) "已用 $fivePct% · 剩余 ${100 - fivePct}%" else "${fiveReq} 次请求",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (fivePct >= 85) G.danger else G.ink,
@@ -718,7 +779,7 @@ internal fun AgentMultiAccountPoolCard(
                         Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("7 天周窗口", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
                             Text(
-                                if (weekPct >= 0) "已用 $weekPct% (剩余 ${100 - weekPct}%)" else "${weekReq} 次请求",
+                                if (weekPct >= 0) "已用 $weekPct% · 剩余 ${100 - weekPct}%" else "${weekReq} 次请求",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (weekPct >= 85) G.danger else G.ink,
@@ -729,6 +790,87 @@ internal fun AgentMultiAccountPoolCard(
                 }
             }
         }
+    }
+
+    if (showSaveSheet) {
+        AccountPoolSaveCurrentSheet(
+            app = app,
+            agentId = agentId,
+            initialAlias = activeSlot?.cleanStr("alias") ?: liveObj?.cleanStr("email").orEmpty(),
+            initialNote = activeSlot?.cleanStr("note").orEmpty(),
+            onDismiss = { showSaveSheet = false },
+            onSaved = {
+                showSaveSheet = false
+                refreshAfterMutation(forceQuota = false)
+            },
+        )
+    }
+
+    if (showAddSheet) {
+        AccountPoolAddSheet(
+            app = app,
+            agentId = agentId,
+            onDismiss = { showAddSheet = false },
+            onPrepared = {
+                showAddSheet = false
+                refreshAfterMutation(forceQuota = false)
+            },
+        )
+    }
+
+    editingAccount?.let { acc ->
+        val slotKey = acc.cleanStr("key")
+        if (slotKey != null) {
+            AccountPoolEditSheet(
+                app = app,
+                agentId = agentId,
+                slotKey = slotKey,
+                initialAlias = acc.cleanStr("alias") ?: acc.cleanStr("email") ?: slotKey,
+                initialNote = acc.cleanStr("note").orEmpty(),
+                initialDisabled = acc.optBoolean("disabled"),
+                initialPriority = acc.optInt("priority", 0),
+                onDismiss = { editingAccount = null },
+                onSaved = {
+                    editingAccount = null
+                    localTick++
+                },
+            )
+        }
+    }
+
+    if (showBackupSheet) {
+        AccountPoolBackupImportSheet(
+            app = app,
+            agentId = agentId,
+            onDismiss = { showBackupSheet = false },
+            onImported = {
+                showBackupSheet = false
+                refreshAfterMutation(forceQuota = true)
+            },
+        )
+    }
+
+    removingAccount?.let { (slotKey, slotAlias) ->
+        GaliaisConfirmDialog(
+            title = "移除账号「$slotAlias」",
+            message = "将从保险库删除该账号的本地凭据备份；若为当前使用账号，会同时退出实时登录状态。",
+            confirmText = "确认移除",
+            danger = true,
+            onConfirm = {
+                removingAccount = null
+                busy = true
+                scope.launch {
+                    runCatching { app.conversations.hub.removeAccount(agentId, slotKey) }
+                        .onSuccess {
+                            app.conversations.notify("已移除账号：$slotAlias")
+                            refreshAfterMutation(forceQuota = false)
+                        }
+                        .onFailure { app.conversations.notify("移除失败：${it.message}") }
+                    busy = false
+                }
+            },
+            onDismiss = { removingAccount = null },
+        )
     }
 }
 
@@ -762,8 +904,8 @@ internal fun AgyHiddenModelRouterCard(
     if (!runtime.ready) return
     val enabled = cfgJson?.optBoolean("enabled", true) ?: true
     val running = cfgJson?.optBoolean("running", false) ?: false
-    val endpoint = cfgJson?.optString("endpoint").orEmpty()
-    val overrideTarget = cfgJson?.optString("overrideAllModelsTo").orEmpty()
+    val endpoint = cfgJson?.cleanStr("endpoint").orEmpty()
+    val overrideTarget = cfgJson?.cleanStr("overrideAllModelsTo").orEmpty()
     val hiddenArr = cfgJson?.optJSONArray("hiddenModels")
     val hiddenList = remember(cfgJson) {
         buildList {
@@ -827,10 +969,10 @@ internal fun AgyHiddenModelRouterCard(
                         },
                     )
                     hiddenList.forEach { m ->
-                        val id = m.optString("id")
-                        val badge = m.optString("badge").ifBlank { m.optString("name") }
+                        val id = m.cleanStr("id") ?: return@forEach
+                        val badge = m.cleanStr("badge") ?: m.cleanStr("name") ?: id
                         val active = overrideTarget.equals(id, ignoreCase = true) ||
-                            overrideTarget.equals(m.optString("placeholderId"), ignoreCase = true)
+                            overrideTarget.equals(m.cleanStr("placeholderId"), ignoreCase = true)
                         SelectableChip(
                             text = badge,
                             selected = active,

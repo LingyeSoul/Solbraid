@@ -107,6 +107,43 @@ private val typoOptions = listOf(
     "rounded" to "现代圆润",
 )
 
+private val inlineCodeStyleOptions = listOf(
+    "tinted_pill" to "柔和胶囊",
+    "soft_shadow" to "微浮雕",
+    "outlined" to "轻描边",
+    "plain_text" to "纯文字",
+)
+
+private val linkStyleOptions = listOf(
+    "underline" to "下划线",
+    "none" to "无下划线",
+    "pill" to "淡底胶囊",
+)
+
+private val inlineCodeColorSwatches = listOf(
+    0L to "自动",
+    0xFFC96442L to "暖陶",
+    0xFF4F46E5L to "靛蓝",
+    0xFF0F8A68L to "碧青",
+    0xFF0284C7L to "天青",
+    0xFF7C3AEDL to "紫罗兰",
+    0xFFBE185DL to "玫红",
+    0xFFB45309L to "琥珀",
+    0xFF475569L to "青灰",
+)
+
+private val linkColorSwatches = listOf(
+    0L to "自动",
+    0xFF2563EBL to "钴蓝",
+    0xFF0F8A68L to "碧青",
+    0xFF4F46E5L to "靛青",
+    0xFF0284C7L to "天青",
+    0xFFC96442L to "暖陶",
+    0xFF7C3AEDL to "紫罗兰",
+    0xFFDB2777L to "玫瑰",
+    0xFFD97706L to "琥珀",
+)
+
 @Composable
 fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBack: () -> Unit) {
     val settings by app.settings.state.collectAsState()
@@ -254,7 +291,14 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                                         presetConfig = preset.config,
                                         onClick = {
                                             if (!matched) set {
-                                                preset.config.copy(fontScale = it.fontScale, codeFontScale = it.codeFontScale)
+                                                preset.config.copy(
+                                                    fontScale = it.fontScale,
+                                                    codeFontScale = it.codeFontScale,
+                                                    inlineCodeStyle = it.inlineCodeStyle,
+                                                    inlineCodeColor = it.inlineCodeColor,
+                                                    linkColor = it.linkColor,
+                                                    linkStyle = it.linkStyle,
+                                                )
                                             }
                                         },
                                     )
@@ -292,6 +336,14 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                             SectionLabel("色彩与基底")
                             if (t.isMaterial) MaterialColorSection(t, set, onCustom = { hexTarget = "seed" })
                             else GaliaisColorSection(t, set, onCustom = { hexTarget = "accent" })
+                            SectionLabel("行内代码与链接配色")
+                            InlineTextColorCard(
+                                t = t,
+                                set = set,
+                                onCustomLink = { hexTarget = "link" },
+                                onCustomInlineCode = { hexTarget = "inlineCode" },
+                                onJumpToTypo = { activeTab = "typo" },
+                            )
                         }
                         "style" -> {
                             SectionLabel("外观定制")
@@ -335,6 +387,43 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                                 ScaleSlider("界面字号", t.fontScale, 0.85f, 1.3f, steps = 8) { v -> set { it.copy(fontScale = v) } }
                                 Hairline(Modifier.padding(vertical = 12.dp))
                                 ScaleSlider("代码字号", t.codeFontScale, 0.8f, 1.4f, steps = 11) { v -> set { it.copy(codeFontScale = v) } }
+                            }
+                            SectionLabel("行内代码与链接")
+                            CrispCard {
+                                AxisChipBlock(
+                                    title = "行内代码样式",
+                                    subtitle = "圆角防粘连底纹，可切胶囊、微浮雕、描边或纯文字",
+                                    options = inlineCodeStyleOptions,
+                                    selected = t.inlineCodeStyle,
+                                ) { v -> set { it.copy(inlineCodeStyle = v) } }
+                                Hairline(Modifier.padding(vertical = 13.dp))
+                                InlineColorSwatchBlock(
+                                    title = "行内代码着色",
+                                    subtitle = "自动根据深浅主题校准对比度与配套淡底色",
+                                    swatches = inlineCodeColorSwatches,
+                                    selected = t.inlineCodeColor,
+                                    autoPreviewColor = G.surfaceSubtle,
+                                    onSelect = { c -> set { it.copy(inlineCodeColor = c) } },
+                                    onCustom = { hexTarget = "inlineCode" },
+                                )
+                                Hairline(Modifier.padding(vertical = 13.dp))
+                                InlineColorSwatchBlock(
+                                    title = "链接颜色",
+                                    subtitle = "作用于文件引用、网页链接与输入框预览",
+                                    swatches = linkColorSwatches,
+                                    selected = t.linkColor,
+                                    autoPreviewColor = G.accent,
+                                    onSelect = { c -> set { it.copy(linkColor = c) } },
+                                    onCustom = { hexTarget = "link" },
+                                )
+                                Hairline(Modifier.padding(vertical = 13.dp))
+                                OptionBlock("链接样式", "选择下划线、简洁无下划线或淡底胶囊") {
+                                    SegmentedPillBar(
+                                        options = linkStyleOptions,
+                                        selected = t.linkStyle,
+                                        onSelect = { v -> set { it.copy(linkStyle = v) } },
+                                    )
+                                }
                             }
                             SectionLabel("代码与会话")
                             CrispCard {
@@ -402,16 +491,37 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
     }
 
     hexTarget?.let { target ->
-        val isSeed = target == "seed"
-        val initial = if (isSeed) t.seedColor else (t.accent.takeIf { it != 0L } ?: 0xFF6E7BF2)
+        val previewMode = when (target) {
+            "seed" -> HexColorPreviewMode.SEED
+            "link" -> HexColorPreviewMode.LINK
+            "inlineCode" -> HexColorPreviewMode.INLINE_CODE
+            else -> HexColorPreviewMode.ACCENT
+        }
+        val initial = when (target) {
+            "seed" -> t.seedColor
+            "link" -> t.linkColor.takeIf { it != 0L } ?: 0xFF2563EBL
+            "inlineCode" -> t.inlineCodeColor.takeIf { it != 0L } ?: 0xFFC96442L
+            else -> t.accent.takeIf { it != 0L } ?: 0xFF6E7BF2L
+        }
+        val dialogTitle = when (target) {
+            "seed" -> "自定义主题色"
+            "link" -> "自定义链接颜色"
+            "inlineCode" -> "自定义行内代码颜色"
+            else -> "自定义强调色"
+        }
         HexColorDialog(
-            title = if (isSeed) "自定义主题色" else "自定义强调色",
+            title = dialogTitle,
             initial = initial,
             onDismiss = { hexTarget = null },
             themeConfig = t,
-            isSeed = isSeed,
+            previewMode = previewMode,
         ) { color ->
-            if (isSeed) set { it.copy(seedColor = color, dynamicColor = false) } else set { it.copy(accent = color) }
+            when (target) {
+                "seed" -> set { it.copy(seedColor = color, dynamicColor = false) }
+                "link" -> set { it.copy(linkColor = color) }
+                "inlineCode" -> set { it.copy(inlineCodeColor = color) }
+                else -> set { it.copy(accent = color) }
+            }
             hexTarget = null
         }
     }
@@ -580,6 +690,72 @@ private fun GaliaisColorSection(t: ThemeConfig, set: ((ThemeConfig) -> ThemeConf
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun InlineColorSwatchBlock(
+    title: String,
+    subtitle: String,
+    swatches: List<Pair<Long, String>>,
+    selected: Long,
+    autoPreviewColor: Color,
+    trailing: (@Composable () -> Unit)? = null,
+    onSelect: (Long) -> Unit,
+    onCustom: () -> Unit,
+) {
+    OptionBlock(title = title, subtitle = subtitle, trailing = trailing) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            swatches.forEach { (color, label) ->
+                ColorSwatch(
+                    color = if (color == 0L) autoPreviewColor else Color(color.toInt()),
+                    selected = selected == color,
+                    label = label,
+                    onClick = { onSelect(color) },
+                )
+            }
+            val custom = swatches.none { it.first == selected }
+            ColorSwatch(
+                color = if (custom) Color(selected.toInt()) else null,
+                selected = custom,
+                label = if (custom) selected.toHex() else "自定义",
+                onClick = onCustom,
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineTextColorCard(
+    t: ThemeConfig,
+    set: ((ThemeConfig) -> ThemeConfig) -> Unit,
+    onCustomLink: () -> Unit,
+    onCustomInlineCode: () -> Unit,
+    onJumpToTypo: () -> Unit,
+) {
+    CrispCard {
+        InlineColorSwatchBlock(
+            title = "链接颜色",
+            subtitle = "自定义文件链接与网页链接颜色",
+            swatches = linkColorSwatches,
+            selected = t.linkColor,
+            autoPreviewColor = G.accent,
+            trailing = {
+                CompactActionButton(text = "样式设置", onClick = onJumpToTypo)
+            },
+            onSelect = { c -> set { it.copy(linkColor = c) } },
+            onCustom = onCustomLink,
+        )
+        Hairline(Modifier.padding(vertical = 14.dp))
+        InlineColorSwatchBlock(
+            title = "行内代码着色",
+            subtitle = "自定义行内代码文字与胶囊底色色调",
+            swatches = inlineCodeColorSwatches,
+            selected = t.inlineCodeColor,
+            autoPreviewColor = G.surfaceSubtle,
+            onSelect = { c -> set { it.copy(inlineCodeColor = c) } },
+            onCustom = onCustomInlineCode,
+        )
     }
 }
 

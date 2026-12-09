@@ -59,6 +59,8 @@ import com.galiais.agent.engine.AgentManifest
 import com.galiais.agent.engine.AgentProtocol
 import com.galiais.agent.engine.AgentProviderBridge
 import com.galiais.agent.engine.AgyArtifactEntry
+import com.galiais.agent.engine.AgyGrantRule
+import com.galiais.agent.engine.AgyGrantsSnapshot
 import com.galiais.agent.engine.AgyPluginSummary
 import com.galiais.agent.engine.ArtifactKind
 import com.galiais.agent.engine.ChatArtifact
@@ -105,6 +107,7 @@ fun UniversalAgentDetailScreen(
     val authState = authMap[agentId]
     val accent = agentAccent(manifest.engineKind)
     val tint = agentTint(manifest.engineKind)
+    val isAgy = manifest.engineKind.isAntigravityFamily
     val selectedProviderId = settings.agentProviders[agentId]
     val selectedProvider = settings.provider(selectedProviderId)
     val selectedModel = settings.agentModels[agentId] ?: ""
@@ -119,6 +122,12 @@ fun UniversalAgentDetailScreen(
     var agyAgents by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var agyPlugins by remember { mutableStateOf<List<AgyPluginSummary>>(emptyList()) }
     var agyArtifacts by remember { mutableStateOf<List<AgyArtifactEntry>>(emptyList()) }
+    var agyGrantsSnapshot by remember { mutableStateOf(AgyGrantsSnapshot()) }
+    var agyGrantsError by remember { mutableStateOf<String?>(null) }
+    val agyGrants = agyGrantsSnapshot.rules
+    var grantsBusy by remember { mutableStateOf(false) }
+    var confirmClearGrants by remember { mutableStateOf(false) }
+    var confirmCleanOldSessions by remember { mutableStateOf(false) }
     var installPluginDialog by remember { mutableStateOf(false) }
     var uninstallPluginTarget by remember { mutableStateOf<AgyPluginSummary?>(null) }
     var pluginBusy by remember { mutableStateOf(false) }
@@ -131,13 +140,21 @@ fun UniversalAgentDetailScreen(
             try {
                 try { app.conversations.hub.refreshStatuses(agentId) } catch (_: Exception) {}
                 authStatus = runCatching { app.conversations.hub.queryAuthStatus(agentId) }.getOrNull() ?: authStatus
-                if (agentId == "antigravity") {
+                if (isAgy) {
                     val fetchedModels = runCatching { app.conversations.hub.fetchAgyCatalog(forceRefresh = refreshTick > 0 || authCompletedVersion > 0 || authState?.done == true) }.getOrElse { emptyList() }
                     if (fetchedModels.isNotEmpty()) agyModels = fetchedModels
                     val fetchedAgents = app.conversations.hub.agyAgents()
                     if (fetchedAgents.isNotEmpty()) agyAgents = fetchedAgents
                     agyPlugins = runCatching { app.conversations.hub.listAgyPlugins() }.getOrElse { agyPlugins }
                     agyArtifacts = runCatching { app.conversations.hub.listAgyArtifacts() }.getOrElse { agyArtifacts }
+                    try {
+                        agyGrantsSnapshot = app.conversations.hub.listAgyGrants(agentId)
+                        agyGrantsError = null
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (err: Exception) {
+                        agyGrantsError = err.message ?: "读取持久化权限配置失败"
+                    }
                 }
             } finally {
                 loadingDetail = false
@@ -148,6 +165,8 @@ fun UniversalAgentDetailScreen(
             agyAgents = emptyList()
             agyPlugins = emptyList()
             agyArtifacts = emptyList()
+            agyGrantsSnapshot = AgyGrantsSnapshot()
+            agyGrantsError = null
             loadingDetail = false
         }
     }
@@ -168,7 +187,7 @@ fun UniversalAgentDetailScreen(
                         Text(manifest.name, style = MaterialTheme.typography.titleMedium, color = G.ink, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             TagPill(manifest.vendor, fg = G.inkMuted, bg = G.surfaceSubtle)
-                            TagPill(if (agentId == "antigravity") "Antigravity 原生" else manifest.protocol.badge, fg = accent, bg = tint)
+                            TagPill(if (isAgy) "Antigravity 原生" else manifest.protocol.badge, fg = accent, bg = tint)
                         }
                     }
                     val builtInReady = manifest.preinstalled && runtime.ready && status?.error == null
@@ -239,24 +258,27 @@ fun UniversalAgentDetailScreen(
                 SectionLabel("账号登录与认证")
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val cleanAuthEmail = authStatus?.email?.takeIf { it.isNotBlank() && !it.equals("null", true) }
+                        val cleanAuthMethod = authStatus?.authMethod?.takeIf { it.isNotBlank() && !it.equals("null", true) }
                         val statusSummary = when {
                             !runtime.ready -> "运行环境未就绪"
-                            authStatus?.loggedIn == true -> when (authStatus?.authMethod) {
+                            authStatus?.loggedIn == true -> when (cleanAuthMethod) {
                                 "llm-gateway" -> "已通过本地网关连接"
-                                "oauth-personal" -> "已登录（Google 个人）" + (authStatus?.email?.let { " · $it" } ?: "")
-                                "oauth-business" -> "已登录（Gemini Enterprise）" + (authStatus?.email?.let { " · $it" } ?: "")
-                                "gemini-api-key" -> "已认证（Gemini API Key）"
-                                "agent-platform" -> "已认证（Agent Platform）"
-                                else -> "已认证（${authStatus?.authMethod}）"
+                                "oauth-personal", "consumer" -> "已登录 · Google 个人" + (cleanAuthEmail?.let { " · $it" } ?: "")
+                                "oauth-business", "enterprise", "business" -> "已登录 · Gemini Enterprise" + (cleanAuthEmail?.let { " · $it" } ?: "")
+                                "gemini-api-key" -> "已认证 · Gemini API Key"
+                                "agent-platform" -> "已认证 · Agent Platform"
+                                null, "none" -> "已登录" + (cleanAuthEmail?.let { " · $it" } ?: "")
+                                else -> "已认证 · $cleanAuthMethod" + (cleanAuthEmail?.let { " · $it" } ?: "")
                             }
-                            agentId == "antigravity" && settings.hasAntigravityKey -> "已保存 Gemini API Key"
+                            isAgy && settings.hasAntigravityKey -> "已保存 Gemini API Key"
                             else -> "未登录"
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
                                 statusSummary,
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = if (authStatus?.loggedIn == true || (agentId == "antigravity" && settings.hasAntigravityKey)) G.success else G.inkMuted,
+                                color = if (authStatus?.loggedIn == true || (isAgy && settings.hasAntigravityKey)) G.success else G.inkMuted,
                                 modifier = Modifier.weight(1f),
                             )
                             if (runtime.ready) {
@@ -265,7 +287,7 @@ fun UniversalAgentDetailScreen(
                                 TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
                             }
                         }
-                        if (agentId == "antigravity" && runtime.ready) {
+                        if (isAgy && runtime.ready) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("认证方式", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -275,7 +297,7 @@ fun UniversalAgentDetailScreen(
                                         "gemini-api-key" to "Gemini API Key",
                                         "agent-platform" to "Agent Platform",
                                     ).forEach { (methodId, label) ->
-                                        val active = authStatus?.authMethod == methodId && authStatus?.loggedIn == true
+                                        val active = (cleanAuthMethod == methodId || (methodId == "oauth-personal" && cleanAuthMethod == "consumer")) && authStatus?.loggedIn == true
                                         TagPill(
                                             text = label,
                                             fg = if (active) G.onAccent else G.ink,
@@ -341,7 +363,7 @@ fun UniversalAgentDetailScreen(
                                 onDismiss = { app.conversations.hub.dismissAuthState(agentId) },
                             )
                         }
-                        if (agentId == "antigravity" && selectedProvider == null) {
+                        if (isAgy && selectedProvider == null) {
                             Hairline()
                             Text(
                                 if (settings.hasAntigravityKey) "已保存 Gemini API Key" else "Gemini API Key",
@@ -388,7 +410,7 @@ fun UniversalAgentDetailScreen(
                 )
             }
 
-            if (agentId == "antigravity") {
+            if (isAgy) {
                 AgyHiddenModelRouterCard(
                     app = app,
                     onChanged = { refreshTick++ },
@@ -396,13 +418,40 @@ fun UniversalAgentDetailScreen(
                 SectionLabel("执行权限与推理强度")
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        var showAgyCustomEffort by remember { mutableStateOf(false) }
+                        val agyBaseEfforts = selectedProvider?.reasoningEffortsFor(
+                            selectedModel.ifBlank { selectedProvider.models.firstOrNull().orEmpty() },
+                            extraCustomEfforts = settings.customReasoningEfforts,
+                        ) ?: com.galiais.agent.engine.mergeReasoningEfforts(
+                            agyModels.firstOrNull { it.id == selectedModel }?.efforts.orEmpty(),
+                            settings.customReasoningEfforts,
+                        )
                         AgentOptionChips(
                             title = "默认推理强度",
-                            options = listOf(null to "默认") + (selectedProvider?.reasoningEffortsFor(selectedModel.ifBlank { selectedProvider.models.firstOrNull().orEmpty() })
-                                ?: agyModels.firstOrNull { it.id == selectedModel }?.efforts.orEmpty()).map { it to effortLabel(it) },
+                            options = listOf(null to "默认") + agyBaseEfforts.map { it to effortLabel(it) },
                             selected = settings.antigravityEffort,
+                            enabled = true,
+                            onManageCustom = { showAgyCustomEffort = true },
                             onSelect = app.settings::setAntigravityEffort,
                         )
+                        if (showAgyCustomEffort) {
+                            CustomModelOptionDialog(
+                                title = "自定义推理强度",
+                                placeholder = "例如：deep、turbo、xhigh",
+                                hint = "添加后全局可用，点击已添加标签可删除。",
+                                customItems = settings.customReasoningEfforts,
+                                onAdd = { raw ->
+                                    val added = app.settings.addCustomReasoningEffort(raw)
+                                    app.settings.setAntigravityEffort(added)
+                                    app.conversations.notify("已添加默认推理强度：$added")
+                                },
+                                onDelete = { value ->
+                                    app.settings.removeCustomReasoningEffort(value)
+                                    app.conversations.notify("已删除自定义推理强度：$value")
+                                },
+                                onDismiss = { showAgyCustomEffort = false },
+                            )
+                        }
                         Hairline()
                         Text("默认权限模式", style = MaterialTheme.typography.titleSmall, color = G.ink)
                         listOf(
@@ -445,7 +494,7 @@ fun UniversalAgentDetailScreen(
                             title = "通信协议",
                             options = listOf(
                                 "acp" to "ACP（默认，支持实时审批）",
-                                "stream-json" to "Stream-JSON",
+                                "stream-json" to "Headless (Stream-JSON)",
                             ),
                             selected = settings.antigravityTransport,
                             onSelect = { mode -> if (mode != null) app.settings.setAntigravityTransport(mode) },
@@ -463,8 +512,190 @@ fun UniversalAgentDetailScreen(
                 }
             }
 
-            if (agentId == "antigravity" && runtime.ready) {
-                SectionLabel("Antigravity 插件与 Brain 产物")
+            if (isAgy && runtime.ready) {
+                SectionLabel("会话库与原生同步")
+                CrispCard {
+                    var dbBusy by remember { mutableStateOf(false) }
+                    var dbOutput by remember { mutableStateOf<String?>(null) }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("管理 Antigravity 原生 CLI 会话与 SQLite 存储库。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SecondaryPillButton(
+                                text = "同步原生会话",
+                                enabled = !dbBusy,
+                                onClick = {
+                                    dbBusy = true
+                                    scope.launch {
+                                        runCatching { app.conversations.hub.syncAgyNativeSessions(agentId = agentId) }
+                                            .onSuccess { count ->
+                                                app.conversations.refresh()
+                                                app.conversations.notify(if (count > 0) "已导入 $count 个原生会话" else "原生会话已是最新")
+                                            }
+                                            .onFailure { app.conversations.notify("同步失败：${it.message}") }
+                                        dbBusy = false
+                                    }
+                                },
+                            )
+                            SecondaryPillButton(
+                                text = "瘦身会话库",
+                                enabled = !dbBusy,
+                                onClick = {
+                                    dbBusy = true
+                                    scope.launch {
+                                        runCatching { app.conversations.hub.compactAgyDb(agentId = agentId, dryRun = false) }
+                                            .onSuccess { out -> dbOutput = out; app.conversations.notify("会话库瘦身已完成") }
+                                            .onFailure { app.conversations.notify("瘦身失败：${it.message}") }
+                                        dbBusy = false
+                                    }
+                                },
+                            )
+                            SecondaryPillButton(
+                                text = "检查旧会话",
+                                enabled = !dbBusy,
+                                onClick = {
+                                    dbBusy = true
+                                    scope.launch {
+                                        runCatching { app.conversations.hub.cleanAgyConversations(agentId = agentId, dryRun = true, keepRecent = 20) }
+                                            .onSuccess { out -> dbOutput = out }
+                                            .onFailure { app.conversations.notify("检查失败：${it.message}") }
+                                        dbBusy = false
+                                    }
+                                },
+                            )
+                            SecondaryPillButton(
+                                text = "清理旧会话",
+                                danger = true,
+                                enabled = !dbBusy,
+                                onClick = { confirmCleanOldSessions = true },
+                            )
+                        }
+                        if (confirmCleanOldSessions) {
+                            GaliaisConfirmDialog(
+                                title = "清理旧会话？",
+                                message = "将保留最近 20 条 Antigravity 原生会话，清理其余历史记录以释放存储空间。",
+                                confirmText = "确认清理",
+                                danger = true,
+                                onConfirm = {
+                                    confirmCleanOldSessions = false
+                                    dbBusy = true
+                                    scope.launch {
+                                        runCatching { app.conversations.hub.cleanAgyConversations(agentId = agentId, dryRun = false, keepRecent = 20) }
+                                            .onSuccess { out ->
+                                                dbOutput = out
+                                                app.conversations.refresh()
+                                                app.conversations.notify("旧会话清理已完成")
+                                            }
+                                            .onFailure { app.conversations.notify("清理失败：${it.message}") }
+                                        dbBusy = false
+                                    }
+                                },
+                                onDismiss = { confirmCleanOldSessions = false },
+                            )
+                        }
+                        dbOutput?.takeIf { it.isNotBlank() }?.let { out ->
+                            Text(
+                                out.take(800),
+                                fontFamily = Mono,
+                                fontSize = 11.sp,
+                                color = G.inkMuted,
+                                modifier = Modifier.fillMaxWidth().clip(D.shape(8.dp)).background(G.surfaceSubtle).padding(8.dp),
+                            )
+                        }
+                    }
+                }
+                SectionLabel("持久化权限授权")
+                CrispCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                if (agyGrants.isEmpty()) "暂无持久化授权规则" else "已保存 ${agyGrants.size} 条授权规则",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = G.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (agyGrants.isNotEmpty()) {
+                                TagPill(
+                                    "全部清空",
+                                    fg = G.danger,
+                                    bg = G.dangerTint,
+                                    onClick = if (!grantsBusy) ({ confirmClearGrants = true }) else null,
+                                )
+                            }
+                            CompactActionButton(text = "刷新", tonal = true, enabled = !grantsBusy, onClick = { refreshTick++ })
+                        }
+                        if (agyGrantsError != null) {
+                            Text(agyGrantsError!!, style = MaterialTheme.typography.bodySmall, color = G.danger)
+                        } else if (agyGrants.isEmpty()) {
+                            Text("在审批弹窗选择「始终允许」后，规则会保存在这里，可随时按条撤销。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                        } else {
+                            ScrollableItems(agyGrants, maxHeight = 240.dp, gap = 8.dp) { grant ->
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(grant.label, style = MaterialTheme.typography.labelMedium, color = G.ink, fontWeight = FontWeight.Medium)
+                                        Text(grant.detail, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    TagPill(
+                                        "撤销",
+                                        fg = G.danger,
+                                        bg = G.dangerTint,
+                                        onClick = if (!grantsBusy) ({
+                                            grantsBusy = true
+                                            scope.launch {
+                                                runCatching {
+                                                    app.conversations.hub.revokeAgyGrant(
+                                                        agentId = agentId,
+                                                        bucket = grant.bucket,
+                                                        rule = grant.rule,
+                                                        fingerprint = grant.fingerprint,
+                                                        index = if (grant.fingerprint == null) grant.grantV2Index else null,
+                                                        expectedRevision = agyGrantsSnapshot.revision,
+                                                    )
+                                                }.onSuccess { updated ->
+                                                    agyGrantsSnapshot = updated
+                                                    agyGrantsError = null
+                                                    app.conversations.notify("已撤销授权规则")
+                                                }.onFailure { err ->
+                                                    app.conversations.notify("撤销失败：${err.message}")
+                                                }
+                                                grantsBusy = false
+                                            }
+                                        }) else null,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (confirmClearGrants) {
+                    GaliaisConfirmDialog(
+                        title = "清空全部持久化授权？",
+                        message = "清空后，Antigravity 再次执行受限工具或命令时将重新请求你的确认。",
+                        confirmText = "确认清空",
+                        danger = true,
+                        onConfirm = {
+                            confirmClearGrants = false
+                            grantsBusy = true
+                            scope.launch {
+                                runCatching {
+                                    app.conversations.hub.revokeAgyGrant(
+                                        agentId = agentId,
+                                        expectedRevision = agyGrantsSnapshot.revision,
+                                        clearAll = true,
+                                    )
+                                }
+                                    .onSuccess { updated ->
+                                        agyGrantsSnapshot = updated
+                                        agyGrantsError = null
+                                        app.conversations.notify("已清空全部持久化授权")
+                                    }
+                                    .onFailure { err -> app.conversations.notify("清空失败：${err.message}") }
+                                grantsBusy = false
+                            }
+                        },
+                        onDismiss = { confirmClearGrants = false },
+                    )
+                }
+                SectionLabel("Antigravity 插件与产物")
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -562,7 +793,7 @@ fun UniversalAgentDetailScreen(
                         Column(Modifier.weight(1f)) {
                             Text("默认服务商", style = MaterialTheme.typography.titleSmall, color = G.ink)
                             Text(
-                                selectedProvider?.let { "${it.name}（${it.displayTypeBadge()}）" } ?: if (agentId == "antigravity") "Google 官方账号 / API Key" else "使用 Agent 自带配置",
+                                selectedProvider?.let { "${it.name}（${it.displayTypeBadge()}）" } ?: if (isAgy) "Google 官方账号 / API Key" else "使用 Agent 自带配置",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = G.inkMuted,
                             )
@@ -572,7 +803,7 @@ fun UniversalAgentDetailScreen(
                             GaliaisDropdownMenu(expanded = providerMenu, onDismissRequest = { providerMenu = false }) {
                                 Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     GaliaisMenuRow(
-                                        title = if (agentId == "antigravity") "Google 官方账号 / API Key" else "使用 Agent 自带配置",
+                                        title = if (isAgy) "Google 官方账号 / API Key" else "使用 Agent 自带配置",
                                         selected = settings.agentProviders[agentId] == null,
                                         onClick = { app.settings.setAgentProvider(agentId, null); providerMenu = false },
                                     )
@@ -595,7 +826,7 @@ fun UniversalAgentDetailScreen(
                         }
                     }
                     Spacer(Modifier.height(10.dp))
-                    if (selectedProvider == null && agentId == "antigravity" && agyModels.isNotEmpty()) {
+                    if (selectedProvider == null && isAgy && agyModels.isNotEmpty()) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("可用模型（${agyModels.size}）", style = MaterialTheme.typography.labelMedium, color = G.success, modifier = Modifier.weight(1f))
                             CompactActionButton(text = "刷新", tonal = true, onClick = { refreshTick++ })

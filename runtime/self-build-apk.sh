@@ -17,21 +17,54 @@ detect_arch() {
     uname -m 2>/dev/null || echo "unknown"
 }
 
+java_major_version() {
+    local jbin="$1"
+    [ -x "$jbin" ] || return 1
+    local ver_line major
+    ver_line="$("$jbin" -version 2>&1 | head -n 1 || true)"
+    major="$(printf '%s' "$ver_line" | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p')"
+    if [ "$major" = "1" ]; then
+        major="$(printf '%s' "$ver_line" | sed -n 's/.*version "1\.\([0-9][0-9]*\).*/\1/p')"
+    fi
+    case "$major" in
+        ''|*[!0-9]*) return 1 ;;
+        *) printf '%s' "$major"; return 0 ;;
+    esac
+}
+
+is_supported_java_home() {
+    local dir="$1"
+    [ -n "$dir" ] && [ -x "$dir/bin/java" ] || return 1
+    local major
+    major="$(java_major_version "$dir/bin/java" || echo 0)"
+    [ "${major:-0}" -ge 17 ]
+}
+
 detect_java_home() {
-    if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    if is_supported_java_home "${JAVA_HOME:-}"; then
         echo "$JAVA_HOME"
         return
     fi
-    for d in /usr/lib/jvm/java-17-openjdk-arm64 /usr/lib/jvm/java-17-openjdk-amd64 /usr/lib/jvm/java-21-openjdk-arm64 /usr/lib/jvm/default-java "$HOME_DIR/jdk-17"; do
-        if [ -x "$d/bin/java" ]; then
+    for d in \
+        "$HOME_DIR/.galiais/toolchains/java/current" \
+        /usr/lib/jvm/java-17-openjdk-arm64 \
+        /usr/lib/jvm/java-17-openjdk-amd64 \
+        /usr/lib/jvm/java-21-openjdk-arm64 \
+        /usr/lib/jvm/java-21-openjdk-amd64 \
+        /usr/lib/jvm/default-java \
+        "$HOME_DIR/jdk-17"; do
+        if is_supported_java_home "$d"; then
             echo "$d"
             return
         fi
     done
     if command -v java >/dev/null 2>&1; then
-        local jbin
+        local jbin jhome
         jbin="$(readlink -f "$(command -v java)" 2>/dev/null || command -v java)"
-        dirname "$(dirname "$jbin")"
+        jhome="$(dirname "$(dirname "$jbin")")"
+        if is_supported_java_home "$jhome"; then
+            echo "$jhome"
+        fi
     fi
 }
 
@@ -79,25 +112,61 @@ hydrate_offline_assets() {
             break
         fi
     done
-    if [ -n "$native_src" ] && [ "$abi" = "arm64-v8a" ]; then
-        mkdir -p "$repo/downloads/offline/arm64-v8a"
-        for so in libbin_antigravity.so libpayload_tools.so libbin_claude.so libbin_codex_code_mode_host.so libbin_codex.so libbin_node.so libbin_rg.so libpayload_npm.so libpayload_rootfs.so; do
-            if [ ! -f "$repo/downloads/offline/arm64-v8a/$so" ] && [ -f "$native_src/$so" ]; then
-                ln -sf "$native_src/$so" "$repo/downloads/offline/arm64-v8a/$so"
-            fi
-        done
+    if [ -n "$native_src" ]; then
+        mkdir -p "$repo/downloads/offline/$abi"
+        local manifest="$repo/runtime/components.json"
+        local so_list=""
+        if [ -f "$manifest" ] && command -v node >/dev/null 2>&1; then
+            so_list="$(node -e '
+                const fs = require("fs");
+                const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                const abi = process.argv[2];
+                const entries = (m.native && m.native[abi]) || {};
+                for (const name of Object.keys(entries)) process.stdout.write(name + "\n");
+            ' "$manifest" "$abi" 2>/dev/null || true)"
+        fi
+        if [ -n "$so_list" ]; then
+            local so
+            while IFS= read -r so; do
+                [ -n "$so" ] || continue
+                if [ ! -f "$repo/downloads/offline/$abi/$so" ] && [ -f "$native_src/$so" ]; then
+                    ln -sf "$native_src/$so" "$repo/downloads/offline/$abi/$so"
+                fi
+            done <<< "$so_list"
+        elif [ "$abi" = "arm64-v8a" ]; then
+            local src_so base_so
+            for src_so in "$native_src"/libbin_*.so "$native_src"/libpayload_*.so "$native_src"/libproot*.so "$native_src"/libtalloc.so "$native_src"/libandroid-shmem.so; do
+                [ -f "$src_so" ] || continue
+                base_so="$(basename "$src_so")"
+                if [ ! -f "$repo/downloads/offline/arm64-v8a/$base_so" ]; then
+                    ln -sf "$src_so" "$repo/downloads/offline/arm64-v8a/$base_so"
+                fi
+            done
+        fi
     fi
-    # 若宿主 runtime 缓存目录可读，顺带复用已落盘的 Claude SDK 与 Official Plan 压缩包
-    local vm_rt="/data/user/0/com.galiais.agent/files/vm-runtime"
-    if [ -d "$vm_rt" ]; then
+    # 若宿主 runtime 缓存目录可读，顺带复用已落盘的 Claude SDK、Official Plan 与终端运行包
+    local rt_src
+    for rt_src in "/data/user/0/com.galiais.agent/files/vm-runtime" "$SCRIPT_DIR"; do
+        [ -d "$rt_src" ] || continue
         mkdir -p "$repo/downloads/runtime"
-        for tgz in "$vm_rt"/claude-agent-sdk-*.tgz "$vm_rt"/official-plan-*.tgz; do
+        local tgz base
+        for tgz in "$rt_src"/claude-agent-sdk-*.tgz "$rt_src"/official-plan-*.tgz "$rt_src"/*-terminal-*.tgz; do
             [ -f "$tgz" ] || continue
-            local base
             base="$(basename "$tgz")"
             [ -f "$repo/downloads/runtime/$base" ] || cp -f "$tgz" "$repo/downloads/runtime/$base"
         done
+    done
+}
+
+read_json_file_or_empty() {
+    if [ -r "$1" ]; then
+        local raw
+        raw="$(cat "$1" 2>/dev/null || true)"
+        case "$raw" in
+            '{'*'}'*) printf '%s' "$raw"; return ;;
+        esac
     fi
+    printf '{}'
 }
 
 json_escape() {
@@ -212,9 +281,9 @@ cmd_status() {
     [ -n "$missing_json" ] && ready="false"
 
     local hb="{}"
-    [ -r "$HEARTBEAT_FILE" ] && hb="$(cat "$HEARTBEAT_FILE" 2>/dev/null || echo '{}')"
+    hb="$(read_json_file_or_empty "$HEARTBEAT_FILE")"
     local wd="{}"
-    [ -r "$WATCHDOG_STATUS_FILE" ] && wd="$(cat "$WATCHDOG_STATUS_FILE" 2>/dev/null || echo '{}')"
+    wd="$(read_json_file_or_empty "$WATCHDOG_STATUS_FILE")"
     local has_backup="false"
     [ -f "/data/local/tmp/solbraid-self-update/last-known-good.apk" ] && has_backup="true"
 
@@ -255,13 +324,37 @@ cmd_bootstrap() {
     # ARM64 环境自动安装原生 aarch64-glibc aapt2（用于 AGP android.aapt2FromMavenOverride，文件名必须为 aapt2）
     if [ "$(detect_arch)" = "aarch64" ] && [ -z "$(detect_aapt2 "$android_home" || true)" ] && command -v curl >/dev/null 2>&1; then
         local aapt2_tag="${SOLBRAID_ARM64_BT_TAG:-platform-tools-36.1.0}"
-        local aapt2_url="https://github.com/Commit451/android-arm-build-tools/releases/download/${aapt2_tag}/aapt2"
+        local aapt2_direct="https://github.com/Commit451/android-arm-build-tools/releases/download/${aapt2_tag}/aapt2"
+        local gh_mirror="" dl_proxy=""
+        local net_cfg="$HOME_DIR/.galiais/download-network.json"
+        if [ -r "$net_cfg" ] && command -v node >/dev/null 2>&1; then
+            gh_mirror="$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(String(c.githubMirrorPrefix||"").trim());' "$net_cfg" 2>/dev/null || true)"
+            dl_proxy="$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(String(c.proxyUrl||"").trim());' "$net_cfg" 2>/dev/null || true)"
+        fi
+        local curl_extra=()
+        [ -n "$dl_proxy" ] && curl_extra+=(--proxy "$dl_proxy")
+        local try_urls=()
+        if [ -n "$gh_mirror" ]; then
+            try_urls+=("${gh_mirror%/}/${aapt2_direct}")
+        fi
+        try_urls+=("$aapt2_direct")
         mkdir -p "$android_home/arm64-tools"
         local tmp_aapt2="$android_home/arm64-tools/aapt2.$$.tmp"
-        if curl -fsSL "$aapt2_url" -o "$tmp_aapt2"; then
+        local downloaded_url="" u
+        for u in "${try_urls[@]}"; do
+            if curl -fsSL --connect-timeout 20 --max-time 180 "${curl_extra[@]}" "$u" -o "$tmp_aapt2"; then
+                downloaded_url="$u"
+                break
+            fi
+            rm -f "$tmp_aapt2"
+        done
+        if [ -n "$downloaded_url" ] && [ -f "$tmp_aapt2" ]; then
             local expected_sha="${SOLBRAID_AAPT2_SHA256:-}"
             if [ -z "$expected_sha" ]; then
-                expected_sha="$(curl -fsSL "${aapt2_url}.sha256" 2>/dev/null | awk '{print $1}' | tr -d '\r\n' || true)"
+                expected_sha="$(curl -fsSL --connect-timeout 15 --max-time 30 "${curl_extra[@]}" "${downloaded_url}.sha256" 2>/dev/null | awk '{print $1}' | tr -d '\r\n' || true)"
+            fi
+            if [ -z "$expected_sha" ] && [ "$aapt2_tag" = "platform-tools-36.1.0" ]; then
+                expected_sha="4c26df03aaffd2878b5e57390b6a7b889583e804cfa62b35c3ed179ba6d5954a"
             fi
             if [ -n "$expected_sha" ]; then
                 local actual_sha
@@ -354,10 +447,21 @@ cmd_build() {
     aapt2_bin="$(detect_aapt2 "$android_home" || true)"
     repo_dir="$(detect_repo_dir "$repo_arg" || true)"
 
-    [ -n "$java_home" ] || { echo "ERROR: 未找到 JDK 17，请先运行 self-build-apk.sh bootstrap 安装 openjdk-17-jdk" >&2; exit 1; }
+    [ -n "$java_home" ] || { echo "ERROR: 未找到 JDK 17+，请先运行 self-build-apk.sh bootstrap 或在工具链中心安装 Java 17+" >&2; exit 1; }
     [ -f "$android_home/platforms/android-36/android.jar" ] || { echo "ERROR: 未找到 Android SDK platforms/android-36 ($android_home)" >&2; exit 1; }
     [ -n "$repo_dir" ] || { echo "ERROR: 未找到 Solbraid 源码仓库（请传入 --repo <path>）" >&2; exit 1; }
-    [ -r "$SIGNING_PROPERTIES" ] || { echo "ERROR: 请先配置已安装版本的原签名密钥" >&2; exit 1; }
+    local release_signing=""
+    if [ "$variant" = "release" ]; then
+        for cand_sig in "${SOLBRAID_RELEASE_SIGNING_PROPERTIES:-}" "$repo_dir/release-signing.properties" "$HOME_DIR/.galiais/release-signing.properties" "$SIGNING_PROPERTIES"; do
+            if [ -n "$cand_sig" ] && [ -r "$cand_sig" ]; then
+                release_signing="$cand_sig"
+                break
+            fi
+        done
+        [ -n "$release_signing" ] || { echo "ERROR: 正式 Release 构建缺少签名配置文件（release-signing.properties 或 SOLBRAID_RELEASE_SIGNING_PROPERTIES）" >&2; exit 1; }
+    else
+        [ -r "$SIGNING_PROPERTIES" ] || { echo "ERROR: 请先配置已安装版本的原签名密钥" >&2; exit 1; }
+    fi
     if [ "$arch" = "aarch64" ] && [ -z "$aapt2_bin" ]; then
         echo "ERROR: ARM64 环境缺少原生 aapt2，请安装 apt-get install -y aapt2 或设置 SOLBRAID_AAPT2_BIN" >&2
         exit 1
@@ -382,9 +486,14 @@ cmd_build() {
         "--parallel"
         "--build-cache"
         "-PsolbraidAbis=$abis"
-        "-PsolbraidSigningProperties=$SIGNING_PROPERTIES"
         "-Dorg.gradle.jvmargs=-Xmx${heap_mb}m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
     )
+    if [ -r "$SIGNING_PROPERTIES" ]; then
+        gradle_args+=("-PsolbraidSigningProperties=$SIGNING_PROPERTIES")
+    fi
+    if [ "$variant" = "release" ] && [ -n "$release_signing" ]; then
+        gradle_args+=("-PsolbraidReleaseSigningProperties=$release_signing")
+    fi
     if [ "${SOLBRAID_GRADLE_NO_DAEMON:-0}" = "1" ]; then
         gradle_args=("--no-daemon" "${gradle_args[@]}")
     else

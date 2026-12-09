@@ -1,6 +1,7 @@
 package com.galiais.agent.engine
 
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -122,9 +123,9 @@ data class RemoteControlDaemonState(
         fun fromJson(engine: String, obj: JSONObject?): RemoteControlDaemonState = RemoteControlDaemonState(
             engine = engine,
             running = obj?.optBoolean("running", false) == true,
-            status = obj?.optString("status", "stopped") ?: "stopped",
-            bridgeUrl = obj?.optString("bridgeUrl", "") ?: "",
-            sessionId = obj?.optString("sessionId", "") ?: "",
+            status = obj?.cleanStr("status") ?: "stopped",
+            bridgeUrl = obj?.cleanStr("bridgeUrl").orEmpty(),
+            sessionId = obj?.cleanStr("sessionId").orEmpty(),
         )
     }
 }
@@ -138,6 +139,16 @@ data class HistorySearchHit(
     val updatedAt: Long,
     val matchCount: Int,
     val snippet: String,
+    val remoteSessionId: String? = null,
+    val localMatched: Boolean = true,
+)
+
+@Immutable
+data class HistorySearchResponse(
+    val hits: List<HistorySearchHit> = emptyList(),
+    val truncated: Boolean = false,
+    val scannedFiles: Int = 0,
+    val totalFiles: Int = 0,
 )
 
 @Immutable
@@ -166,17 +177,17 @@ data class DiscoveredDesktopItem(
 ) {
     companion object {
         fun fromJson(obj: JSONObject): DiscoveredDesktopItem = DiscoveredDesktopItem(
-            id = obj.optString("id"),
-            engine = obj.optString("engine"),
-            kind = obj.optString("kind"),
-            title = obj.optString("title", obj.optString("id")),
-            machineName = obj.optString("machineName"),
-            status = obj.optString("status"),
+            id = obj.cleanStr("id").orEmpty(),
+            engine = obj.cleanStr("engine").orEmpty(),
+            kind = obj.cleanStr("kind").orEmpty(),
+            title = obj.cleanStr("title") ?: obj.cleanStr("id").orEmpty(),
+            machineName = obj.cleanStr("machineName").orEmpty(),
+            status = obj.cleanStr("status").orEmpty(),
             isRemoteControl = obj.optBoolean("isRemoteControl", true),
             connectable = obj.optBoolean("connectable", false),
-            repo = obj.optString("repo"),
-            wsUrl = obj.optString("wsUrl"),
-            webUrl = obj.optString("webUrl"),
+            repo = obj.cleanStr("repo").orEmpty(),
+            wsUrl = obj.cleanStr("wsUrl").orEmpty(),
+            webUrl = obj.cleanStr("webUrl").orEmpty(),
             updatedAtMs = obj.optLong("updatedAtMs", 0L),
         )
     }
@@ -206,16 +217,16 @@ data class EngineDiscoveryState(
                 }
             }
             return EngineDiscoveryState(
-                engine = obj.optString("engine", engine),
+                engine = obj.cleanStr("engine") ?: engine,
                 loggedIn = obj.optBoolean("loggedIn", false),
                 hasApiKeyOnly = obj.optBoolean("hasApiKeyOnly", false),
-                email = obj.optString("email"),
-                plan = obj.optString("plan"),
+                email = obj.cleanStr("email").orEmpty(),
+                plan = obj.cleanStr("plan").orEmpty(),
                 expired = obj.optBoolean("expired", false),
                 ok = obj.optBoolean("ok", true),
-                error = obj.optString("error"),
-                setupCommand = obj.optString("setupCommand"),
-                setupHint = obj.optString("setupHint"),
+                error = obj.cleanStr("error").orEmpty(),
+                setupCommand = obj.cleanStr("setupCommand").orEmpty(),
+                setupHint = obj.cleanStr("setupHint").orEmpty(),
                 items = list,
             )
         }
@@ -297,6 +308,9 @@ class RemoteConnectionRepository(
                 antigravityRemoteControl = RemoteControlDaemonState.fromJson("antigravity", agyRc),
                 loading = false,
             )
+        } catch (e: CancellationException) {
+            stateFlow.value = stateFlow.value.copy(loading = false)
+            throw e
         } catch (e: Exception) {
             stateFlow.value = stateFlow.value.copy(loading = false)
             onNotify("刷新远端连接失败：${e.message}")
@@ -319,6 +333,9 @@ class RemoteConnectionRepository(
                     loading = false,
                 ),
             )
+        } catch (e: CancellationException) {
+            stateFlow.value = stateFlow.value.copy(discovery = stateFlow.value.discovery.copy(loading = false))
+            throw e
         } catch (e: Exception) {
             stateFlow.value = stateFlow.value.copy(discovery = stateFlow.value.discovery.copy(loading = false))
             onNotify("发现同账号桌面失败：${e.message}")
@@ -425,26 +442,39 @@ class RemoteConnectionRepository(
         return RemoteControlDaemonState.fromJson(engine, res)
     }
 
-    suspend fun searchHistory(query: String, engines: List<String> = listOf("antigravity", "claude", "codex"), limit: Int = 30): List<HistorySearchHit> {
-        if (query.isBlank()) return emptyList()
+    suspend fun searchHistory(query: String, engines: List<String> = listOf("antigravity", "claude", "codex"), limit: Int = 30): List<HistorySearchHit> =
+        searchHistoryDetailed(query, engines, limit).hits
+
+    suspend fun searchHistoryDetailed(query: String, engines: List<String> = listOf("antigravity", "claude", "codex"), limit: Int = 30): HistorySearchResponse {
+        if (query.isBlank()) return HistorySearchResponse()
         val res = runtime.hubRequest("history/search", jsonOf("query" to query, "engines" to JSONArray(engines), "limit" to limit))
-        val arr = res.optJSONArray("results") ?: return emptyList()
-        return buildList {
+        val arr = res.optJSONArray("results")
+        val hits = if (arr == null) emptyList() else buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
+                val eng = o.cleanStr("engine") ?: continue
+                val sid = o.cleanStr("sessionId") ?: continue
                 add(
                     HistorySearchHit(
-                        engine = o.optString("engine"),
-                        sessionId = o.optString("sessionId"),
-                        title = o.optString("title"),
-                        cwd = o.optString("cwd"),
+                        engine = eng,
+                        sessionId = sid,
+                        title = o.cleanStr("title") ?: sid,
+                        cwd = o.cleanStr("cwd").orEmpty(),
                         updatedAt = o.optLong("updatedAt", 0L),
-                        matchCount = o.optInt("matchCount", 1),
-                        snippet = o.optString("snippet"),
+                        matchCount = o.optInt("matchCount", 1).coerceAtLeast(1),
+                        snippet = o.cleanStr("snippet").orEmpty(),
+                        remoteSessionId = o.cleanStr("remoteSessionId"),
+                        localMatched = o.optBoolean("localMatched", true),
                     ),
                 )
             }
         }
+        return HistorySearchResponse(
+            hits = hits,
+            truncated = res.optBoolean("truncated", false),
+            scannedFiles = res.optInt("scannedFiles", 0),
+            totalFiles = res.optInt("totalFiles", 0),
+        )
     }
 
     suspend fun compactAntigravityDb(dryRun: Boolean = false): String {

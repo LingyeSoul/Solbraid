@@ -35,6 +35,14 @@ class DraftAttachmentStore(private val baseDir: File) {
 
     fun revisions(route: String): StateFlow<Long> = synchronized(lock) { ledger(route).revision.asStateFlow() }
 
+    /** 仅在内存账本已命中且持久化策略一致时无磁盘 IO 同步返回，避免重进会话首帧后二次重组。 */
+    fun peekCached(route: String, persistenceEnabled: Boolean): DraftAttachmentSnapshot? = synchronized(lock) {
+        val state = ledgers[ledgerKey to route] ?: return@synchronized null
+        val cached = state.editable ?: return@synchronized null
+        if (state.persist != persistenceEnabled) return@synchronized null
+        DraftAttachmentSnapshot(state.revision.value, cached)
+    }
+
     fun snapshot(route: String): DraftAttachmentSnapshot = synchronized(lock) {
         val state = ledger(route)
         DraftAttachmentSnapshot(state.revision.value, editable(route, state))

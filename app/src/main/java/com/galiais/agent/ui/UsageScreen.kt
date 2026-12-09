@@ -429,6 +429,7 @@ private object UsageScreenCache {
             size > MAX_ENTRIES
     }
     @Volatile var codexLimits: List<RateLimitSummary> = emptyList()
+    @Volatile var claudeLimits: List<RateLimitSummary> = emptyList()
     @Volatile var agentQuotasJson: JSONObject? = null
     @Volatile var lastAccountVersion: Long = -1L
 
@@ -437,6 +438,7 @@ private object UsageScreenCache {
     @Synchronized fun clearSummaries() { byQuery.clear() }
     @Synchronized fun clearQuotas() {
         codexLimits = emptyList()
+        claudeLimits = emptyList()
         agentQuotasJson = null
         lastAccountVersion = -1L
     }
@@ -493,6 +495,7 @@ fun UsageScreen(
     var error by remember(query) { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(runtime.ready && initialCached == null) }
     var codexLimits by remember { mutableStateOf(if (UsageScreenCache.lastAccountVersion == accountVersion) UsageScreenCache.codexLimits else emptyList()) }
+    var claudeLimits by remember { mutableStateOf(if (UsageScreenCache.lastAccountVersion == accountVersion) UsageScreenCache.claudeLimits else emptyList()) }
     var agentQuotasJson by remember { mutableStateOf(if (UsageScreenCache.lastAccountVersion == accountVersion) UsageScreenCache.agentQuotasJson else null) }
     var confirmClear by remember { mutableStateOf(false) }
     var inspectRow by remember { mutableStateOf<UsageRequestRow?>(null) }
@@ -563,6 +566,7 @@ fun UsageScreen(
             UsageScreenCache.clearQuotas()
             agentQuotasJson = null
             codexLimits = emptyList()
+            claudeLimits = emptyList()
         }
         runCatching {
             app.conversations.hub.refreshAccountQuotas(fast = true).optJSONObject("quotas")
@@ -581,6 +585,21 @@ fun UsageScreen(
                     val limits = app.conversations.codex.rateLimits()
                     UsageScreenCache.codexLimits = limits
                     codexLimits = limits
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {}
+            }
+            launch {
+                try {
+                    val claudeKey = app.conversations.conversations.value.keys.firstOrNull { it.engine == EngineKind.CLAUDE }
+                        ?: app.conversations.summaries.value.firstOrNull { it.key.engine == EngineKind.CLAUDE }?.key
+                    if (claudeKey != null) {
+                        val rep = app.conversations.claude.usageReport(claudeKey)
+                        if (rep.windows.isNotEmpty()) {
+                            UsageScreenCache.claudeLimits = rep.windows
+                            claudeLimits = rep.windows
+                        }
+                    }
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (_: Exception) {}
@@ -756,6 +775,7 @@ fun UsageScreen(
                         "overview" -> usageOverview(
                             totals = data.totals,
                             codexLimits = codexLimits,
+                            claudeLimits = claudeLimits,
                             agentQuotas = agentQuotasJson,
                             heatmap = data.heatmap,
                             daily = data.daily,
@@ -890,6 +910,7 @@ fun UsageScreen(
 private fun LazyListScope.usageOverview(
     totals: UsageTotals,
     codexLimits: List<RateLimitSummary>,
+    claudeLimits: List<RateLimitSummary> = emptyList(),
     agentQuotas: JSONObject?,
     heatmap: List<UsageHeatmapCell>,
     daily: List<UsageGroupRow>,
@@ -1010,7 +1031,7 @@ private fun LazyListScope.usageOverview(
             }
         }
     }
-    if (agentQuotas != null || codexLimits.isNotEmpty()) {
+    if (agentQuotas != null || codexLimits.isNotEmpty() || claudeLimits.isNotEmpty()) {
         item {
             SectionLabel("三 Agent 实时额度与窗口消耗")
             CrispCard {
@@ -1028,7 +1049,7 @@ private fun LazyListScope.usageOverview(
                         val fiveReq = q?.optInt("fiveHourRequests", 0) ?: 0
                         val weekTok = q?.optLong("weeklyTokens", 0L) ?: 0L
                         val weekReq = q?.optInt("weeklyRequests", 0) ?: 0
-                        val qEmail = q?.optString("email").orEmpty().takeIf { it.isNotBlank() && it != "null" }
+                        val qEmail = q?.let { obj -> if (obj.isNull("email")) null else obj.optString("email").trim().takeIf { it.isNotEmpty() && !it.equals("null", true) && !it.equals("undefined", true) } }
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
@@ -1048,8 +1069,13 @@ private fun LazyListScope.usageOverview(
                                 )
                             }
                             val quotaWindows = com.galiais.agent.engine.parseAntigravityUsageWindows(q)
-                            if (agId == "codex" && codexLimits.isNotEmpty()) {
-                                codexLimits.forEach { rl ->
+                            val liveAgentLimits = when (agId) {
+                                "codex" -> codexLimits
+                                "claude" -> claudeLimits
+                                else -> emptyList()
+                            }
+                            if (liveAgentLimits.isNotEmpty()) {
+                                liveAgentLimits.forEach { rl ->
                                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Text(rl.label, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
@@ -1096,6 +1122,28 @@ private fun LazyListScope.usageOverview(
                                     trackColor = G.surfaceSubtle,
                                 )
                             }
+                            val g1Obj = if (agId == "antigravity") q?.optJSONObject("g1Credits") else null
+                            if (g1Obj != null) {
+                                val parts = buildList {
+                                    if (g1Obj.has("availablePromptCredits") && !g1Obj.isNull("availablePromptCredits")) {
+                                        add("Prompt ${g1Obj.optLong("availablePromptCredits")}")
+                                    }
+                                    if (g1Obj.has("availableFlowCredits") && !g1Obj.isNull("availableFlowCredits")) {
+                                        add("Flow ${g1Obj.optLong("availableFlowCredits")}")
+                                    }
+                                    if (g1Obj.has("availableFlexCredits") && !g1Obj.isNull("availableFlexCredits")) {
+                                        add("Flex ${g1Obj.optLong("availableFlexCredits")}")
+                                    }
+                                }
+                                if (parts.isNotEmpty()) {
+                                    Text(
+                                        "Google One AI 积分：${parts.joinToString(" · ")}",
+                                        fontFamily = Mono,
+                                        fontSize = 11.sp,
+                                        color = G.inkMuted,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1109,6 +1157,7 @@ private fun LazyListScope.usageOverview(
     }
     if (daily.isNotEmpty()) {
         item {
+            var dailyVizMode by remember { mutableStateOf("line") }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 SectionLabel("每日趋势（近 ${daily.size} 天）")
                 Spacer(Modifier.weight(1f))
@@ -1119,56 +1168,99 @@ private fun LazyListScope.usageOverview(
                 }
             }
             CrispCard {
-                val maxVal = when (chartMetric) {
-                    "cost" -> daily.maxOf { it.costUsd }.coerceAtLeast(0.0001)
-                    "requests" -> daily.maxOf { it.requests.toDouble() }.coerceAtLeast(1.0)
-                    else -> daily.maxOf { it.totalTokens.toDouble() }.coerceAtLeast(1.0)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    daily.takeLast(12).reversed().forEach { d ->
-                        val curVal = when (chartMetric) {
-                            "cost" -> d.costUsd
-                            "requests" -> d.requests.toDouble()
-                            else -> d.totalTokens.toDouble()
-                        }
-                        val frac = (curVal / maxVal).toFloat().coerceIn(0.03f, 1f)
-                        val activeDay = filterDay == d.id
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(D.shape(6.dp))
-                                .background(if (activeDay) G.accentContainer.copy(alpha = 0.55f) else androidx.compose.ui.graphics.Color.Transparent)
-                                .clickable { onSelectDay(d.id) }
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                d.id.takeLast(5),
-                                fontFamily = Mono,
-                                fontSize = 11.sp,
-                                color = if (activeDay) G.accent else G.inkMuted,
-                                fontWeight = if (activeDay) FontWeight.Bold else FontWeight.Normal,
-                                maxLines = 1,
-                                modifier = Modifier.width(40.dp),
-                            )
-                            Box(Modifier.weight(1f).height(10.dp).clip(CircleShape).background(G.surfaceSubtle)) {
-                                val barColor = when (chartMetric) { "cost" -> G.claude; "requests" -> G.codex; else -> G.accent }
-                                Box(Modifier.fillMaxWidth(frac).height(10.dp).clip(CircleShape).background(barColor))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SegmentedPillBar(
+                        options = listOf("line" to "折线趋势", "bar" to "柱状图", "list" to "明细列表"),
+                        selected = dailyVizMode,
+                        onSelect = { dailyVizMode = it },
+                        compact = true,
+                    )
+                    val recent = remember(daily) { daily.takeLast(14) }
+                    val chartColor = when (chartMetric) { "cost" -> G.claude; "requests" -> G.codex; else -> G.accent }
+                    val chartUnit = when (chartMetric) { "cost" -> "$"; "requests" -> "次"; else -> "" }
+                    val chartSeries = remember(recent, chartMetric, chartColor) {
+                        listOf(
+                            NativeChartSeries(
+                                name = when (chartMetric) { "cost" -> "费用"; "requests" -> "请求"; else -> "Token" },
+                                values = recent.map { d ->
+                                    when (chartMetric) {
+                                        "cost" -> d.costUsd
+                                        "requests" -> d.requests.toDouble()
+                                        else -> d.totalTokens.toDouble()
+                                    }
+                                },
+                                color = chartColor,
+                            ),
+                        )
+                    }
+                    val chartLabels = remember(recent) { recent.map { it.id.takeLast(5) } }
+                    when (dailyVizMode) {
+                        "line" -> NativeLineAreaChart(
+                            labels = chartLabels,
+                            series = chartSeries,
+                            unit = chartUnit,
+                            filled = true,
+                            onSelectIndex = { idx -> recent.getOrNull(idx)?.let { onSelectDay(it.id) } },
+                        )
+                        "bar" -> NativeBarChart(
+                            labels = chartLabels,
+                            series = chartSeries,
+                            unit = chartUnit,
+                            onSelectIndex = { idx -> recent.getOrNull(idx)?.let { onSelectDay(it.id) } },
+                        )
+                        else -> {
+                            val maxVal = when (chartMetric) {
+                                "cost" -> daily.maxOf { it.costUsd }.coerceAtLeast(0.0001)
+                                "requests" -> daily.maxOf { it.requests.toDouble() }.coerceAtLeast(1.0)
+                                else -> daily.maxOf { it.totalTokens.toDouble() }.coerceAtLeast(1.0)
                             }
-                            val rightText = when (chartMetric) {
-                                "requests" -> "${d.requests} 次" + if (d.errors > 0) " (${d.errors}错)" else ""
-                                else -> "${fmtCompactTokens(d.totalTokens)} · ${fmtUsd(d.costUsd)}"
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                daily.takeLast(12).reversed().forEach { d ->
+                                    val curVal = when (chartMetric) {
+                                        "cost" -> d.costUsd
+                                        "requests" -> d.requests.toDouble()
+                                        else -> d.totalTokens.toDouble()
+                                    }
+                                    val frac = (curVal / maxVal).toFloat().coerceIn(0.03f, 1f)
+                                    val activeDay = filterDay == d.id
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(D.shape(6.dp))
+                                            .background(if (activeDay) G.accentContainer.copy(alpha = 0.55f) else androidx.compose.ui.graphics.Color.Transparent)
+                                            .clickable { onSelectDay(d.id) }
+                                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            d.id.takeLast(5),
+                                            fontFamily = Mono,
+                                            fontSize = 11.sp,
+                                            color = if (activeDay) G.accent else G.inkMuted,
+                                            fontWeight = if (activeDay) FontWeight.Bold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            modifier = Modifier.width(40.dp),
+                                        )
+                                        Box(Modifier.weight(1f).height(10.dp).clip(CircleShape).background(G.surfaceSubtle)) {
+                                            Box(Modifier.fillMaxWidth(frac).height(10.dp).clip(CircleShape).background(chartColor))
+                                        }
+                                        val rightText = when (chartMetric) {
+                                            "requests" -> "${d.requests} 次" + if (d.errors > 0) " (${d.errors}错)" else ""
+                                            else -> "${fmtCompactTokens(d.totalTokens)} · ${fmtUsd(d.costUsd)}"
+                                        }
+                                        Text(
+                                            rightText,
+                                            fontFamily = Mono,
+                                            fontSize = 11.sp,
+                                            color = G.ink,
+                                            maxLines = 1,
+                                            textAlign = TextAlign.End,
+                                            modifier = Modifier.widthIn(min = 84.dp),
+                                        )
+                                    }
+                                }
                             }
-                            Text(
-                                rightText,
-                                fontFamily = Mono,
-                                fontSize = 11.sp,
-                                color = G.ink,
-                                maxLines = 1,
-                                textAlign = TextAlign.End,
-                                modifier = Modifier.widthIn(min = 84.dp),
-                            )
                         }
                     }
                 }
@@ -1352,6 +1444,22 @@ private fun UsageBreakdownCard(title: String, rows: List<UsageGroupRow>, onPick:
     }
     val maxTok = rows.maxOf { it.totalTokens }.coerceAtLeast(1L)
     CrispCard(padding = PaddingValues(0.dp)) {
+        if (rows.size >= 2) {
+            val slices = remember(rows) {
+                rows.take(6).map { r ->
+                    NativePieSlice(id = r.id, label = r.name, value = r.totalTokens.toDouble(), detail = fmtUsd(r.costUsd))
+                }
+            }
+            Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+                NativeDonutChart(
+                    slices = slices,
+                    centerLabel = "Token",
+                    size = 112.dp,
+                    onSelectSlice = { slice -> rows.firstOrNull { it.id == slice.id }?.let(onPick) },
+                )
+            }
+            Hairline()
+        }
         rows.forEachIndexed { idx, row ->
             Column(
                 Modifier.fillMaxWidth().clickable { onPick(row) }.padding(horizontal = 14.dp, vertical = 11.dp),

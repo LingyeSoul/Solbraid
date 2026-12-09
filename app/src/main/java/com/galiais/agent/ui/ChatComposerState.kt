@@ -89,7 +89,11 @@ fun computeComposerState(
         SendBlockReason.SESSION_LOADING -> "正在加载会话，可先编辑草稿"
         SendBlockReason.NEEDS_TRUST -> "信任此项目后即可发送，草稿会保留"
         SendBlockReason.APPROVAL_PENDING -> "请先处理待确认请求，草稿会保留"
-        SendBlockReason.REVERTING -> if (submitting) "正在提交消息，草稿会保留" else "正在回退会话，草稿会保留"
+        SendBlockReason.REVERTING -> when {
+            reverting -> if (hasText || hasImages || hasDocument) "正在回退会话，草稿会保留" else "正在回退会话…"
+            submitting -> if (hasText || hasImages || hasDocument) "正在提交消息，草稿会保留" else "正在提交消息…"
+            else -> "正在回退会话…"
+        }
         SendBlockReason.RUNNING_NO_STEER -> "任务运行中，可先编辑下一条消息"
         SendBlockReason.NONE, SendBlockReason.EMPTY_PAYLOAD -> null
     }

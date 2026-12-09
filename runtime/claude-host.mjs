@@ -87,6 +87,7 @@ const ARTIFACTS_APPEND_PROMPT = [
   '<antArtifact identifier="short-kebab-id" type="MIME_TYPE" title="Descriptive Title">...complete self-contained content...</antArtifact>',
   "Supported MIME_TYPE values: text/html (offline single-file HTML/CSS/JS, zero external CDN links), image/svg+xml (clean standalone SVG with viewBox), application/vnd.ant.mermaid (Mermaid flowchart/sequence/state/class/er/pie/gantt/mindmap/xychart-beta), text/latex (complete LaTeX document or formula sheet), application/vnd.ant.react (self-contained JSX component), text/markdown, text/csv.",
   "Reuse the same identifier when revising an existing artifact so Solbraid tracks versions cleanly. For normal code edits in the repository, continue using file tools as usual.",
+  "Cross-session reading: when the user shares a Solbraid session link like sb://s/agy/<id> or solbraid://session/<engine>/<sessionId>, read that session's messages across any engine via Bash: `solbraid session read \"<link>\"` (supports `--tail N`, `--offset N --limit N`, `--query <kw>`, `--include-tools`), or list sessions via `solbraid session list`.",
 ].join("\n");
 
 /**
@@ -107,6 +108,7 @@ function webSearchToolServer(searchConfig, configError) {
 
 const maximumFrame = 8 * 1024 * 1024 - 1024;
 const sessions = new Map(), prompts = new Map(), opening = new Set(), operations = new Set();
+const pendingDeleteIds = new Set();
 const prewarmedSpares = new Map(); // cwd -> {spare, createdAt, cwd}
 const PREWARM_TTL_MS = 5 * 60 * 1000;
 const remoteEndpoints = new RemoteEndpointStore();
@@ -345,6 +347,7 @@ function summarizeClaudeDelegationJob(job, includeText = true, currentSessionId 
     description: job.description || null,
     model: job.model || null,
     effort: job.effort || null,
+    serviceTier: job.serviceTier || null,
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
     elapsedMs: Math.max(0, (job.finishedAt || Date.now()) - job.startedAt),
@@ -364,6 +367,7 @@ function syncClaudeDelegationJobToHub(job) {
     description: job.description || "",
     model: job.model || "",
     effort: job.effort || "",
+    serviceTier: job.serviceTier || "",
     status: job.status,
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
@@ -385,6 +389,7 @@ function createSessionDelegationController(session) {
       ...(payload.description ? {description: payload.description} : {}),
       ...(payload.model ? {model: payload.model} : {}),
       ...(payload.effort ? {effort: payload.effort} : {}),
+      ...(payload.serviceTier ? {serviceTier: payload.serviceTier} : {}),
       ...(payload.resumeSessionId ? {resumeSessionId: payload.resumeSessionId} : {}),
     };
     const job = {
@@ -395,6 +400,7 @@ function createSessionDelegationController(session) {
       description: payload.description || "",
       model: payload.model || "",
       effort: payload.effort || "",
+      serviceTier: payload.serviceTier || "",
       status: "running",
       startedAt: Date.now(),
       finishedAt: null,
@@ -609,6 +615,12 @@ function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDispl
     webSearchUrl: params.webSearchConfig?.url ?? "",
     webSearchKey: webSearchKeyDigest(params.webSearchConfig ?? {}),
     webSearchConfigError: params.webSearchError !== "",
+    ultracode: params.ultracode === true,
+    fallbackModel: typeof params.fallbackModel === "string" ? params.fallbackModel.trim() : "",
+    maxBudgetUsd: typeof params.maxBudgetUsd === "number" && Number.isFinite(params.maxBudgetUsd) ? params.maxBudgetUsd : null,
+    additionalDirectories: Array.isArray(params.additionalDirectories) ? [...params.additionalDirectories].map(String).sort() : [],
+    promptSuggestions: params.promptSuggestions === true,
+    precomputeCompactionEnabled: params.precomputeCompactionEnabled === true,
     allowDelegation: params.allowDelegation === true,
     promptCacheTtl: params.promptCacheTtl ?? "",
     commitAttribution: params.commitAttribution !== false,
@@ -730,14 +742,38 @@ async function openSession(params) {
   if (!Object.prototype.hasOwnProperty.call(userEnv, "DISABLE_AUTO_COMPACT")) {
     delete env.DISABLE_AUTO_COMPACT;
   }
-  const effortLevels = ["low","medium","high","xhigh","max"];
-  if (params.effort !== undefined && params.effort !== null && !effortLevels.includes(params.effort))
-    throw new Error("Invalid Claude Code effort level");
-  const allowedPermissionModes = ["default","acceptEdits","plan","auto","bypassPermissions"];
+  const claudeNativeEfforts = new Set(["low", "medium", "high", "xhigh", "max"]);
+  const safeEffortRe = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
+  let sdkEffort = null;
+  let gatewayCustomEffort = null;
+  if (params.effort !== undefined && params.effort !== null) {
+    if (typeof params.effort !== "string" || !safeEffortRe.test(params.effort.trim())) {
+      throw new Error("Invalid Claude Code effort level");
+    }
+    const cleanEffort = params.effort.trim();
+    if (params.customProvider === true) {
+      if (claudeNativeEfforts.has(cleanEffort)) sdkEffort = cleanEffort;
+      else gatewayCustomEffort = cleanEffort;
+    } else {
+      if (!claudeNativeEfforts.has(cleanEffort)) throw new Error(`官方 Claude Code 暂不支持推理强度：${cleanEffort}`);
+      sdkEffort = cleanEffort;
+    }
+  }
+  if (gatewayCustomEffort && typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.trim()) {
+    try {
+      const baseUrl = new URL(env.ANTHROPIC_BASE_URL);
+      if (baseUrl.hostname === "127.0.0.1") {
+        baseUrl.pathname = baseUrl.pathname.replace(/\/$/, "").replace(/\/effort\/[a-zA-Z0-9._-]+$/, "") + `/effort/${encodeURIComponent(gatewayCustomEffort)}`;
+        env.ANTHROPIC_BASE_URL = baseUrl.toString().replace(/\/$/, "");
+      }
+    } catch {}
+  }
+  const allowedPermissionModes = ["default","acceptEdits","plan","auto","dontAsk","bypassPermissions"];
   const permissionMode = params.permissionMode ?? "default";
   if (!allowedPermissionModes.includes(permissionMode)) throw new Error("Invalid Claude Code permission mode");
-  const thinkingDisplay = params.thinkingDisplay ?? null;
-  if (thinkingDisplay !== null && !["summarized","omitted","highlights"].includes(thinkingDisplay)) throw new Error("Invalid thinking display mode");
+  const rawThinkingDisplay = params.thinkingDisplay ?? null;
+  const thinkingDisplay = rawThinkingDisplay === "auto" || rawThinkingDisplay === "" ? null : rawThinkingDisplay;
+  if (thinkingDisplay !== null && !["summarized","omitted"].includes(thinkingDisplay)) throw new Error("Invalid thinking display mode");
   if (params.fastMode !== undefined && params.fastMode !== null && typeof params.fastMode !== "boolean") throw new Error("Invalid fast mode setting");
 
   // Reattach paths that omit webSearch (e.g. rehydration) reuse the live session's mode, so the fingerprint cannot silently re-enable search.
@@ -782,7 +818,7 @@ async function openSession(params) {
   opening.add(id);
   let session;
   try {
-    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint,webSearch:webSearchMode(params.webSearch)};
+    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint,webSearch:webSearchMode(params.webSearch),customProvider:params.customProvider === true};
     if (closing) throw new Error("Claude Code startup was cancelled");
     sessions.set(id,session);
     const mcpServers = {};
@@ -842,6 +878,7 @@ async function openSession(params) {
     }
     if (params.fastMode !== undefined && params.fastMode !== null) extraSettings.fastMode = params.fastMode;
     if (params.ultracode === true) extraSettings.ultracode = true;
+    if (params.precomputeCompactionEnabled === true) extraSettings.precomputeCompactionEnabled = true;
     if (params.commitAttribution === false) extraSettings.attribution = {commit: ""};
     const additionalDirs = [];
     if (Array.isArray(params.additionalDirectories)) {
@@ -866,7 +903,7 @@ async function openSession(params) {
       stderr:chunk=>appendStderrTail(session, chunk),
       ...(params.resume === undefined ? {sessionId:id} : {resume:id}),
       ...(params.model === undefined ? {} : {model:string(params.model,"model",256)}),
-      ...(params.effort === undefined || params.effort === null ? {} : {effort:params.effort}),
+      ...(sdkEffort === null ? {} : {effort:sdkEffort}),
       ...(Object.keys(extraSettings).length ? {settings:extraSettings} : {}),
       canUseTool:async (toolName,input,request)=>{
         const {signal,...details}=request;
@@ -896,18 +933,35 @@ async function openSession(params) {
         return ask(session,"permission",{toolName,input,...details},signal);
       },
       onElicitation:(request,{signal})=>ask(session,"elicitation",{request},signal),
-      onUserDialog:(request,{signal})=>ask(session,"dialog",{request},signal),
-      supportedDialogKinds:["confirm","select","text"],
+      onUserDialog:(request,{signal})=>{
+        const kind = request?.dialogKind || request?.dialog_kind;
+        if (kind !== "refusal_fallback_prompt") return null;
+        return ask(session,"dialog",{request},signal);
+      },
+      supportedDialogKinds:["refusal_fallback_prompt"],
     };
+    // Only claim a prewarmed spare when its options are compatible (claim() accepts ClaimOptions only, not host callbacks/MCP).
+    // Because Solbraid sessions require host callbacks (canUseTool/onElicitation/onUserDialog/mcpServers) bound at startup,
+    // use sdk.startup() directly unless the spare was prewarmed with matching host callbacks.
     const spare = (!params.resume && !params.customProvider) ? takePrewarmedSpare(cwd) : null;
-    if (spare && typeof spare.claim === "function") {
+    if (spare && typeof spare.claim === "function" && spare._solbraidHasCallbacks === true) {
       try {
-        session.query = await spare.claim({options, input: session.input});
+        const claimOptions = {
+          cwd,
+          permissionMode,
+          ...(additionalDirs.length ? {additionalDirectories: additionalDirs} : {}),
+          ...(params.model ? {model: string(params.model, "model", 256)} : {}),
+          ...(Object.keys(extraSettings).length ? {settings: extraSettings} : {}),
+        };
+        const claimedQuery = spare.claim({prompt: session.input, options: claimOptions});
+        if (spare.claimed) await spare.claimed;
+        session.query = claimedQuery;
       } catch {
         try { spare.close?.(); } catch {}
         session.warm = await sdk.startup({options,initializeTimeoutMs:120000});
       }
     } else {
+      if (spare) { try { spare.close?.(); } catch {} }
       session.warm = await sdk.startup({options,initializeTimeoutMs:120000});
     }
     if (closing || session.closed) throw new Error("Claude Code startup was cancelled");
@@ -920,6 +974,11 @@ async function openSession(params) {
       try {
         for await (const message of session.query) {
           session.lastActivity = Date.now();
+          if (message.type === "system" && message.subtype === "init" && Array.isArray(message.terminal_slash_commands)) {
+            session.terminalSlashCommands = new Set(
+              message.terminal_slash_commands.map(n => String(n || "").replace(/^\//, "").trim().toLowerCase()).filter(Boolean),
+            );
+          }
           if (message.type === "result") {
             session.busy = false;
             session.finishTurn?.();
@@ -982,12 +1041,39 @@ async function verifyInstallationOrFallback() {
   }
 }
 
+function extractClaudeUserPromptText(m) {
+  const content = m?.message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const text = content.filter(b => b?.type === "text" && typeof b.text === "string").map(b => b.text).join("\n");
+  if (text.trim()) return text;
+  return content.filter(b => b?.type === "document").map(b => b.title || "[文档]").join("\n");
+}
+
+function isSyntheticClaudeContinuation(m) {
+  const s = extractClaudeUserPromptText(m).trim();
+  return s.startsWith("上一轮请求因网络波动中断，请直接从中断处继续完成上一条用户请求") ||
+    s.startsWith("上一轮请求在流式传输或生成大工具调用时连接中断");
+}
+
 function isRealUserPrompt(m) {
   if (m?.type !== "user" || m.isSynthetic || m.is_meta || m.parent_tool_use_id) return false;
+  if (isSyntheticClaudeContinuation(m)) return false;
   const content = m.message?.content;
   if (typeof content === "string") return Boolean(content.trim());
   return Array.isArray(content) && content.some(b => b?.type === "image" || b?.type === "document" ||
     (b?.type === "text" && Boolean(b.text?.trim())));
+}
+
+function scheduleAsyncDeleteSession(id, opts) {
+  pendingDeleteIds.add(id);
+  if (historySnapshot?.id === id) {
+    clearTimeout(historyExpiry);
+    historySnapshot = null;
+  }
+  void sdk.deleteSession(id, opts).catch(() => {}).finally(() => {
+    pendingDeleteIds.delete(id);
+  });
 }
 
 function historyBlock(block) {
@@ -1008,7 +1094,22 @@ function priorHistoryState(messages, end) {
     const m = messages[i];
     if (m.parent_tool_use_id) continue;
     if (m.type === "system" && ["init", "status", "compact_boundary"].includes(m.subtype)) {
-      state.push({type: m.type, subtype: m.subtype, model: m.model, permissionMode: m.permissionMode, compact_metadata: m.compact_metadata});
+      state.push({
+        type: m.type,
+        subtype: m.subtype,
+        model: m.model,
+        permissionMode: m.permissionMode,
+        compact_metadata: m.compact_metadata,
+        ...(m.apiKeySource ? {apiKeySource: m.apiKeySource} : {}),
+        ...(m.claude_code_version ? {claude_code_version: m.claude_code_version} : {}),
+        ...(m.fast_mode_state ? {fast_mode_state: m.fast_mode_state} : {}),
+        ...(m.fast_mode_disabled_reason ? {fast_mode_disabled_reason: m.fast_mode_disabled_reason} : {}),
+        ...(m.output_style ? {output_style: m.output_style} : {}),
+        ...(m.effort ? {effort: m.effort} : {}),
+        ...(Array.isArray(m.capabilities) ? {capabilities: m.capabilities} : {}),
+        ...(Array.isArray(m.terminal_slash_commands) ? {terminal_slash_commands: m.terminal_slash_commands} : {}),
+        ...(Array.isArray(m.plugin_errors) ? {plugin_errors: m.plugin_errors} : {}),
+      });
     } else if (m.type === "result" || (m.type === "assistant" && m.message?.usage)) {
       latest.set(m.type, {index: i, position: state.length, message: m});
     }
@@ -1025,7 +1126,7 @@ function priorHistoryState(messages, end) {
     if (blocks.length) state.push({type: m.type, uuid: m.uuid, message: {id: m.message.id, content: blocks}});
   }
   for (const {position, message: m} of [...latest.values()].sort((a, b) => b.index - a.index)) {
-    state.splice(position, 0, m.type === "result" ? {type: "result", usage: m.usage, modelUsage: m.modelUsage} :
+    state.splice(position, 0, m.type === "result" ? {type: "result", usage: m.usage, modelUsage: m.modelUsage, total_cost_usd: m.total_cost_usd} :
       {type: "assistant", message: {usage: m.message.usage}});
   }
   return state;
@@ -1118,8 +1219,9 @@ async function dispatch(method, params) {
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("Invalid session list limit");
       const offset=params.offset ?? 0;
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid session list offset");
+      const listed = await sdk.listSessions({...(params.cwd === undefined ? {} : {dir:await directory(params.cwd)}),limit,offset});
       return {
-        sessions: await sdk.listSessions({...(params.cwd === undefined ? {} : {dir:await directory(params.cwd)}),limit,offset}),
+        sessions: pendingDeleteIds.size ? listed.filter(s => !pendingDeleteIds.has(s?.sessionId)) : listed,
         activeSessions: listActiveSessionsSnapshot(),
       };
     }
@@ -1170,57 +1272,177 @@ async function dispatch(method, params) {
       if (opening.has(id)) throw new Error("Claude Code 会话正在连接中，请稍候");
       const beforeMessageId = params.beforeMessageId ? string(params.beforeMessageId, "message id", 200) : null;
       const userTurnIndex = Number.isInteger(params.userTurnIndex) && params.userTurnIndex >= 0 ? params.userTurnIndex : -1;
-      if (!beforeMessageId && userTurnIndex < 0) throw new Error("缺少待回退的用户消息标识");
-      const existing = sessions.get(id);
+      const userTurnIndexFromTail = Number.isInteger(params.userTurnIndexFromTail) && params.userTurnIndexFromTail >= 0
+        ? params.userTurnIndexFromTail : -1;
+      const beforeText = typeof params.beforeText === "string" ? params.beforeText.trim() : "";
+      const allowLocalFallback = params.allowLocalFallback === true;
+      const inputCursor = typeof params.cursor === "string" && params.cursor.includes(":") ? params.cursor : null;
+      if (!beforeMessageId && userTurnIndex < 0 && userTurnIndexFromTail < 0) {
+        throw new Error("缺少待回退的用户消息标识");
+      }
+      let existing = sessions.get(id);
+      if (existing && !existing.closed && existing.busy && existing.interruptedTurn && existing.turnFinished) {
+        await Promise.race([existing.turnFinished, new Promise(r => setTimeout(r, 1500))]).catch(() => {});
+        existing = sessions.get(id);
+      }
       if (existing && !existing.closed && existing.busy) {
         throw new Error("当前会话正在运行任务，请先停止后再编辑重发");
       }
       const opts = {...(params.cwd === undefined ? {} : {dir: await directory(params.cwd)})};
-      const info = await sdk.getSessionInfo(id, opts).catch(() => null);
-      const allMessages = await sdk.getSessionMessages(id, {...opts, includeSystemMessages: true});
+      const rawMessages = await sdk.getSessionMessages(id, {...opts, includeSystemMessages: true}).catch(err => {
+        if (err?.code === "ENOENT" || /not found/i.test(String(err?.message || err || ""))) return [];
+        throw err;
+      });
+      const allMessages = filterRetractedClaudeMessages(rawMessages);
+      const realPromptIndices = [];
+      for (let i = 0; i < allMessages.length; i++) {
+        if (isRealUserPrompt(allMessages[i])) realPromptIndices.push(i);
+      }
 
       let targetIdx = beforeMessageId ? allMessages.findIndex(m => m?.uuid === beforeMessageId && isRealUserPrompt(m)) : -1;
-      if (!beforeMessageId && userTurnIndex >= 0) {
-        let seen = 0;
-        for (let i = 0; i < allMessages.length; i++) {
-          if (isRealUserPrompt(allMessages[i])) {
-            if (seen === userTurnIndex) { targetIdx = i; break; }
-            seen++;
-          }
+      let localOnlyUnpersisted = false;
+      if (targetIdx < 0 && userTurnIndex >= 0) {
+        if (userTurnIndex >= realPromptIndices.length) {
+          localOnlyUnpersisted = true;
+        } else {
+          const cand = realPromptIndices[userTurnIndex];
+          const candText = extractClaudeUserPromptText(allMessages[cand]).trim();
+          if (!beforeText || candText === beforeText) targetIdx = cand;
         }
+      }
+      if (targetIdx < 0 && !localOnlyUnpersisted && userTurnIndexFromTail >= 0) {
+        if (realPromptIndices.length === 0) {
+          if (allowLocalFallback) localOnlyUnpersisted = true;
+        } else if (userTurnIndexFromTail < realPromptIndices.length) {
+          const cand = realPromptIndices[realPromptIndices.length - 1 - userTurnIndexFromTail];
+          const candText = extractClaudeUserPromptText(allMessages[cand]).trim();
+          if (!beforeText || candText === beforeText) {
+            targetIdx = cand;
+          } else if (userTurnIndexFromTail === 0 && allowLocalFallback) {
+            localOnlyUnpersisted = true;
+          }
+        } else if (allowLocalFallback) {
+          localOnlyUnpersisted = true;
+        }
+      }
+      if (targetIdx < 0 && !localOnlyUnpersisted && allMessages.length === 0 && allowLocalFallback) {
+        localOnlyUnpersisted = true;
+      }
+      if (localOnlyUnpersisted) {
+        // 目标消息尚未落盘（例如上次发送在落盘前即失败）：保留当前热会话进程，仅通知前端清理本地未落盘轮次。
+        return {
+          sessionId: id,
+          mode: "local",
+          retainedCount: allMessages.length,
+          userMessageUuids: [],
+          uuidMap: {},
+          remappedCursor: inputCursor,
+        };
       }
       if (targetIdx < 0) {
         throw new Error("未找到待回退的消息，请重新加载会话后重试");
       }
-      if (params.rewindFiles === true && beforeMessageId && existing && !existing.closed && existing.query) {
-        await existing.query.rewindFiles(beforeMessageId, {dryRun: false});
+      const targetUuid = allMessages[targetIdx]?.uuid || beforeMessageId;
+      if (params.rewindFiles === true && targetUuid && existing && !existing.closed && existing.query) {
+        await existing.query.rewindFiles(targetUuid, {dryRun: false});
       }
       if (existing && !existing.closed) closeSession(existing);
-      if (!allMessages.slice(0, targetIdx).some(isRealUserPrompt)) {
-        try { await sdk.deleteSession(id, opts); } catch (err) {
-          if (err?.code !== "ENOENT" && !/not found/i.test(String(err?.message || err || ""))) throw err;
-        }
-        return {sessionId: null, mode: "reset", retainedCount: 0, userMessageUuids: []};
+      const priorRealPrompts = allMessages.slice(0, targetIdx).filter(isRealUserPrompt);
+      if (priorRealPrompts.length === 0) {
+        scheduleAsyncDeleteSession(id, opts);
+        return {sessionId: null, mode: "reset", retainedCount: 0, userMessageUuids: [], uuidMap: {}, remappedCursor: null};
       }
-      const prevUuid = allMessages[targetIdx - 1]?.uuid;
+      let prevUuid = null;
+      for (let i = targetIdx - 1; i >= 0; i--) {
+        const candidateUuid = allMessages[i]?.uuid;
+        if (typeof candidateUuid === "string" && candidateUuid.trim()) {
+          prevUuid = candidateUuid.trim();
+          break;
+        }
+      }
       if (!prevUuid) throw new Error("无法定位前一轮消息检查点");
-      const title = (typeof params.title === "string" && params.title.trim())
+      let title = (typeof params.title === "string" && params.title.trim())
         ? params.title.trim().slice(0, 200)
-        : (info?.customTitle || info?.summary || undefined);
+        : undefined;
+      if (!title) {
+        const info = await sdk.getSessionInfo(id, opts).catch(() => null);
+        title = info?.customTitle || info?.summary || undefined;
+      }
       const forked = await sdk.forkSession(id, {...opts, upToMessageId: prevUuid, ...(title ? {title} : {})});
-      const remappedMsgs = await sdk.getSessionMessages(forked.sessionId, opts).catch(() => []);
-      const userMessageUuids = remappedMsgs.filter(isRealUserPrompt).map(m => m.uuid).filter(Boolean);
-      try { await sdk.deleteSession(id, opts); } catch {}
-      return {sessionId: forked.sessionId, mode: "forked", retainedCount: targetIdx, userMessageUuids};
+      const forkedRaw = await sdk.getSessionMessages(forked.sessionId, {...opts, includeSystemMessages: true}).catch(() => []);
+      const remappedMsgs = filterRetractedClaudeMessages(forkedRaw);
+      const forkedRealPrompts = remappedMsgs.filter(isRealUserPrompt);
+      const userMessageUuids = forkedRealPrompts.map(m => m.uuid).filter(Boolean);
+      const uuidMap = {};
+      if (priorRealPrompts.length === forkedRealPrompts.length) {
+        for (let i = 0; i < priorRealPrompts.length; i++) {
+          if (priorRealPrompts[i]?.uuid && forkedRealPrompts[i]?.uuid) {
+            uuidMap[priorRealPrompts[i].uuid] = forkedRealPrompts[i].uuid;
+          }
+        }
+      } else {
+        const shared = Math.min(priorRealPrompts.length, forkedRealPrompts.length);
+        for (let offset = 1; offset <= shared; offset++) {
+          const oldU = priorRealPrompts[priorRealPrompts.length - offset]?.uuid;
+          const newU = forkedRealPrompts[forkedRealPrompts.length - offset]?.uuid;
+          if (oldU && newU) uuidMap[oldU] = newU;
+        }
+      }
+      let remappedCursor = null;
+      if (inputCursor) {
+        const sep = inputCursor.indexOf(":");
+        const oldCursorUuid = sep > 0 ? inputCursor.slice(sep + 1) : "";
+        const mappedCursorUuid = oldCursorUuid ? (uuidMap[oldCursorUuid] || null) : null;
+        if (mappedCursorUuid) {
+          const newIdx = remappedMsgs.findIndex(m => m?.uuid === mappedCursorUuid);
+          if (newIdx > 0) remappedCursor = `${newIdx}:${mappedCursorUuid}`;
+        }
+      }
+      // 同步预填分页快照，若用户稍后向上拉取更早历史可直接零磁盘读取命中。
+      if (remappedMsgs.length > 0) {
+        const cachedMsgs = remappedMsgs.map(m => (Array.isArray(m?.message?.content)
+          ? {...m, message: {...m.message, content: m.message.content.map(historyBlock)}}
+          : m));
+        clearTimeout(historyExpiry);
+        historySnapshot = {id: forked.sessionId, dir: opts.dir, messages: cachedMsgs};
+        historyExpiry = setTimeout(() => { historySnapshot = null; }, 60_000);
+        historyExpiry.unref();
+      }
+      scheduleAsyncDeleteSession(id, opts);
+      return {
+        sessionId: forked.sessionId,
+        mode: "forked",
+        retainedCount: targetIdx,
+        userMessageUuids,
+        uuidMap,
+        remappedCursor,
+      };
     }
     case "session/setPermissionMode": {
       const mode = string(params.mode,"permission mode",32);
-      if (!["default","acceptEdits","plan","auto","bypassPermissions"].includes(mode)) throw new Error("Unsupported Claude Code permission mode: " + mode);
+      if (!["default","acceptEdits","plan","auto","dontAsk","bypassPermissions"].includes(mode)) throw new Error("Unsupported Claude Code permission mode: " + mode);
       const sess = getSession(params);
       if (!sess.query) return {mode};
       const res = await sess.query.setPermissionMode(mode);
       const effectiveMode = (typeof res?.mode === "string" && res.mode) ? res.mode : mode;
       return {mode: effectiveMode};
+    }
+    case "session/listPermissionRules": {
+      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      if (!target?.query) return {rules: []};
+      const fn = target.query.listPermissionRules ?? target.query.getPermissionRules;
+      if (typeof fn !== "function") return {rules: []};
+      const res = await fn.call(target.query);
+      return Array.isArray(res) ? {rules: res} : (res && typeof res === "object" ? res : {rules: []});
+    }
+    case "session/cancelQueuedMessage": {
+      const target = getSession(params);
+      const messageUuid = uuid(params.messageUuid);
+      if (target.query && typeof target.query.cancelAsyncMessage === "function") {
+        await target.query.cancelAsyncMessage(messageUuid);
+        return {cancelled: true, messageUuid};
+      }
+      return {cancelled: false, messageUuid};
     }
     case "session/contextUsage": {
       const target = getSession(params);
@@ -1413,9 +1635,9 @@ async function dispatch(method, params) {
       const messageId = typeof params.clientMessageId === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(params.clientMessageId)
         ? params.clientMessageId : randomUUID();
       if (session.remoteTransport) {
-        await session.remoteTransport.sendMessage({type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,message:{role:"user",content}});
+        await session.remoteTransport.sendMessage({type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,origin:{kind:"human"},message:{role:"user",content}});
       } else {
-        session.input.push({type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,message:{role:"user",content}});
+        session.input.push({type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,origin:{kind:"human"},message:{role:"user",content}});
       }
       session.busy=true;
       session.interruptedTurn=false;
@@ -1436,15 +1658,27 @@ async function dispatch(method, params) {
       return {};
     }
     case "session/setEffort": {
-      const effort = params.effort === undefined || params.effort === null ? null : string(params.effort,"effort",32);
-      if (effort !== null && !["low","medium","high","xhigh","max"].includes(effort)) throw new Error("Invalid Claude Code effort level");
+      const effort = params.effort === undefined || params.effort === null ? null : string(params.effort,"effort",48).trim();
+      const nativeEfforts = new Set(["low", "medium", "high", "xhigh", "max"]);
+      if (effort !== null && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/.test(effort)) throw new Error("Invalid Claude Code effort level");
       const sess = getSession(params);
-      if (sess.query) await sess.query.applyFlagSettings({effortLevel:effort});
+      if (effort !== null && !sess.customProvider && !nativeEfforts.has(effort)) {
+        throw new Error(`官方 Claude Code 暂不支持推理强度：${effort}`);
+      }
+      if (sess.query) {
+        if (effort === null || nativeEfforts.has(effort)) {
+          await sess.query.applyFlagSettings({effortLevel: effort});
+        } else {
+          // 非内置自定义强度由网关 URL 注入，需客户端重建空闲会话或在下一轮生效
+          return {reopenRequired: true};
+        }
+      }
       return {};
     }
     case "session/setThinkingDisplay": {
-      const display = string(params.display,"thinking display",32);
-      if (!["summarized","omitted","highlights"].includes(display)) throw new Error("Invalid thinking display mode");
+      const raw = params.display;
+      const display = (raw === undefined || raw === null || raw === "" || raw === "auto") ? null : string(raw,"thinking display",32);
+      if (display !== null && !["summarized","omitted"].includes(display)) throw new Error("Invalid thinking display mode");
       const sess = getSession(params);
       if (sess.query) await sess.query.setMaxThinkingTokens(null,display);
       return {};
@@ -1508,8 +1742,13 @@ async function dispatch(method, params) {
       const target = getSession(params);
       if (!target.query) return {commands: []};
       const rawCommands = await target.query.supportedCommands();
+      const termOnly = target.terminalSlashCommands;
       const commands = Array.isArray(rawCommands)
-        ? rawCommands.filter(c => !(c?.terminal_only || c?.terminalOnly || c?.source === "terminal_slash_commands"))
+        ? rawCommands.filter(c => {
+            const cname = String(c?.name || "").replace(/^\//, "").trim().toLowerCase();
+            if (termOnly && termOnly.size > 0 && termOnly.has(cname)) return false;
+            return !(c?.terminal_only || c?.terminalOnly || c?.source === "terminal_slash_commands");
+          })
         : [];
       return {commands};
     }

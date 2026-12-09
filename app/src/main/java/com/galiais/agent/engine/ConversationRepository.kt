@@ -58,6 +58,8 @@ data class CreateOptions(
     val parentKind: ConversationParentKind? = null,
     /** 子会话不再注册委派工具，避免两个引擎互相递归委派。 */
     val allowDelegation: Boolean = true,
+    /** 可选：Codex 沙箱策略（如总控规划/审校使用 "read-only"）。 */
+    val sandboxMode: String? = null,
 )
 
 /** 单个官方引擎的协议适配器。所有方法都在主线程调用，状态只通过仓库修改。 */
@@ -101,6 +103,22 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             messageImages.retain(key, TimelineItem.UserMessage(id, text, attachments.size, images = attachments.map { it.messageImage() }))
         }
 
+    internal suspend fun loadMessageImageAttachments(key: ConversationKey, message: TimelineItem.UserMessage): RestoredImageAttachments =
+        withContext(Dispatchers.IO) { messageImages.loadAttachments(key, message) }
+
+    internal suspend fun copyMappedConversationMetadata(source: ConversationKey, target: ConversationKey, idMap: Map<String, String>) {
+        if (idMap.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            messageImages.copyMappedConversationImages(source, target, idMap)
+            executionPlans.copyMappedPlans(source, target, idMap)
+        }
+    }
+
+    internal fun invalidateSnapshot(key: ConversationKey) {
+        snapshotSaveJobs.remove(key)?.cancel()
+        scope.launch(Dispatchers.IO) { snapshotCache.delete(key) }
+    }
+
     internal fun restoreMessageMetadata(key: ConversationKey, item: TimelineItem): TimelineItem =
         if (item is TimelineItem.UserMessage) executionPlans.restore(key, messageImages.retain(key, item)) else item
 
@@ -120,6 +138,19 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     private val pendingOpenConversationFlow = MutableStateFlow<ConversationKey?>(null)
     /** 从灵动岛或系统通知深链点击打开指定会话时触发的一次性导航请求。 */
     val pendingOpenConversation: StateFlow<ConversationKey?> = pendingOpenConversationFlow.asStateFlow()
+    private val pendingProviderImportFlow = MutableStateFlow<ParsedProviderDraft?>(null)
+    /** 从 solbraid://provider/import 深链触发的一次性导入确认请求（绝不静默保存）。 */
+    val pendingProviderImport: StateFlow<ParsedProviderDraft?> = pendingProviderImportFlow.asStateFlow()
+
+    fun requestImportProviderDraft(draft: ParsedProviderDraft) {
+        pendingProviderImportFlow.value = draft
+    }
+
+    fun consumePendingProviderImport(draft: ParsedProviderDraft? = null) {
+        if (draft == null || pendingProviderImportFlow.value == draft) {
+            pendingProviderImportFlow.value = null
+        }
+    }
 
     /**
      * 由 DynamicIslandCoordinator 在初始化完成后反向挂载回调，严格保持
@@ -142,6 +173,30 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     fun consumePendingOpenConversation(key: ConversationKey) {
         if (pendingOpenConversationFlow.value == key) pendingOpenConversationFlow.value = null
+    }
+
+    /** 将短链前缀（如 `sb://s/agy/df39370c`）解析为本地已知完整 ConversationKey；无匹配时保留原 Key。 */
+    fun resolveSessionLinkTarget(target: ConversationKey): ConversationKey {
+        if (conversationsFlow.value.containsKey(target)) return target
+        summariesFlow.value.firstOrNull { it.key == target }?.let { return it.key }
+        val prefix = target.id.trim().lowercase()
+        if (prefix.length < 6) return target
+        val fromSummary = summariesFlow.value
+            .filter { it.key.engine == target.engine && it.key.id.lowercase().startsWith(prefix) }
+            .maxByOrNull { it.updatedAt }
+        if (fromSummary != null) return fromSummary.key
+        val fromState = conversationsFlow.value.keys.firstOrNull {
+            it.engine == target.engine && it.id.lowercase().startsWith(prefix)
+        }
+        return fromState ?: target
+    }
+
+    /** 查找被引用会话的标题（支持短链前缀匹配），供消息气泡内的精简会话芯片显示。 */
+    fun findSessionTitleForLink(target: ConversationKey): String? {
+        val resolved = resolveSessionLinkTarget(target)
+        val fromState = conversationsFlow.value[resolved]?.summary?.title?.takeIf { it.isNotBlank() }
+        if (fromState != null) return fromState
+        return summariesFlow.value.firstOrNull { it.key == resolved }?.title?.takeIf { it.isNotBlank() }
     }
 
     private fun refreshAnyAgentRunning() {
@@ -219,6 +274,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     val codex = CodexEngine(this)
     val claude = ClaudeEngine(this)
+    private val clonedNativeAdapters = mutableMapOf<String, EngineAdapter>()
     val hub = AgentHubController(this)
     val delegation = DelegationCoordinator(this)
     val extensions = ExtensionRepository(runtime, settings, ::notify) { codex.reloadMcpServers() }
@@ -236,10 +292,57 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     fun adapter(kind: EngineKind): EngineAdapter = when (kind.id) {
         "codex" -> codex
         "claude" -> claude
-        else -> hub.adapterFor(kind)
+        else -> {
+            if (AgentCatalog.isClonedProfile(kind.id)) {
+                when (AgentCatalog.baseEngineOf(kind.id)) {
+                    "codex" -> clonedNativeAdapters.getOrPut(kind.id) { CodexEngine(this, kind) }
+                    "claude" -> clonedNativeAdapters.getOrPut(kind.id) { ClaudeEngine(this, kind) }
+                    else -> hub.adapterFor(kind)
+                }
+            } else {
+                hub.adapterFor(kind)
+            }
+        }
+    }
+
+    fun codexFor(kind: EngineKind): CodexEngine =
+        if (kind.isCodexFamily) (adapter(kind) as? CodexEngine ?: codex) else codex
+
+    fun claudeFor(kind: EngineKind): ClaudeEngine =
+        if (kind.isClaudeFamily) (adapter(kind) as? ClaudeEngine ?: claude) else claude
+
+    /** 彻底清理某个已删除克隆 Agent 在 Android 侧的全部内存与本地磁盘缓存（零残留）。 */
+    fun purgeEngineLocalCaches(engineId: String) {
+        clonedNativeAdapters.remove(engineId)?.reset()
+        val toRemove = conversationsFlow.value.filterKeys { it.engine.id == engineId }
+        if (toRemove.isNotEmpty()) {
+            val next = conversationsFlow.value.filterKeys { it.engine.id != engineId }
+            toRemove.keys.forEach { k ->
+                loadingJobs.remove(k)?.cancel()
+                loadedOrder.remove(k)
+                snapshotSaveJobs.remove(k)?.cancel()
+                settings.removeConversationLinuxEnvId(k.route)
+            }
+            publishConversations(next)
+            val keys = toRemove.keys.toList()
+            val imgMap = toRemove.mapValues { (_, st) -> st.items.filterIsInstance<TimelineItem.UserMessage>().map { it.id } }
+            scope.launch(Dispatchers.IO) {
+                snapshotCache.purgeEngine(engineId)
+                executionPlans.deleteAll(keys)
+                imgMap.forEach { (k, ids) -> messageImages.deleteConversationImages(k, ids) }
+            }
+        } else {
+            scope.launch(Dispatchers.IO) { snapshotCache.purgeEngine(engineId) }
+        }
     }
 
     init {
+        AgentCatalog.setClonedProfiles(settings.state.value.agentProfiles)
+        scope.launch {
+            settings.state.map { it.agentProfiles }.distinctUntilChanged().collect { profiles ->
+                AgentCatalog.setClonedProfiles(profiles)
+            }
+        }
         scope.launch {
             runtime.events.collect { event ->
                 try {
@@ -316,7 +419,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     deltaFlushJob?.cancel(); flushAllStreamingDeltas()
                     syncedProvidersFingerprint = null
                     recoveryReloadKeys.clear()
-                    delegation.reset(); superAgent.resetActiveJobs(); envSsh.resetRuntimeState(); cliUpdates.disconnected(); codex.reset(); claude.reset(); hub.reset()
+                    delegation.reset(); superAgent.resetActiveJobs(); envSsh.resetRuntimeState(); cliUpdates.disconnected(); codex.reset(); claude.reset(); clonedNativeAdapters.values.forEach { it.reset() }; hub.reset()
                     requestsFlow.value = emptyList()
                     val modeChanged = lastReadyMode != null && settings.state.value.effectiveRuntimeMode != lastReadyMode
                     if (modeChanged) {
@@ -448,7 +551,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
             loadingFlow.value = true
             try {
-                for (engine in listOf<EngineAdapter>(codex, claude)) {
+                val cloneEngines = settings.state.value.agentProfiles
+                    .filter { it.baseEngineId in setOf("codex", "claude") }
+                    .map { adapter(EngineKind.of(it.id)) }
+                val nativeEngines = listOf<EngineAdapter>(codex, claude) + cloneEngines
+                val nativeEngineIds = nativeEngines.mapTo(HashSet()) { it.kind.id }
+                for (engine in nativeEngines) {
                     if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
                     val previous = conversationsFlow.value
                     val listed = try {
@@ -481,7 +589,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                         val keepKeys = hubListed.sessions.mapTo(HashSet()) { it.key }
                         val current = conversationsFlow.value
                         val merged = current.filterKeys { k ->
-                            hubListed.unreadableCount > 0 || k.engine == EngineKind.CODEX || k.engine == EngineKind.CLAUDE || k !in previous || k in keepKeys
+                            hubListed.unreadableCount > 0 || k.engine.id in nativeEngineIds || k !in previous || k in keepKeys
                         }.toMutableMap()
                         for (summary in hubListed.sessions) {
                             if (summary.key in previous && summary.key !in current) continue
@@ -505,6 +613,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     /** 单会话精准观察流：避免其他后台或并行对比会话的流式刷新触发当前聊天页无效重组。 */
     fun observeConversation(key: ConversationKey): Flow<ConversationState?> =
         conversationsFlow.map { it[key] }.distinctUntilChanged()
+
+    /** 单会话审批请求观察流：避免无关会话的审批变动触发当前聊天页重组。 */
+    fun observeRequests(key: ConversationKey): Flow<List<PendingRequest>> =
+        requests.map { list -> list.filter { it.conversation == key } }.distinctUntilChanged()
 
     private enum class StreamDeltaKind { AGENT_TEXT, REASONING_TEXT, REASONING_PART, PLAN_TEXT, COMMAND_OUTPUT }
     private data class StreamDeltaBucket(
@@ -638,11 +750,13 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val summaryChanged = existing.summary != next.summary || existing.running != next.running || !current.containsKey(key)
         publishConversations(current + (key to next), syncSummaryList = summaryChanged)
         if (next.loaded && !existing.loaded) recordLoadedAndEvictIfNeeded(key)
-        // 指纹防抖持久化：仅在空闲且有已加载消息时异步分块落盘，支撑下次切换 <10ms 零白屏秒开
-        if (next.loaded && !next.running && next.items.isNotEmpty() &&
-            (next.items !== existing.items || existing.running || !existing.loaded)
-        ) {
-            scheduleSnapshotSave(key, next)
+        // 指纹防抖持久化：仅在空闲且有已加载消息时异步分块落盘；若回退至空会话则同步清理旧快照，避免重开闪出已撤销消息
+        if (next.loaded && !next.running) {
+            if (next.items.isNotEmpty() && (next.items !== existing.items || existing.running || !existing.loaded)) {
+                scheduleSnapshotSave(key, next)
+            } else if (next.items.isEmpty() && existing.items.isNotEmpty()) {
+                invalidateSnapshot(key)
+            }
         }
     }
 
@@ -892,7 +1006,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                         }
                         update(key, restoringHistory = true) { st ->
                             if (st.items.isNotEmpty() || st.loaded) st
-                            else st.copy(items = hydrated, model = st.model ?: snap.model)
+                            else st.copy(
+                                items = hydrated,
+                                model = st.model ?: snap.model,
+                                turnDurations = if (st.turnDurations.isEmpty()) snap.turnDurations else st.turnDurations,
+                                historyCursor = st.historyCursor ?: snap.historyCursor,
+                            )
                         }
                     }
                 }
@@ -935,11 +1054,29 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             try {
                 val page = adapter(key.engine).loadEarlier(key, cursor)
                 check(page.nextCursor != cursor) { "历史分页标识重复" }
+                val baselineItems = state(key)?.items
+                val preFiltered = withContext(Dispatchers.Default) {
+                    val seen = baselineItems?.mapTo(HashSet(baselineItems.size + page.items.size)) { it.id }
+                        ?: HashSet(page.items.size)
+                    page.items.filter { seen.add(it.id) }
+                }
                 if (state(key)?.historyCursor == cursor) update(key) { latest ->
-                    val ids = latest.items.mapTo(hashSetOf()) { it.id }
-                    latest.copy(items = page.items.filter { ids.add(it.id) } + latest.items,
-                        turnDurations = page.durations + latest.turnDurations,
-                        historyCursor = page.nextCursor, loadingEarlier = false)
+                    val toPrepend = if (latest.items === baselineItems) {
+                        preFiltered
+                    } else {
+                        val ids = latest.items.mapTo(HashSet(latest.items.size + preFiltered.size)) { it.id }
+                        preFiltered.filter { ids.add(it.id) }
+                    }
+                    val merged = ArrayList<TimelineItem>(toPrepend.size + latest.items.size).apply {
+                        addAll(toPrepend)
+                        addAll(latest.items)
+                    }
+                    latest.copy(
+                        items = merged,
+                        turnDurations = if (page.durations.isEmpty()) latest.turnDurations else page.durations + latest.turnDurations,
+                        historyCursor = page.nextCursor,
+                        loadingEarlier = false,
+                    )
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -1065,7 +1202,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     fun clearRevertedMessage(key: ConversationKey, id: String) = update(key) {
-        if (it.revertedMessage?.id == id) it.copy(revertedMessage = null) else it
+        if (it.revertedMessage?.id == id) it.copy(revertedMessage = null, revertedAttachments = emptyList()) else it
     }
 
     fun send(key: ConversationKey, text: String, attachments: List<ImageAttachment> = emptyList()) =
@@ -1101,24 +1238,25 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             notify("已更新设置：$value")
         }
     fun steer(key: ConversationKey, expectedTurnId: String, text: String, attachments: List<ImageAttachment>) = launchOperation("引导失败") {
-        sendRecoverably(key, text, attachments, followUp = true) { codex.steer(key, expectedTurnId, text, attachments) }
+        sendRecoverably(key, text, attachments, followUp = true) { codexFor(key.engine).steer(key, expectedTurnId, text, attachments) }
     }
 
     fun answerAsyncQuestion(key: ConversationKey, itemId: String, answers: Map<String, List<String>>) =
         launchOperation("提交回答失败") {
             val question = findItem(key, itemId) as? TimelineItem.AgentMessage ?: error("提问已不存在")
             if (question.questionAnswers != null || question.questionSubmitting) return@launchOperation
-            check(question.questions.isNotEmpty() && key.engine == EngineKind.CODEX) { "当前提问不支持提交回答" }
+            check(question.questions.isNotEmpty() && key.engine.isCodexFamily) { "当前提问不支持提交回答" }
             val text = if (answers.isEmpty()) null else formatAsyncQuestionAnswer(question.questions, answers)
             mutateItem(key, itemId, { null }) { if (it is TimelineItem.AgentMessage) it.copy(questionSubmitting = true) else it }
             try {
                 if (text != null) withSend(key, waitForPrevious = true) {
                     // Read the current turn after queued sends settle; never reply to an obsolete RPC.
                     val current = state(key) ?: error("会话已关闭")
+                    val cx = codexFor(key.engine)
                     if (current.running) {
                         val turnId = current.activeTurnId ?: error("当前轮次尚未就绪，请重试")
-                        codex.steer(key, turnId, text, emptyList())
-                    } else codex.send(key, text, emptyList())
+                        cx.steer(key, turnId, text, emptyList())
+                    } else cx.send(key, text, emptyList())
                 }
                 settings.saveAsyncQuestionAnswers(key, itemId, answers)
                 mutateItem(key, itemId, { null }) {
@@ -1130,54 +1268,81 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
 
     fun enqueue(key: ConversationKey, text: String) = launchOperation("加入队列失败") {
-        sendRecoverably(key, text, emptyList(), followUp = true) { codex.enqueueMessage(key, text) }
+        sendRecoverably(key, text, emptyList(), followUp = true) { codexFor(key.engine).enqueueMessage(key, text) }
         notify("已加入队列")
     }
     fun isEditableUserMessage(item: TimelineItem.UserMessage): Boolean =
         !item.id.startsWith("steer-")
+
+    private data class RevertOutcome(
+        val targetKey: ConversationKey,
+        val message: TimelineItem.UserMessage,
+        val restoredAttachments: List<ImageAttachment>,
+        val missingImageCount: Int,
+    )
 
     private suspend fun revertBeforeTurnInternal(
         key: ConversationKey,
         userMessageId: String,
         rewindClaudeFiles: Boolean,
         restoreToComposer: Boolean,
-    ): Pair<ConversationKey, TimelineItem.UserMessage> {
+        onMigrated: suspend (ConversationKey) -> Unit = {},
+    ): RevertOutcome {
         val snapshot = state(key) ?: error("会话不存在")
         check(snapshot.loaded && !snapshot.running && !snapshot.reverting && key !in sending && key !in switchingProviders) { "请等待当前操作完成后再继续" }
         loadingJobs.remove(key)?.cancel()
         update(key) { it.copy(reverting = true, loadingEarlier = false) }
         var resolvedKey = key
+        var deferredOldKeyCleanup: (() -> Unit)? = null
+        var needsSinglePageRefill = false
         try {
-            val current = completeHistory(snapshot)
+            // 热点优化：目标消息已在当前可见窗口时绝不拉取全部更早历史页（此前 completeHistory 会触发数十次 RPC 阻塞 3-15s），
+            // 仅当目标消息不在已加载列表中时才回退补齐历史。
+            var current = snapshot
+            var turnStart = current.items.indexOfFirst { it.id == userMessageId }
+            if (turnStart < 0 && current.historyCursor != null) {
+                current = completeHistory(snapshot)
+                turnStart = current.items.indexOfFirst { it.id == userMessageId }
+            }
             check(state(key)?.reverting == true && state(key)?.running == false) { "会话状态已变更，请重新选择" }
-            val turnStart = current.items.indexOfFirst { it.id == userMessageId }
             val message = current.items.getOrNull(turnStart) as? TimelineItem.UserMessage
                 ?: error("此轮消息已变更，请重新选择")
             require(isEditableUserMessage(message)) { "运行中引导不支持单独编辑重发，请编辑该轮主消息" }
-            val userTurnIndex = current.items.take(turnStart).count { it is TimelineItem.UserMessage && isEditableUserMessage(it) }
+            val hasEarlierPages = current.historyCursor != null
             val retained = current.items.take(turnStart)
+            val userTurnIndex = if (!hasEarlierPages) {
+                retained.count { it is TimelineItem.UserMessage && isEditableUserMessage(it) }
+            } else -1
+            val userTurnIndexFromTail = (
+                current.items.drop(turnStart).count { it is TimelineItem.UserMessage && isEditableUserMessage(it) } - 1
+            ).coerceAtLeast(0)
             val retainedIds = retained.flatMap { item ->
                 listOfNotNull(item.id, (item as? TimelineItem.UserMessage)?.turnId)
             }.toSet()
             val retainedDurations = current.turnDurations.filterKeys { id -> id in retainedIds }
-            when (key.engine) {
-                EngineKind.CODEX -> {
+            val restoredImages = if (restoreToComposer && (message.imageCount > 0 || message.images.isNotEmpty())) {
+                loadMessageImageAttachments(key, message)
+            } else RestoredImageAttachments(emptyList(), 0)
+            when {
+                key.engine.isCodexFamily -> {
                     val targetTurnId = message.turnId ?: current.items.drop(turnStart + 1)
                         .firstNotNullOfOrNull { (it as? TimelineItem.UserMessage)?.turnId }
                     val updatedSummary = if (targetTurnId != null) {
-                        codex.revertBeforeTurn(key, targetTurnId)
+                        codexFor(key.engine).revertBeforeTurn(key, targetTurnId)
                     } else {
                         current.summary.copy(
-                            title = if (retained.isEmpty()) "新会话" else current.summary.title,
+                            title = if (retained.isEmpty() && !hasEarlierPages) "新会话" else current.summary.title,
                             updatedAt = System.currentTimeMillis(),
                         )
                     }
+                    val nextCursor = if (retained.isNotEmpty()) current.historyCursor else null
+                    needsSinglePageRefill = retained.isEmpty() && hasEarlierPages
                     if (state(key) != null) {
                         update(key) {
                             it.copy(
-                                summary = if (retained.isEmpty()) updatedSummary.copy(title = "新会话") else updatedSummary,
+                                summary = if (retained.isEmpty() && !hasEarlierPages) updatedSummary.copy(title = "新会话", preview = "") else updatedSummary,
                                 items = retained,
-                                historyCursor = null,
+                                historyCursor = nextCursor,
                                 running = false,
                                 activeTurnId = null,
                                 turnStartedAt = null,
@@ -1187,38 +1352,58 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                                 plan = emptyList(),
                                 planExplanation = null,
                                 focusText = null,
-                                reverting = false,
+                                reverting = needsSinglePageRefill,
                                 revertedMessage = if (restoreToComposer) message else null,
+                                revertedAttachments = if (restoreToComposer) restoredImages.attachments else emptyList(),
                             )
                         }
                     }
+                    if (retained.isEmpty() && !hasEarlierPages) invalidateSnapshot(key)
                 }
-                EngineKind.CLAUDE -> {
-                    resolvedKey = claude.revertBeforeTurn(
+                key.engine.isClaudeFamily -> {
+                    val claudeRes = claudeFor(key.engine).revertBeforeTurn(
                         key = key,
                         userMessageId = message.id,
                         userTurnIndex = userTurnIndex,
+                        userTurnIndexFromTail = userTurnIndexFromTail,
+                        beforeText = message.text,
+                        currentCursor = current.historyCursor,
                         retainedItems = retained,
                         retainedDurations = retainedDurations,
                         rewindFiles = rewindClaudeFiles,
+                        restoreMessage = if (restoreToComposer) message else null,
+                        restoreAttachments = if (restoreToComposer) restoredImages.attachments else emptyList(),
                     )
-                    if (restoreToComposer && state(resolvedKey) != null) {
-                        update(resolvedKey) { it.copy(revertedMessage = message) }
-                    }
+                    resolvedKey = claudeRes.key
+                    deferredOldKeyCleanup = claudeRes.cleanupOldKey
+                    needsSinglePageRefill = claudeRes.needsSinglePageRefill
                 }
                 else -> {
-                    hub.adapterFor(key.engine).revertBeforeTurn(key, message.id, userTurnIndex)
+                    val hubRes = hub.adapterFor(key.engine).revertBeforeTurn(
+                        key = key,
+                        userMessageId = message.id,
+                        userTurnIndex = userTurnIndex,
+                        userTurnIndexFromTail = userTurnIndexFromTail,
+                        beforeText = message.text,
+                        currentCursor = current.historyCursor,
+                    )
+                    val nextCursor = if (retained.isNotEmpty()) hubRes.remappedCursor else null
+                    needsSinglePageRefill = retained.isEmpty() && (hasEarlierPages || hubRes.retainedCount > 0)
                     if (state(key) != null) {
                         update(key) {
                             it.copy(
-                                summary = if (retained.isEmpty()) {
-                                    it.summary.copy(title = "新会话", preview = "", updatedAt = System.currentTimeMillis())
+                                summary = if (retained.isEmpty() && !needsSinglePageRefill) {
+                                    it.summary.copy(
+                                        title = if (key.engine.isAntigravityFamily) it.summary.title else "新会话",
+                                        preview = "",
+                                        updatedAt = System.currentTimeMillis(),
+                                    )
                                 } else {
                                     it.summary.copy(updatedAt = System.currentTimeMillis())
                                 },
                                 items = retained,
-                                historyCursor = null,
-                                remoteSessionId = null,
+                                historyCursor = nextCursor,
+                                remoteSessionId = if (hubRes.mode == "local") it.remoteSessionId else null,
                                 running = false,
                                 activeTurnId = null,
                                 turnStartedAt = null,
@@ -1228,15 +1413,38 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                                 plan = emptyList(),
                                 planExplanation = null,
                                 focusText = null,
-                                reverting = false,
+                                reverting = needsSinglePageRefill,
                                 revertedMessage = if (restoreToComposer) message else null,
+                                revertedAttachments = if (restoreToComposer) restoredImages.attachments else emptyList(),
                             )
                         }
                     }
+                    if (retained.isEmpty() && !needsSinglePageRefill) invalidateSnapshot(key)
                 }
             }
-            return resolvedKey to message
+            // 若回退的是当前页最早一轮且前方仍有未加载历史，仅补拉最近 1 页（非全量）避免界面空白。
+            if (needsSinglePageRefill) {
+                runCatching { adapter(resolvedKey.engine).load(resolvedKey) }
+                    .onFailure { Log.w("GALIAIS", "回退后补拉前序单页历史失败", it) }
+                if (state(resolvedKey) != null) {
+                    update(resolvedKey) {
+                        it.copy(
+                            reverting = false,
+                            revertedMessage = if (restoreToComposer) message else it.revertedMessage,
+                            revertedAttachments = if (restoreToComposer) restoredImages.attachments else it.revertedAttachments,
+                        )
+                    }
+                }
+            }
+            if (resolvedKey != key) {
+                // 先通知界面切换路由并迁移草稿，再移除旧会话键，彻底杜绝 Claude 回退/重发时的白屏闪断。
+                onMigrated(resolvedKey)
+                deferredOldKeyCleanup?.invoke()
+                deferredOldKeyCleanup = null
+            }
+            return RevertOutcome(resolvedKey, message, restoredImages.attachments, restoredImages.missingCount)
         } finally {
+            deferredOldKeyCleanup?.invoke()
             if (state(key) != null) update(key) { it.copy(reverting = false) }
             if (resolvedKey != key && state(resolvedKey) != null) update(resolvedKey) { it.copy(reverting = false) }
         }
@@ -1245,22 +1453,31 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     fun revertBeforeTurn(
         key: ConversationKey,
         userMessageId: String,
-        onMigrated: (ConversationKey) -> Unit = {},
+        rewindClaudeFiles: Boolean = false,
+        onMigrated: suspend (ConversationKey) -> Unit = {},
     ) = launchOperation("回退轮次失败") {
-        val (nextKey, message) = revertBeforeTurnInternal(
+        val outcome = revertBeforeTurnInternal(
             key = key,
             userMessageId = userMessageId,
-            rewindClaudeFiles = false,
+            rewindClaudeFiles = rewindClaudeFiles,
             restoreToComposer = true,
+            onMigrated = onMigrated,
         )
-        if (nextKey != key) onMigrated(nextKey)
-        notify(if (message.imageCount > 0) "会话已回退，请重新添加原消息图片" else "会话已回退到此轮前，本地文件未改动")
+        notify(
+            when {
+                outcome.missingImageCount > 0 -> "会话已回退，原消息有 ${outcome.missingImageCount} 张图片未缓存，需重新添加"
+                outcome.restoredAttachments.isNotEmpty() && rewindClaudeFiles -> "会话、原图与工作区文件已回退到此轮前"
+                outcome.restoredAttachments.isNotEmpty() -> "会话已回退到此轮前，已恢复原消息文字与图片"
+                rewindClaudeFiles -> "会话与工作区文件已回退到此轮前"
+                else -> "会话已回退到此轮前，本地文件未改动"
+            },
+        )
     }
 
     /**
      * 全引擎统一的「编辑并重发 / 重新生成」：
-     * 先回退至目标用户消息之前（Codex 原生 thread/revert、Claude 官方 forkSession/reset、Antigravity/外部 Agent 历史截断并桥接上下文），
-     * 若会话标识迁移（如 Claude 分支替换）则立刻平滑替换路由，随后以新内容与附件立即发送。
+     * 先回退至目标用户消息之前（Codex 原生 thread/revert、Claude 官方 forkSession/lazy-reset/local、Antigravity/外部 Agent 历史截断并复用热驱动），
+     * 若会话标识迁移（如 Claude 分支替换）则立即平滑替换路由后再发送，零白屏闪断。
      */
     fun editAndResend(
         key: ConversationKey,
@@ -1268,7 +1485,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         newText: String,
         attachments: List<ImageAttachment> = emptyList(),
         rewindClaudeFiles: Boolean = false,
-        onMigrated: (ConversationKey) -> Unit = {},
+        onMigrated: suspend (ConversationKey) -> Unit = {},
         onFailedBeforeSend: (String) -> Unit = {},
         onFinished: () -> Unit = {},
     ) = scope.launch {
@@ -1276,15 +1493,15 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         try {
             val cleanText = newText.trim()
             require(cleanText.isNotEmpty() || attachments.isNotEmpty()) { "消息内容不能为空" }
-            val (targetKey, _) = revertBeforeTurnInternal(
+            val outcome = revertBeforeTurnInternal(
                 key = key,
                 userMessageId = userMessageId,
                 rewindClaudeFiles = rewindClaudeFiles,
                 restoreToComposer = false,
+                onMigrated = onMigrated,
             )
             reverted = true
-            if (targetKey != key) onMigrated(targetKey)
-            sendRecoverably(targetKey, cleanText, attachments)
+            sendRecoverably(outcome.targetKey, cleanText, attachments)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
@@ -1297,14 +1514,14 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
     }
     fun archive(key: ConversationKey) = launchOperation("归档失败") {
-        when (key.engine) {
-            EngineKind.CODEX -> {
-                codex.archive(key)
+        when {
+            key.engine.isCodexFamily -> {
+                codexFor(key.engine).archive(key)
                 remove(key)
                 notify("会话已归档")
             }
-            EngineKind.CLAUDE -> {
-                claude.archive(key)
+            key.engine.isClaudeFamily -> {
+                claudeFor(key.engine).archive(key)
                 remove(key)
                 notify("Claude 会话已归档")
             }
@@ -1316,14 +1533,14 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
     }
     fun unarchive(key: ConversationKey) = launchOperation("取消归档失败") {
-        when (key.engine) {
-            EngineKind.CODEX -> {
-                codex.unarchive(key)
+        when {
+            key.engine.isCodexFamily -> {
+                codexFor(key.engine).unarchive(key)
                 refresh()
                 notify("已从归档恢复会话")
             }
-            EngineKind.CLAUDE -> {
-                claude.unarchive(key)
+            key.engine.isClaudeFamily -> {
+                claudeFor(key.engine).unarchive(key)
                 refresh()
                 notify("已从归档恢复 Claude 会话")
             }
@@ -1336,16 +1553,16 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     /** 三端统一 `/usage` 实时配额与会话用量报告。 */
-    suspend fun usageReport(key: ConversationKey): EngineUsageReport = when (key.engine) {
-        EngineKind.CODEX -> codex.usageReport(key)
-        EngineKind.CLAUDE -> claude.usageReport(key)
+    suspend fun usageReport(key: ConversationKey): EngineUsageReport = when {
+        key.engine.isCodexFamily -> codexFor(key.engine).usageReport(key)
+        key.engine.isClaudeFamily -> claudeFor(key.engine).usageReport(key)
         else -> hub.usageReport(key)
     }
 
     /** 三端统一 `/context` 上下文窗口精细拆解。 */
-    suspend fun contextBreakdown(key: ConversationKey): ContextUsageBreakdown = when (key.engine) {
-        EngineKind.CLAUDE -> claude.contextBreakdown(key, detail = "full")
-        EngineKind.CODEX -> {
+    suspend fun contextBreakdown(key: ConversationKey): ContextUsageBreakdown = when {
+        key.engine.isClaudeFamily -> claudeFor(key.engine).contextBreakdown(key, detail = "full")
+        key.engine.isCodexFamily -> {
             val st = state(key)
             val u = st?.tokenUsage
             val used = u?.totalTokens ?: 0L
@@ -1360,7 +1577,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 }
                 add(ContextCategoryRow("free_space", "剩余可用窗口", (max - used).coerceAtLeast(0L), "free"))
             }
-            ContextUsageBreakdown(EngineKind.CODEX, st?.model, used, max, pct, rows)
+            ContextUsageBreakdown(key.engine, st?.model, used, max, pct, rows)
         }
         else -> {
             val st = state(key)
@@ -1379,22 +1596,33 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 maxTokens = max,
                 percentage = pct,
                 categories = rows,
-                note = if (key.engine.id == "antigravity") "这里显示上下文总量。可在原生终端运行 /context 查看明细。" else null,
+                note = if (key.engine.isAntigravityFamily) "这里显示上下文总量。可在原生终端运行 /context 查看明细。" else null,
             )
         }
     }
 
     /** 三端统一 `/doctor` 健康体检。 */
-    suspend fun diagnosticsReport(key: ConversationKey): EngineDiagnosticsReport = when (key.engine) {
-        EngineKind.CODEX -> codex.diagnosticsReport()
-        EngineKind.CLAUDE -> claude.diagnosticsReport(state(key)?.summary?.cwd)
+    suspend fun diagnosticsReport(key: ConversationKey): EngineDiagnosticsReport = when {
+        key.engine.isCodexFamily -> codexFor(key.engine).diagnosticsReport()
+        key.engine.isClaudeFamily -> claudeFor(key.engine).diagnosticsReport(state(key)?.summary?.cwd)
         else -> hub.diagnosticsReport(key)
     }
 
-    /** 指定消息节点分叉会话（Claude 原生支持 upToMessageId；Codex/Antigravity 支持整会话分叉）。 */
-    suspend fun forkAtMessage(key: ConversationKey, upToMessageId: String? = null): ConversationKey? = when (key.engine) {
-        EngineKind.CLAUDE -> claude.forkUpTo(key, upToMessageId)
-        EngineKind.CODEX -> codex.fork(key)
+    /** 指定消息节点分叉会话（Claude 原生支持 upToMessageId；Codex 原生支持 lastTurnId；Antigravity 支持原生分叉）。 */
+    suspend fun forkAtMessage(key: ConversationKey, upToMessageId: String? = null): ConversationKey? = when {
+        key.engine.isClaudeFamily -> claudeFor(key.engine).forkUpTo(key, upToMessageId)
+        key.engine.isCodexFamily -> {
+            val lastTurnId = upToMessageId?.let { targetId ->
+                val items = state(key)?.items.orEmpty()
+                val idx = items.indexOfFirst { it.id == targetId }
+                if (idx >= 0) {
+                    (items[idx] as? TimelineItem.UserMessage)?.turnId
+                        ?: items.take(idx + 1).lastOrNull { (it as? TimelineItem.UserMessage)?.turnId != null }
+                            ?.let { (it as TimelineItem.UserMessage).turnId }
+                } else null
+            }
+            codexFor(key.engine).fork(key, lastTurnId)
+        }
         else -> hub.forkSession(key, upToMessageId)
     }
 
@@ -1402,11 +1630,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     suspend fun addAdditionalDirectory(key: ConversationKey, dir: String) {
         val clean = dir.trim().trimEnd('/').ifEmpty { "/" }
         require(clean.startsWith("/")) { "附加目录必须是绝对路径" }
-        when (key.engine) {
-            EngineKind.CLAUDE -> claude.addAdditionalDirectory(key, clean)
-            EngineKind.CODEX -> {
-                update(key) { st -> st.copy(additionalDirectories = (st.additionalDirectories + clean).distinct()) }
-                notify("已记录附加目录 $clean")
+        when {
+            key.engine.isClaudeFamily -> claudeFor(key.engine).addAdditionalDirectory(key, clean)
+            key.engine.isCodexFamily -> {
+                codexFor(key.engine).addWorkspaceRoot(key, clean)
+                notify("已附加工作区目录 $clean")
             }
             else -> hub.addAdditionalDirectory(key, clean)
         }
@@ -1418,15 +1646,16 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             check(key !in switchingProviders) { "正在切换服务商，请稍候" }
             if (state(key)?.loaded != true) adapter(key.engine).load(key)
             val current = state(key) ?: error("会话不存在")
-            val options = when (key.engine.id) {
-                "codex" -> codex.nativeCliOptions(key)
-                "claude" -> claude.resumeOptions(key, forTerminal = true)
-                "antigravity" -> {
+            val options = when {
+                key.engine.isCodexFamily -> codexFor(key.engine).nativeCliOptions(key)
+                key.engine.isClaudeFamily -> claudeFor(key.engine).resumeOptions(key, forTerminal = true)
+                key.engine.isAntigravityFamily -> {
                     val provider = hub.providerPayload(key.engine.id, current.providerId, current.model)
                     if (provider != null) syncProvidersNow()
                     hub.syncNetworkConfig()
                     jsonOf("provider" to provider, "model" to current.model, "effort" to current.effort,
                         "mode" to current.permissionMode, "remoteSessionId" to current.remoteSessionId,
+                        "additionalDirectories" to JSONArray(current.additionalDirectories),
                         "apiKey" to if (provider == null) settings.antigravityApiKey() else null)
                 }
                 else -> JSONObject()
@@ -1439,24 +1668,79 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         require(policy in CODEX_APPROVAL_POLICIES && reviewer in CODEX_APPROVAL_REVIEWERS)
         update(key) { it.copy(approvalPolicy = policy, approvalsReviewer = reviewer) }
         persistOptions(key)
+        if (key.engine.isCodexFamily && state(key)?.running == true) {
+            scope.launch { codexFor(key.engine).updateActiveTurnSettings(key, approvalsReviewer = reviewer) }
+        }
     }
 
     fun setReasoningSummary(key: ConversationKey, summary: String) = launchOperation("切换推理摘要失败") {
         require(summary in REASONING_SUMMARIES)
-        if (key.engine == EngineKind.CLAUDE) claude.setReasoningSummary(key, summary)
-        else update(key) { it.copy(reasoningSummary = summary) }
+        if (key.engine.isClaudeFamily) claudeFor(key.engine).setReasoningSummary(key, summary)
+        else {
+            update(key) { it.copy(reasoningSummary = summary) }
+            if (key.engine.isCodexFamily && state(key)?.running == true) {
+                codexFor(key.engine).updateActiveTurnSettings(key, summary = summary)
+            }
+        }
         persistOptions(key)
     }
 
-    fun setServiceTier(key: ConversationKey, tier: String?) {
-        require(key.engine == EngineKind.CODEX && (tier == null || tier.length in 1..256))
-        update(key) { it.copy(serviceTier = tier) }
-        persistOptions(key)
+    fun setServiceTier(key: ConversationKey, tier: String?) = launchOperation("切换速度档位失败") {
+        require(key.engine.isCodexFamily) { "仅 Codex 会话支持速度档位" }
+        codexFor(key.engine).setServiceTier(key, tier)
+    }
+
+    /** 删除全局自定义推理强度，并同步清理已打开会话中不再受支持的残留引用与网关路由。 */
+    fun removeCustomReasoningEffort(value: String) {
+        settings.removeCustomReasoningEffort(value)
+        val st = settings.state.value
+        val staleKeys = conversationsFlow.value.values.filter { conv ->
+            if (conv.effort?.equals(value, ignoreCase = true) != true) return@filter false
+            val provider = st.provider(conv.providerId)
+            val model = conv.model.orEmpty()
+            val explicitlyKept = provider != null && provider.hasExplicitEfforts(model) &&
+                provider.reasoningEffortsFor(model).any { it.equals(value, ignoreCase = true) }
+            !explicitlyKept
+        }.map { it.summary.key }
+        for (key in staleKeys) {
+            update(key) { it.copy(effort = null) }
+            persistOptions(key)
+            val pid = state(key)?.providerId
+            if (key.engine.isCodexFamily && pid != null) {
+                scope.launch {
+                    runCatching { codexFor(key.engine).patchGatewayRouteOptions(key, pid, state(key)?.serviceTier, null) }
+                }
+            }
+        }
+    }
+
+    /** 删除全局自定义速度档位，并同步清理已打开会话中不再受支持的残留引用与网关路由。 */
+    fun removeCustomServiceTier(value: String) {
+        settings.removeCustomServiceTier(value)
+        val st = settings.state.value
+        val staleKeys = conversationsFlow.value.values.filter { conv ->
+            if (conv.serviceTier?.equals(value, ignoreCase = true) != true) return@filter false
+            val provider = st.provider(conv.providerId)
+            val model = conv.model.orEmpty()
+            val explicitlyKept = provider != null && provider.hasExplicitServiceTiers(model) &&
+                provider.serviceTiersFor(model).any { it.id.equals(value, ignoreCase = true) }
+            !explicitlyKept
+        }.map { it.summary.key }
+        for (key in staleKeys) {
+            update(key) { it.copy(serviceTier = null) }
+            persistOptions(key)
+            val pid = state(key)?.providerId
+            if (key.engine.isCodexFamily && pid != null) {
+                scope.launch {
+                    runCatching { codexFor(key.engine).patchGatewayRouteOptions(key, pid, null, state(key)?.effort) }
+                }
+            }
+        }
     }
 
     fun setCollaborationMode(key: ConversationKey, mode: String) {
         val clean = mode.trim()
-        require(key.engine == EngineKind.CODEX && clean.isNotBlank() && clean.length <= 64)
+        require(key.engine.isCodexFamily && clean.isNotBlank() && clean.length <= 64)
         update(key) { it.copy(collaborationMode = clean) }
         persistOptions(key)
     }
@@ -1492,19 +1776,19 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     fun setFastMode(key: ConversationKey, enabled: Boolean?) = launchOperation("切换快速模式失败") {
-        require(key.engine == EngineKind.CLAUDE)
-        claude.setFastMode(key, enabled)
+        require(key.engine.isClaudeFamily)
+        claudeFor(key.engine).setFastMode(key, enabled)
         persistOptions(key)
     }
 
     fun setWebSearch(key: ConversationKey, mode: String?) = launchOperation("切换网页搜索失败") {
-        when (key.engine) {
-            // Codex 只在 thread/start 时读取 web_search，会话进行中仅更新状态供续跑/分叉使用。
-            EngineKind.CODEX -> {
-                require(mode == null || mode in CODEX_WEB_SEARCH_MODES) { "Codex 网页搜索仅支持默认、关闭、缓存或实时" }
+        when {
+            // Codex only reads web_search at thread/start; mid-session changes only update state for resume/fork.
+            key.engine.isCodexFamily -> {
+                require(mode == null || mode in CODEX_WEB_SEARCH_MODES) { "Codex 网页搜索仅支持默认、关闭、缓存、索引或实时" }
                 update(key) { it.copy(webSearch = mode) }
             }
-            EngineKind.CLAUDE -> claude.setWebSearch(key, mode)
+            key.engine.isClaudeFamily -> claudeFor(key.engine).setWebSearch(key, mode)
             else -> throw IllegalArgumentException("当前引擎暂不支持网页搜索配置")
         }
         persistOptions(key)
@@ -1528,16 +1812,20 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             try { fetch() } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { fallback }
         if (effectiveProviderId != null) {
             val provider = st.provider(effectiveProviderId)?.takeIf { it.enabled } ?: return emptyList()
-            if (engine == EngineKind.CODEX && ready) {
-                return catalogOr(provider.configuredModels()) { codex.modelsForProvider(provider.id) }
+            val fallback = provider.configuredModels(
+                extraCustomEfforts = st.customReasoningEfforts,
+                extraCustomTiers = st.customServiceTiers,
+            )
+            if (engine.isCodexFamily && ready) {
+                return catalogOr(fallback) { codexFor(engine).modelsForProvider(provider.id) }
             }
-            return provider.configuredModels()
+            return fallback
         }
-        return when (engine.id) {
-            "codex" -> if (ready) catalogOr { codex.modelsForProvider(null) } else emptyList()
-            "claude" -> if (ready) catalogOr { claude.modelsForProvider(null) } else emptyList()
-            "antigravity" -> {
-                val cached = hub.globalModelsOf("antigravity")
+        return when {
+            engine.isCodexFamily -> if (ready) catalogOr { codexFor(engine).modelsForProvider(null) } else emptyList()
+            engine.isClaudeFamily -> if (ready) catalogOr { claudeFor(engine).modelsForProvider(null) } else emptyList()
+            engine.isAntigravityFamily -> {
+                val cached = hub.globalModelsOf(engine.id).ifEmpty { hub.globalModelsOf("antigravity") }
                 if (cached.isNotEmpty()) cached
                 else if (ready) catalogOr { hub.fetchAgyCatalog() } else emptyList()
             }
@@ -1550,14 +1838,15 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     suspend fun rewindClaudeFiles(key: ConversationKey, userMessageId: String, dryRun: Boolean): RewindPreviewResult =
-        claude.rewindFiles(key, userMessageId, dryRun)
+        claudeFor(key.engine).rewindFiles(key, userMessageId, dryRun)
 
     fun setPermissionMode(key: ConversationKey, mode: String) = launchOperation("切换权限模式失败") {
-        if (key.engine == EngineKind.CLAUDE) {
-            claude.setPermissionMode(key, mode)
+        if (key.engine.isClaudeFamily) {
+            claudeFor(key.engine).setPermissionMode(key, mode)
             persistOptions(key)
         } else if (AgentCatalog.capabilitiesOf(key.engine).modes) {
             hub.adapterFor(key.engine).setMode(key, mode)
+            persistOptions(key)
         }
     }
     fun compact(key: ConversationKey) = launchOperation("压缩上下文失败") {
@@ -1641,7 +1930,21 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         syncProvidersNow(force)
         val st = settings.state.value
         val groups = st.routingGroups.filter { it.targets.isNotEmpty() }.mapNotNull { st.provider(it.virtualProviderId) }
-        codex.syncProviders(st.providers + groups)
+        val allProviders = st.providers + groups
+        val failures = mutableListOf<String>()
+        val targets = listOf(codex) + clonedNativeAdapters.values.filterIsInstance<CodexEngine>()
+        for (adapter in targets) {
+            try {
+                adapter.syncProviders(allProviders)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                failures += "${adapter.kind.label}：${e.message ?: "同步失败"}"
+            }
+        }
+        if (failures.isNotEmpty()) {
+            throw IllegalStateException("部分 Codex 实例同步服务商失败：${failures.joinToString("；")}")
+        }
     }
 
     fun syncProviders(force: Boolean = false) = launchOperation("同步自定义服务商失败") { syncProviderConfigurations(force) }
@@ -1696,10 +1999,103 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                         coolingCount = item.optInt("coolingCount", 0),
                         maxCooldownSec = item.optInt("maxCooldownSec", 0),
                         learnedAnthropicAuth = item.str("learnedAnthropicAuth"),
+                        learnedZhipuCoding = item.optBoolean("learnedZhipuCoding", false),
                     ),
                 )
             }
         }
+    }
+
+    private fun parseBalanceSnapshot(obj: JSONObject?): ProviderBalanceSnapshot {
+        if (obj == null) return ProviderBalanceSnapshot()
+        return ProviderBalanceSnapshot(
+            ok = obj.optBoolean("ok", false),
+            display = obj.optString("display", ""),
+            source = obj.optString("source", ""),
+            unlimited = obj.optBoolean("unlimited", false),
+            amount = if (obj.has("amount") && !obj.isNull("amount")) obj.optDouble("amount").takeIf { it.isFinite() } else null,
+            currency = obj.optString("currency", "USD"),
+            error = obj.optString("error", ""),
+            unsupported = obj.optBoolean("unsupported", false),
+            updatedAt = obj.optLong("updatedAt", System.currentTimeMillis()),
+        )
+    }
+
+    suspend fun fetchProviderBalance(
+        provider: CustomProvider,
+        apiKeyOverride: String? = null,
+        apiKeysPoolOverride: List<String>? = null,
+        force: Boolean = false,
+    ): ProviderBalanceSnapshot {
+        val pool = apiKeysPoolOverride ?: if (apiKeyOverride?.isNotBlank() == true) listOf(apiKeyOverride.trim()) else settings.providerApiKeys(provider.id)
+        val key = if (apiKeysPoolOverride?.isEmpty() == true) null
+            else apiKeyOverride?.trim()?.takeIf { it.isNotEmpty() } ?: pool.firstOrNull() ?: settings.providerApiKey(provider.id)
+        val res = runtime.gatewayRequest(
+            "providers/balance",
+            jsonOf("provider" to provider.toGatewayJson(key, pool), "force" to force),
+        )
+        return parseBalanceSnapshot(res)
+    }
+
+    suspend fun fetchAllProviderBalances(force: Boolean = false): Map<String, ProviderBalanceSnapshot> {
+        if (!runtime.snapshot.value.ready) return emptyMap()
+        val res = runtime.gatewayRequest("providers/balance", jsonOf("force" to force))
+        val mapObj = res.optJSONObject("balances") ?: return emptyMap()
+        return buildMap {
+            mapObj.keys().forEach { pid ->
+                put(pid, parseBalanceSnapshot(mapObj.optJSONObject(pid)))
+            }
+        }
+    }
+
+    suspend fun probeProviderMatrix(
+        provider: CustomProvider,
+        apiKeyOverride: String? = null,
+        apiKeysPoolOverride: List<String>? = null,
+        models: List<String>? = null,
+    ): JSONObject {
+        val pool = apiKeysPoolOverride ?: if (apiKeyOverride?.isNotBlank() == true) listOf(apiKeyOverride.trim()) else settings.providerApiKeys(provider.id)
+        val key = if (apiKeysPoolOverride?.isEmpty() == true) null
+            else apiKeyOverride?.trim()?.takeIf { it.isNotEmpty() } ?: pool.firstOrNull() ?: settings.providerApiKey(provider.id)
+        return runtime.gatewayRequest(
+            "providers/probeMatrix",
+            jsonOf(
+                "provider" to provider.toGatewayJson(key, pool),
+                "models" to if (models.isNullOrEmpty()) null else JSONArray(models),
+            ),
+        )
+    }
+
+    suspend fun probeProviderKeyModels(
+        provider: CustomProvider,
+        apiKeyOverride: String? = null,
+        apiKeysPoolOverride: List<String>? = null,
+    ): JSONObject {
+        val pool = apiKeysPoolOverride ?: if (apiKeyOverride?.isNotBlank() == true) listOf(apiKeyOverride.trim()) else settings.providerApiKeys(provider.id)
+        val key = if (apiKeysPoolOverride?.isEmpty() == true) null
+            else apiKeyOverride?.trim()?.takeIf { it.isNotEmpty() } ?: pool.firstOrNull() ?: settings.providerApiKey(provider.id)
+        return runtime.gatewayRequest(
+            "providers/probeKeyModels",
+            jsonOf("provider" to provider.toGatewayJson(key, pool)),
+        )
+    }
+
+    suspend fun diagnoseProvider(
+        provider: CustomProvider,
+        apiKeyOverride: String? = null,
+        apiKeysPoolOverride: List<String>? = null,
+        modelOverride: String? = null,
+    ): JSONObject {
+        val pool = apiKeysPoolOverride ?: if (apiKeyOverride?.isNotBlank() == true) listOf(apiKeyOverride.trim()) else settings.providerApiKeys(provider.id)
+        val key = if (apiKeysPoolOverride?.isEmpty() == true) null
+            else apiKeyOverride?.trim()?.takeIf { it.isNotEmpty() } ?: pool.firstOrNull() ?: settings.providerApiKey(provider.id)
+        return runtime.gatewayRequest(
+            "providers/diagnose",
+            jsonOf(
+                "provider" to provider.toGatewayJson(key, pool),
+                "model" to modelOverride?.takeIf { it.isNotBlank() },
+            ),
+        )
     }
 
     suspend fun resetProviderCooldowns(providerId: String? = null): JSONObject {

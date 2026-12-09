@@ -32,7 +32,7 @@ private val HTML_ENTITY_RE = Regex("""&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+
 private val HTML_TAG_RE = Regex("""^<\s*(/?)\s*([A-Za-z][A-Za-z0-9-]*)\b([\s\S]*?)(/?)\s*>$""")
 private val HTML_ATTR_RE = Regex("""([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
 private val CSS_RGB_RE = Regex("""^rgba?\(\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$""", RegexOption.IGNORE_CASE)
-private val BARE_URL_RE = Regex("""https?://[^\s<>"'「」『』【】（）《》，。；：！？、]+""")
+private val BARE_URL_RE = Regex("""(?:https?://|solbraid://session/|sb://s/)[^\s<>"'`「」『』【】（）《》，。；：！？、]+""", RegexOption.IGNORE_CASE)
 private val CALLOUT_PREFIX_RE = Regex("""^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)][ \t]*""", RegexOption.IGNORE_CASE)
 
 private fun isCommonMarkPunctChar(ch: Char): Boolean {
@@ -476,6 +476,7 @@ internal data class InlineRenderConfig(
     val markBg: Color,
     val markFg: Color,
     val linkColor: Color,
+    val linkStyle: String = "underline",
     val mutedColor: Color,
     val subtleColor: Color,
     val surfaceBg: Color,
@@ -485,6 +486,7 @@ internal data class InlineRenderConfig(
     val renderMath: Boolean = true,
     val mathContext: ProtectedMarkdown? = null,
     val fileLinkHandler: ((path: String, lineSpec: String?) -> Unit)? = null,
+    val resolveSessionLabel: ((url: String) -> String?)? = null,
     val openUrl: ((url: String) -> Unit)? = null,
     val openImage: ((destination: String, alt: String) -> Unit)? = null,
 )
@@ -562,11 +564,19 @@ private fun isAcceptedPairedOpenTag(
     return false
 }
 
+private fun linkSpanStyleFor(cfg: InlineRenderConfig, mediumWeight: Boolean = false): SpanStyle {
+    val decoration = if (cfg.linkStyle == "underline") TextDecoration.Underline else TextDecoration.None
+    val weight = if (mediumWeight || cfg.linkStyle != "underline") FontWeight.Medium else null
+    return SpanStyle(color = cfg.linkColor, textDecoration = decoration, fontWeight = weight)
+}
+
 private data class ActiveHtmlFrame(
     val tag: String,
     val spanStyle: SpanStyle? = null,
     val linkHref: String? = null,
     val linkStartOffset: Int = -1,
+    val pillKind: String? = null,
+    val pillStartOffset: Int = -1,
     val isCodeLike: Boolean = false,
     val appendOnClose: String? = null,
     val listOrdered: Boolean? = null,
@@ -580,7 +590,7 @@ private fun AnnotatedString.Builder.appendTextWithBareUrls(
     insideLink: Boolean,
     insideCode: Boolean,
 ) {
-    if (insideLink || insideCode || (!text.contains("http://") && !text.contains("https://"))) {
+    if (insideLink || insideCode || (!text.contains("http://") && !text.contains("https://") && !text.contains("solbraid://session/", ignoreCase = true) && !text.contains("sb://s/", ignoreCase = true))) {
         append(text)
         return
     }
@@ -589,17 +599,35 @@ private fun AnnotatedString.Builder.appendTextWithBareUrls(
         val url = trimBareUrlMatch(m.value)
         if (url.length <= 8) continue
         if (m.range.first > cursor) append(text.substring(cursor, m.range.first))
+        val sessionBadge = if (url.startsWith("solbraid://session/", true) || url.startsWith("sb://s/", true)) {
+            cfg.resolveSessionLabel?.invoke(url)
+        } else null
+        val displayLabel = if (sessionBadge != null) "\u00A0$sessionBadge\u00A0" else url
+        val spanStyle = if (sessionBadge != null) {
+            SpanStyle(
+                color = cfg.linkColor,
+                fontWeight = FontWeight.Medium,
+            )
+        } else {
+            linkSpanStyleFor(cfg)
+        }
+        val pillStart = length
         val openUrl = cfg.openUrl
         if (openUrl != null) {
             withLink(
                 LinkAnnotation.Url(
                     url = url,
-                    styles = TextLinkStyles(SpanStyle(color = cfg.linkColor, textDecoration = TextDecoration.Underline)),
+                    styles = TextLinkStyles(spanStyle),
                     linkInteractionListener = { openUrl(url) },
                 ),
-            ) { append(url) }
+            ) { append(displayLabel) }
         } else {
-            withStyle(SpanStyle(color = cfg.linkColor, textDecoration = TextDecoration.Underline)) { append(url) }
+            withStyle(spanStyle) { append(displayLabel) }
+        }
+        if (sessionBadge != null) {
+            addStringAnnotation(INLINE_PILL_TAG, INLINE_PILL_SESSION, pillStart, length)
+        } else if (cfg.linkStyle == "pill") {
+            addStringAnnotation(INLINE_PILL_TAG, INLINE_PILL_LINK, pillStart, length)
         }
         cursor = m.range.first + url.length
     }
@@ -630,16 +658,17 @@ private fun AnnotatedString.Builder.appendTextWithMathAndLinks(
             val item = idx?.let { mathCtx.mathItems.getOrNull(it) }
             if (item != null) {
                 val pretty = InlineMathFormatter.toPrettyUnicode(item.tex)
+                val pillStart = length
                 withStyle(
                     SpanStyle(
                         fontFamily = androidx.compose.ui.text.font.FontFamily.Serif,
                         fontStyle = FontStyle.Italic,
                         color = cfg.mathFg,
-                        background = cfg.mathBg,
                     ),
                 ) {
                     append("\u00A0$pretty\u00A0")
                 }
+                addStringAnnotation(INLINE_PILL_TAG, INLINE_PILL_MATH, pillStart, length)
             } else {
                 append(text.substring(start, end + 1))
             }
@@ -667,12 +696,14 @@ private fun AnnotatedString.Builder.applyHtmlLinkRange(
     val lower = href.lowercase()
     val fileTarget = parseFileLinkTarget(href)
     val openUrl = cfg.openUrl
+    val webStyle = linkSpanStyleFor(cfg, mediumWeight = false)
+    val fileStyle = linkSpanStyleFor(cfg, mediumWeight = true)
     when {
-        (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:")) && openUrl != null -> {
+        (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("mailto:") || lower.startsWith("solbraid://session/") || lower.startsWith("sb://s/")) && openUrl != null -> {
             addLink(
                 LinkAnnotation.Url(
                     url = href,
-                    styles = TextLinkStyles(SpanStyle(color = cfg.linkColor, textDecoration = TextDecoration.Underline)),
+                    styles = TextLinkStyles(webStyle),
                     linkInteractionListener = { openUrl(href) },
                 ),
                 start,
@@ -684,14 +715,17 @@ private fun AnnotatedString.Builder.applyHtmlLinkRange(
             addLink(
                 LinkAnnotation.Clickable(
                     tag = "file:$href",
-                    styles = TextLinkStyles(SpanStyle(color = cfg.linkColor, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Medium)),
+                    styles = TextLinkStyles(fileStyle),
                     linkInteractionListener = { handler(fileTarget.first, fileTarget.second) },
                 ),
                 start,
                 end,
             )
         }
-        else -> addStyle(SpanStyle(color = cfg.linkColor, textDecoration = TextDecoration.Underline), start, end)
+        else -> addStyle(webStyle, start, end)
+    }
+    if (cfg.linkStyle == "pill") {
+        addStringAnnotation(INLINE_PILL_TAG, INLINE_PILL_LINK, start, end)
     }
 }
 
@@ -707,6 +741,7 @@ internal fun buildMarkdownInlineAnnotatedString(
     val closingCounts = collectClosingHtmlTagCounts(nodes)
     val baseSp = cfg.baseFontSizeSp.coerceIn(10f, 28f)
     val inlineCodeSp: TextUnit = (baseSp * 0.86f).coerceIn(10.5f, 18f).sp
+    val inlineCodePadSp: TextUnit = (inlineCodeSp.value * 0.52f).coerceIn(6f, 10f).sp
     val kbdSp: TextUnit = (baseSp * 0.80f).coerceIn(10f, 16f).sp
     val scriptSp: TextUnit = (baseSp * 0.74f).coerceIn(9f, 15f).sp
     val smallSp: TextUnit = (baseSp * 0.84f).coerceIn(10f, 16f).sp
@@ -764,8 +799,13 @@ internal fun buildMarkdownInlineAnnotatedString(
             if (htmlStack.isEmpty()) return
             val frame = htmlStack.removeAt(htmlStack.lastIndex)
             frame.appendOnClose?.let { suffix ->
-                val st = frame.spanStyle
+                val st = if (frame.pillKind == INLINE_PILL_CODE || frame.pillKind == INLINE_PILL_KBD) {
+                    SpanStyle(fontSize = inlineCodePadSp)
+                } else frame.spanStyle
                 if (st != null) withStyle(st) { append(suffix) } else append(suffix)
+            }
+            if (!frame.pillKind.isNullOrBlank() && frame.pillStartOffset >= 0 && length > frame.pillStartOffset) {
+                addStringAnnotation(INLINE_PILL_TAG, frame.pillKind, frame.pillStartOffset, length)
             }
             if (!frame.linkHref.isNullOrBlank() && frame.linkStartOffset >= 0) {
                 applyHtmlLinkRange(frame.linkHref, frame.linkStartOffset, length, cfg)
@@ -893,21 +933,48 @@ internal fun buildMarkdownInlineAnnotatedString(
                     flushPendingBreak()
                     awaitingPostStripBreak = false
                     skipNextSoftLineBreak = false
-                    val st = SpanStyle(fontFamily = Mono, background = cfg.codeBg, color = cfg.codeFg, fontSize = inlineCodeSp)
-                    withStyle(st) { append('\u00A0') }
-                    htmlStack.add(ActiveHtmlFrame(tag.name, st, isCodeLike = true, appendOnClose = "\u00A0"))
+                    val pillStart = length
+                    val st = SpanStyle(fontFamily = Mono, color = cfg.codeFg, fontSize = inlineCodeSp)
+                    withStyle(SpanStyle(fontSize = inlineCodePadSp)) { append('\u00A0') }
+                    htmlStack.add(
+                        ActiveHtmlFrame(
+                            tag = tag.name,
+                            spanStyle = st,
+                            pillKind = INLINE_PILL_CODE,
+                            pillStartOffset = pillStart,
+                            isCodeLike = true,
+                            appendOnClose = "\u00A0",
+                        ),
+                    )
                 }
                 "kbd" -> {
                     flushPendingBreak()
                     awaitingPostStripBreak = false
                     skipNextSoftLineBreak = false
-                    val st = SpanStyle(fontFamily = Mono, background = cfg.kbdBg, color = cfg.codeFg, fontSize = kbdSp, fontWeight = FontWeight.Medium)
-                    withStyle(st) { append('\u00A0') }
-                    htmlStack.add(ActiveHtmlFrame(tag.name, st, isCodeLike = true, appendOnClose = "\u00A0"))
+                    val pillStart = length
+                    val st = SpanStyle(fontFamily = Mono, color = cfg.codeFg, fontSize = kbdSp, fontWeight = FontWeight.Medium)
+                    withStyle(SpanStyle(fontSize = inlineCodePadSp)) { append('\u00A0') }
+                    htmlStack.add(
+                        ActiveHtmlFrame(
+                            tag = tag.name,
+                            spanStyle = st,
+                            pillKind = INLINE_PILL_KBD,
+                            pillStartOffset = pillStart,
+                            isCodeLike = true,
+                            appendOnClose = "\u00A0",
+                        ),
+                    )
                 }
                 "sup" -> htmlStack.add(ActiveHtmlFrame(tag.name, SpanStyle(baselineShift = BaselineShift(0.32f), fontSize = scriptSp)))
                 "sub" -> htmlStack.add(ActiveHtmlFrame(tag.name, SpanStyle(baselineShift = BaselineShift(-0.22f), fontSize = scriptSp)))
-                "mark" -> htmlStack.add(ActiveHtmlFrame(tag.name, SpanStyle(background = cfg.markBg, color = cfg.markFg)))
+                "mark" -> htmlStack.add(
+                    ActiveHtmlFrame(
+                        tag = tag.name,
+                        spanStyle = SpanStyle(color = cfg.markFg),
+                        pillKind = INLINE_PILL_MARK,
+                        pillStartOffset = length,
+                    ),
+                )
                 "small" -> htmlStack.add(ActiveHtmlFrame(tag.name, SpanStyle(fontSize = smallSp, color = cfg.overrideTextColor?.copy(alpha = 0.82f) ?: cfg.mutedColor)))
                 "big" -> htmlStack.add(ActiveHtmlFrame(tag.name, SpanStyle(fontSize = bigSp)))
                 "abbr" -> htmlStack.add(ActiveHtmlFrame(tag.name, if ("title" in tag.attrs) SpanStyle(textDecoration = TextDecoration.Underline) else null))
@@ -1010,9 +1077,14 @@ internal fun buildMarkdownInlineAnnotatedString(
                     skipNextSoftLineBreak = false
                     trimLeadingSpaceAfterBreak = false
                     withActiveHtmlStyles {
-                        withStyle(SpanStyle(fontFamily = Mono, background = cfg.codeBg, color = cfg.codeFg, fontSize = inlineCodeSp)) {
-                            append("\u00A0${current.literal}\u00A0")
+                        val pillStart = length
+                        val codeColor = if (insideAnyLink()) cfg.linkColor else cfg.codeFg
+                        withStyle(SpanStyle(fontSize = inlineCodePadSp)) { append('\u00A0') }
+                        withStyle(SpanStyle(fontFamily = Mono, color = codeColor, fontSize = inlineCodeSp)) {
+                            append(current.literal)
                         }
+                        withStyle(SpanStyle(fontSize = inlineCodePadSp)) { append('\u00A0') }
+                        addStringAnnotation(INLINE_PILL_TAG, INLINE_PILL_CODE, pillStart, length)
                     }
                 }
                 is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { current.astChildren().forEach(::appendBody) }
@@ -1026,24 +1098,27 @@ internal fun buildMarkdownInlineAnnotatedString(
                     val lowerUrl = url.lowercase()
                     val fileTarget = parseFileLinkTarget(url)
                     commonmarkLinkDepth++
+                    val webStyle = linkSpanStyleFor(cfg, mediumWeight = false)
+                    val fileStyle = linkSpanStyleFor(cfg, mediumWeight = true)
+                    val linkStart = length
                     try {
                         when {
                             url == STREAM_PENDING_WEB_LINK_URL -> {
-                                withStyle(SpanStyle(color = cfg.linkColor, textDecoration = TextDecoration.Underline)) {
+                                withStyle(webStyle) {
                                     current.astChildren().forEach(::appendBody)
                                 }
                             }
                             url == STREAM_PENDING_FILE_LINK_URL -> {
-                                withStyle(SpanStyle(color = cfg.linkColor, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Medium)) {
+                                withStyle(fileStyle) {
                                     current.astChildren().forEach(::appendBody)
                                 }
                             }
-                            (lowerUrl.startsWith("https://") || lowerUrl.startsWith("http://") || lowerUrl.startsWith("mailto:")) && cfg.openUrl != null -> {
+                            (lowerUrl.startsWith("https://") || lowerUrl.startsWith("http://") || lowerUrl.startsWith("mailto:") || lowerUrl.startsWith("solbraid://session/") || lowerUrl.startsWith("sb://s/")) && cfg.openUrl != null -> {
                                 val openUrl = cfg.openUrl
                                 withLink(
                                     LinkAnnotation.Url(
                                         url = url,
-                                        styles = TextLinkStyles(SpanStyle(color = cfg.linkColor, textDecoration = TextDecoration.Underline)),
+                                        styles = TextLinkStyles(webStyle),
                                         linkInteractionListener = { openUrl(url) },
                                     ),
                                 ) { current.astChildren().forEach(::appendBody) }
@@ -1053,12 +1128,16 @@ internal fun buildMarkdownInlineAnnotatedString(
                                 withLink(
                                     LinkAnnotation.Clickable(
                                         tag = "file:$url",
-                                        styles = TextLinkStyles(SpanStyle(color = cfg.linkColor, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Medium)),
+                                        styles = TextLinkStyles(fileStyle),
                                         linkInteractionListener = { handler(fileTarget.first, fileTarget.second) },
                                     ),
                                 ) { current.astChildren().forEach(::appendBody) }
                             }
-                            else -> withStyle(SpanStyle(color = cfg.linkColor)) { current.astChildren().forEach(::appendBody) }
+                            fileTarget != null -> withStyle(fileStyle) { current.astChildren().forEach(::appendBody) }
+                            else -> withStyle(webStyle) { current.astChildren().forEach(::appendBody) }
+                        }
+                        if (cfg.linkStyle == "pill" && length > linkStart) {
+                            addStringAnnotation(INLINE_PILL_TAG, INLINE_PILL_LINK, linkStart, length)
                         }
                     } finally {
                         commonmarkLinkDepth--

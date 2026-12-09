@@ -28,9 +28,20 @@ class SuperAgentCoordinatorTest {
         var failDiff = false
         var mergeOk = true
         var cleanupPending = false
+        var probeResponse: JSONObject = jsonOf(
+            "isRepo" to true,
+            "hasHead" to true,
+            "canIsolate" to true,
+            "dirty" to false,
+            "dirtyCount" to 0,
+            "branch" to "main",
+            "repoRoot" to "/repo",
+            "reason" to "",
+        )
         override suspend fun hubRequest(method: String, params: JSONObject, timeoutMs: Long): JSONObject {
             calls += method
             return when (method) {
+                "worktree/probe" -> probeResponse
                 "tickets/list" -> jsonOf("tickets" to JSONArray(saved.values.toList()))
                 "tickets/save" -> { val t = params.getJSONObject("ticket"); saved[t.getString("id")] = t; jsonOf("ok" to true) }
                 "tickets/delete" -> { if (failDelete) error("disk failure"); saved.remove(params.getString("ticketId")); jsonOf("ok" to true) }
@@ -298,5 +309,258 @@ class SuperAgentCoordinatorTest {
             assertTrue("worktree/discard" in h.calls)
             assertTrue(c.tickets.value.isEmpty())
         }
+    }
+
+    @Test fun orchestrationPlanAndReviewVerdictParsersHandleJsonAndFallbacks() {
+        val fenced = """
+            分析完成，建议如下：
+            ```json
+            {
+              "summary": "拆分为后端与测试两个任务",
+              "tasks": [
+                {"title": "实现接口", "task": "新增登录接口并校参", "role": "worker", "dependsOn": null},
+                {"title": "补齐单测", "task": "验证登录与失败分支", "role": "worker", "dependsOn": 0}
+              ]
+            }
+            ```
+        """.trimIndent()
+        val (summary, tasks) = parseOrchestrationPlan(fenced, "登录功能")
+        assertEquals("拆分为后端与测试两个任务", summary)
+        assertEquals(2, tasks.size)
+        assertNull(tasks[0].dependsOnIndex)
+        assertEquals(0, tasks[1].dependsOnIndex)
+
+        val bullets = """
+            1. **数据层改造**：补充持久化字段与校验
+            2. **界面联调**：接入新接口并展示状态
+        """.trimIndent()
+        val (_, bulletTasks) = parseOrchestrationPlan(bullets, "改造")
+        assertEquals(2, bulletTasks.size)
+        assertEquals("数据层改造", bulletTasks[0].title)
+
+        val (vApprove, sApprove) = parseReviewVerdict("VERDICT: APPROVE\n- 逻辑清晰\n- 边界已覆盖")
+        assertEquals(WorkTicket.REVIEW_APPROVED, vApprove)
+        assertTrue(sApprove.contains("逻辑清晰"))
+
+        val (vChanges, sChanges) = parseReviewVerdict("VERDICT: CHANGES_REQUESTED\n- 缺少空指针保护")
+        assertEquals(WorkTicket.REVIEW_CHANGES_REQUESTED, vChanges)
+        assertTrue(sChanges.contains("空指针保护"))
+    }
+
+    @Test fun orchestratorPlanDependencyOrderAndAutoReviewReviseLoopWorkEndToEnd() = runBlocking {
+        scenario { h, c ->
+            h.settingsState.value = h.settingsState.value.copy(
+                maxParallelWorkers = 3,
+                roleRoutes = mapOf(
+                    RoleRouteConfig.ROLE_ORCHESTRATOR to RoleRouteConfig("codex"),
+                    RoleRouteConfig.ROLE_WORKER to RoleRouteConfig("claude"),
+                    RoleRouteConfig.ROLE_REVIEWER to RoleRouteConfig("antigravity"),
+                ),
+            )
+            c.planGoal("完成登录与单测", "/repo")
+            assertTrue(c.planning.value.running)
+            val plannerConv = h.created.last().first
+            assertEquals("codex", plannerConv.engine.id)
+            h.runs.getValue(plannerConv).complete(
+                """{"summary":"两步完成","tasks":[{"title":"实现","task":"写实现","role":"worker","dependsOn":null},{"title":"测试","task":"写单测","role":"worker","dependsOn":0}]}""",
+            )
+            val plan = c.planning.value.plan
+            assertNotNull(plan)
+            assertEquals(2, plan!!.tasks.size)
+
+            val created = c.dispatchPlannedBatch("/repo", plan.tasks, isolatedWorktree = true, autoReview = true)
+            assertEquals(2, created.size)
+            val firstId = created[0].id
+            val secondId = created[1].id
+            assertEquals(TicketStage.WORKING, c.ticket(firstId).stage)
+            // 第二个工单依赖第一个工单，必须等待第一个工单完成后才启动
+            assertEquals(TicketStage.QUEUED, c.ticket(secondId).stage)
+            assertEquals(firstId, c.ticket(secondId).dependsOnTicketId)
+
+            val firstWorker = c.ticket(firstId).childConversation!!
+            assertEquals("claude", firstWorker.engine.id)
+            h.runs.getValue(firstWorker).complete("实现完毕")
+
+            // 第一个工单进入待验收，自动触发 antigravity 只读审查；
+            // 因第二个工单为隔离模式且依赖第一个工单，必须保持 QUEUED 直到第一个工单真正 MERGED 到主分支！
+            assertEquals(TicketStage.AWAITING_REVIEW, c.ticket(firstId).stage)
+            assertEquals(TicketStage.QUEUED, c.ticket(secondId).stage)
+            assertEquals(WorkTicket.REVIEW_RUNNING, c.ticket(firstId).reviewStatus)
+            val reviewerEntry = h.created.last()
+            val reviewerConv = c.ticket(firstId).reviewerConversation!!
+            assertEquals("antigravity", reviewerConv.engine.id)
+            assertEquals("plan", reviewerEntry.second.permissionMode)
+
+            // 审查员要求返工
+            h.runs.getValue(reviewerConv).complete("VERDICT: CHANGES_REQUESTED\n- 补充超时处理")
+            assertEquals(WorkTicket.REVIEW_CHANGES_REQUESTED, c.ticket(firstId).reviewStatus)
+            assertTrue(c.ticket(firstId).reviewSummary!!.contains("补充超时处理"))
+
+            // 持久化往返校验（含 reviewerRouteKey）
+            val restored = WorkTicket.fromJson(c.ticket(firstId).toJson())
+            assertEquals(WorkTicket.REVIEW_CHANGES_REQUESTED, restored.reviewStatus)
+            assertEquals(reviewerConv, restored.reviewerConversation)
+            assertTrue(restored.autoReview)
+
+            // 未合并前置工单仍有排队中的下游依赖，拒绝直接删除
+            val (removeBlockedOk, _) = c.removeTicket(firstId)
+            assertFalse(removeBlockedOk)
+
+            // 按审查意见在原工作区原会话发起返工
+            val createsBeforeRevise = h.created.size
+            val (revOk, _) = c.reviseTicket(firstId, "补充超时处理")
+            assertTrue(revOk)
+            assertEquals(TicketStage.WORKING, c.ticket(firstId).stage)
+            assertNull(c.ticket(firstId).reviewStatus)
+            assertTrue(c.ticket(firstId).pendingFollowUp?.contains("补充超时处理") == true)
+            assertEquals(createsBeforeRevise, h.created.size)
+            assertEquals(firstWorker, c.ticket(firstId).childConversation)
+
+            // 返工完成后再次自动审查并通过，随后合并才释放第二个隔离工单开始执行
+            h.runs.getValue(firstWorker).complete("已补充超时处理")
+            assertNull(c.ticket(firstId).pendingFollowUp)
+            assertEquals(WorkTicket.REVIEW_RUNNING, c.ticket(firstId).reviewStatus)
+            h.runs.getValue(reviewerConv).complete("VERDICT: APPROVE\n- 已修复")
+            assertEquals(WorkTicket.REVIEW_APPROVED, c.ticket(firstId).reviewStatus)
+            assertEquals(TicketStage.QUEUED, c.ticket(secondId).stage)
+
+            assertTrue(c.mergeTicket(firstId, squash = false).first)
+            assertEquals(TicketStage.MERGED, c.ticket(firstId).stage)
+            assertEquals(TicketStage.WORKING, c.ticket(secondId).stage)
+            val (cleared, failed) = c.clearFinishedTickets()
+            assertEquals(1, cleared)
+            assertEquals(0, failed)
+            assertFalse(c.tickets.value.any { it.id == firstId })
+        }
+    }
+
+    @Test fun reviewFixesGuardPlanCwdDisabledDepsVerdictsAndReviewerSwitch() = runBlocking {
+        // P1-14: DISAPPROVED / NOT APPROVED 绝不能误判为 REVIEW_APPROVED
+        assertEquals(WorkTicket.REVIEW_CHANGES_REQUESTED, parseReviewVerdict("""{"verdict":"DISAPPROVED","summary":"需修改"}""").first)
+        assertEquals(WorkTicket.REVIEW_CHANGES_REQUESTED, parseReviewVerdict("VERDICT: NOT APPROVED\n存在严重缺陷").first)
+        assertEquals(WorkTicket.REVIEW_CHANGES_REQUESTED, parseReviewVerdict("NOT APPROVED: 缺少校验").first)
+        assertEquals(WorkTicket.REVIEW_CHANGES_REQUESTED, parseReviewVerdict("DISAPPROVED\n需要返工").first)
+        assertEquals(WorkTicket.REVIEW_APPROVED, parseReviewVerdict("""{"verdict":"APPROVE","summary":"OK"}""").first)
+
+        // P1-13: pendingFollowUp 持久化往返
+        val ticketWithFollowUp = WorkTicket(id = "t1", title = "T", task = "orig", repoCwd = "/repo", pendingFollowUp = "修复边界")
+        assertEquals("修复边界", WorkTicket.fromJson(ticketWithFollowUp.toJson()).pendingFollowUp)
+
+        scenario { h, c ->
+            // P1-10: probe 超时返回 unknown 不应误标 isolationDefinitelyUnsupported
+            h.probeResponse = jsonOf("status" to "unknown", "isRepo" to false, "canIsolate" to false, "reason" to "探测超时")
+            val unknownProbe = c.probeWorkspace("/repo")
+            assertEquals(WorkspaceGitProbe.STATUS_UNKNOWN, unknownProbe.probeStatus)
+            assertFalse(unknownProbe.isolationDefinitelyUnsupported)
+
+            // P0-2 & P1-12: 规划器使用只读沙箱，跨目录派发方案必须被拒绝
+            h.settingsState.value = h.settingsState.value.copy(
+                roleRoutes = mapOf(
+                    RoleRouteConfig.ROLE_ORCHESTRATOR to RoleRouteConfig("codex"),
+                    RoleRouteConfig.ROLE_WORKER to RoleRouteConfig("codex"),
+                    RoleRouteConfig.ROLE_REVIEWER to RoleRouteConfig("codex"),
+                ),
+            )
+            c.planGoal("测试只读规划", "/repo")
+            val plannerEntry = h.created.last()
+            assertEquals("read-only", plannerEntry.second.sandboxMode)
+            assertEquals("plan", plannerEntry.second.collaborationMode)
+            h.runs.getValue(plannerEntry.first).complete(
+                """{"summary":"两步","tasks":[{"title":"前置","task":"A","role":"worker","dependsOn":null},{"title":"后置","task":"B","role":"worker","dependsOn":0}]}""",
+            )
+            val plan = c.planning.value.plan!!
+            assertThrows(IllegalArgumentException::class.java) {
+                c.dispatchPlannedBatch("/other-repo", plan.tasks)
+            }
+            // P1-9: 禁用前置任务时禁止静默丢弃下游依赖
+            val disabledFirst = listOf(plan.tasks[0].copy(enabled = false), plan.tasks[1])
+            assertThrows(IllegalArgumentException::class.java) {
+                c.dispatchPlannedBatch("/repo", disabledFirst)
+            }
+
+            // P1-11: 切换审查员引擎后必须重建新引擎会话，不能复用旧引擎会话
+            val t = c.dispatchTicket("rev-switch", "do work", "/repo", isolatedWorktree = false)
+            h.runs.getValue(c.ticket(t.id).childConversation!!).complete("done")
+            val reviewJob1 = c.launchReviewJob(t.id)!!
+            val firstReviewer = c.ticket(t.id).reviewerConversation!!
+            assertEquals("codex", firstReviewer.engine.id)
+            assertEquals("read-only", h.created.last().second.sandboxMode)
+            h.runs.getValue(firstReviewer).complete("VERDICT: COMMENT\n初审完成")
+            reviewJob1.join()
+
+            h.settingsState.value = h.settingsState.value.copy(
+                roleRoutes = h.settingsState.value.roleRoutes + (RoleRouteConfig.ROLE_REVIEWER to RoleRouteConfig("antigravity")),
+            )
+            val reviewJob2 = c.launchReviewJob(t.id)!!
+            val secondReviewer = c.ticket(t.id).reviewerConversation!!
+            assertEquals("antigravity", secondReviewer.engine.id)
+            assertNotEquals(firstReviewer, secondReviewer)
+            assertEquals("plan", h.created.last().second.permissionMode)
+            h.runs.getValue(secondReviewer).complete("VERDICT: APPROVE\n复审通过")
+            reviewJob2.join()
+            assertEquals(WorkTicket.REVIEW_APPROVED, c.ticket(t.id).reviewStatus)
+        }
+    }
+
+    @Test fun claudeCloneRespectsTrustAndWorkspaceProbeReportsState() = runBlocking {
+        scenario { h, c ->
+            h.probeResponse = jsonOf(
+                "isRepo" to false,
+                "hasHead" to false,
+                "canIsolate" to false,
+                "dirty" to false,
+                "dirtyCount" to 0,
+                "branch" to "",
+                "repoRoot" to "",
+                "reason" to "非 Git 仓库，将直接在当前目录执行",
+            )
+            val probe = c.probeWorkspace("/tmp/plain")
+            assertFalse(probe.isRepo)
+            assertFalse(probe.canIsolate)
+            assertTrue(probe.reason.contains("非 Git"))
+
+            AgentCatalog.setClonedProfiles(listOf(AgentProfile(id = "cl_dev01", baseEngineId = "claude", name = "Claude Dev")))
+            try {
+                h.settingsState.value = h.settingsState.value.copy(trustedProjects = emptySet())
+                val claudeClone = EngineKind.of("cl_dev01")
+                assertTrue(claudeClone.isClaudeFamily)
+                val blocked = c.dispatchTicket("clone-trust", "task", "/repo", engineOverride = claudeClone)
+                assertEquals(TicketStage.BLOCKED_FAILED, c.ticket(blocked.id).stage)
+                assertFalse("worktree/prepare" in h.calls)
+            } finally {
+                AgentCatalog.setClonedProfiles(emptyList())
+            }
+        }
+    }
+
+    @Test fun agyGrantRulesParserExtractsBucketsAndGrantsV2WithoutNullLeaks() {
+        val raw = JSONObject(
+            """
+            {
+              "permissions": {
+                "allow": ["Bash(git status)", "null", ""],
+                "read": ["/home/agent/workspace/**"]
+              },
+              "grantsV2": [
+                {"tool": "run_command", "pattern": "npm test"},
+                "mcp:filesystem:read"
+              ],
+              "grantFingerprints": [
+                "fp_001",
+                "fp_002"
+              ]
+            }
+            """.trimIndent(),
+        )
+        val rules = parseAgyGrantRules(raw)
+        assertEquals(4, rules.size)
+        assertEquals("allow", rules[0].bucket)
+        assertEquals("Bash(git status)", rules[0].rule)
+        assertEquals("run_command", rules[2].label)
+        assertEquals("npm test", rules[2].detail)
+        assertEquals("fp_001", rules[2].fingerprint)
+        assertEquals(0, rules[2].grantV2Index)
+        assertEquals("fp_002", rules[3].fingerprint)
+        assertEquals(1, rules[3].grantV2Index)
     }
 }

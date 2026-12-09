@@ -107,7 +107,8 @@ internal class ComposerRichVisualTransformation(
         }
         if (cachedRaw == raw) cachedResult?.let { return it }
         val dimColor = colors.inkSubtle.copy(alpha = 0.55f)
-        val codeBg = if (colors.dark) colors.surfaceElevated else colors.surfaceSubtle
+        val codeBg = colors.inlineCodeBg
+        val codeFg = colors.inlineCodeFg
         val mathBg = colors.claudeTint.copy(alpha = if (colors.dark) 0.30f else 0.55f)
         val mentionBg = colors.accentContainer.copy(alpha = 0.65f)
         val occupied = mutableListOf<IntRange>()
@@ -147,7 +148,7 @@ internal class ComposerRichVisualTransformation(
             ComposerPatterns.inlineCode.findAll(raw).forEach { m ->
                 if (!overlaps(m.range)) {
                     occupied += m.range
-                    safeStyle(SpanStyle(fontFamily = Mono, background = codeBg, color = colors.ink), m.range.first, m.range.last + 1)
+                    safeStyle(SpanStyle(fontFamily = Mono, background = codeBg, color = codeFg), m.range.first, m.range.last + 1)
                     safeStyle(SpanStyle(color = dimColor), m.range.first, m.range.first + 1)
                     safeStyle(SpanStyle(color = dimColor), m.range.last, m.range.last + 1)
                 }
@@ -205,12 +206,12 @@ internal class ComposerRichVisualTransformation(
                 if (!overlaps(m.range)) {
                     val label = m.groups[1]!!.range
                     val url = m.groups[2]!!.range
-                    safeStyle(SpanStyle(color = colors.codex, textDecoration = TextDecoration.Underline), label.first, label.last + 1)
+                    safeStyle(SpanStyle(color = colors.link, textDecoration = TextDecoration.Underline), label.first, label.last + 1)
                     safeStyle(SpanStyle(color = dimColor), url.first, url.last + 1)
                 }
             }
             ComposerPatterns.bareUrl.findAll(raw).forEach { m ->
-                if (!overlaps(m.range)) safeStyle(SpanStyle(color = colors.codex, textDecoration = TextDecoration.Underline), m.range.first, m.range.last + 1)
+                if (!overlaps(m.range)) safeStyle(SpanStyle(color = colors.link, textDecoration = TextDecoration.Underline), m.range.first, m.range.last + 1)
             }
         }
         val result = TransformedText(styled, OffsetMapping.Identity)

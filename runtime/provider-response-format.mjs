@@ -1,4 +1,4 @@
-import {parseSse} from "./provider-translators.mjs";
+import {parseSse, safeParseToolJson} from "./provider-translators.mjs";
 const LIMIT = 16 * 1024 * 1024;
 const isStream = response => /text\/event-stream/i.test(response.headers.get("content-type") || "");
 
@@ -160,7 +160,7 @@ async function collectJson(upstream, protocol) {
   }
   if (!complete) throw new Error("Model response stream ended before completion");
   if (protocol === "anthropic_messages") {
-    for (const [index, input] of inputs) blocks[index].input = JSON.parse(input);
+    for (const [index, input] of inputs) blocks[index].input = safeParseToolJson(input).obj;
     result.content = blocks.filter(Boolean);
   }
   if (protocol === "openai_chat") result.choices = [...choices.values()];
@@ -168,7 +168,7 @@ async function collectJson(upstream, protocol) {
   return result;
 }
 
-async function readBoundedJson(upstream) {
+async function readBoundedText(upstream) {
   const reader = upstream.body.getReader();
   let size = 0;
   const chunks = [];
@@ -181,19 +181,60 @@ async function readBoundedJson(upstream) {
       chunks.push(value);
     }
   } finally { reader.releaseLock(); }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function looksLikeSseText(text) {
+  const trimmed = String(text || "").trimStart();
+  return /^(?:data:|event:|:|id:|retry:)/i.test(trimmed);
 }
 
 /** Keep the CLI's transport contract independent of the provider's transport setting. */
 export async function matchResponseTransport(upstream, protocol, requestedStream) {
-  if (!upstream.ok || !protocol || isStream(upstream) === requestedStream) return upstream;
-  const data = requestedStream ? await readBoundedJson(upstream) : await collectJson(upstream, protocol);
+  if (!upstream.ok || !protocol) return upstream;
+  const ctIsStream = isStream(upstream);
+  if (ctIsStream && requestedStream) return upstream;
   const headers = new Headers(upstream.headers);
   headers.delete("content-length"); headers.delete("content-encoding");
-  headers.set("content-type", requestedStream ? "text/event-stream; charset=utf-8" : "application/json");
-  const body = requestedStream ? jsonFrames(protocol, data).join("") : JSON.stringify(data);
+  if (!ctIsStream) {
+    // 非标准中转常将 SSE 错标为 text/plain 或 application/octet-stream，按首字节自动分辨
+    const ct = (upstream.headers.get("content-type") || "").toLowerCase();
+    if (!requestedStream && ct.includes("json")) return upstream;
+    const rawText = await readBoundedText(upstream);
+    const bodyIsSse = looksLikeSseText(rawText);
+    if (requestedStream && bodyIsSse) {
+      headers.set("content-type", "text/event-stream; charset=utf-8");
+      const response = new Response(rawText, {status: upstream.status, headers});
+      response.providerStreamed = true;
+      return response;
+    }
+    if (!requestedStream && !bodyIsSse) {
+      headers.set("content-type", ct || "application/json");
+      const response = new Response(rawText, {status: upstream.status, headers});
+      response.providerStreamed = false;
+      return response;
+    }
+    if (!requestedStream && bodyIsSse) {
+      const synthetic = new Response(rawText, {status: upstream.status, headers: {"content-type": "text/event-stream; charset=utf-8"}});
+      const data = await collectJson(synthetic, protocol);
+      headers.set("content-type", "application/json");
+      const response = new Response(JSON.stringify(data), {status: upstream.status, headers});
+      response.providerStreamed = true;
+      return response;
+    }
+    const data = JSON.parse(rawText);
+    headers.set("content-type", "text/event-stream; charset=utf-8");
+    const body = jsonFrames(protocol, data).join("");
+    if (Buffer.byteLength(body) > LIMIT * 4) throw new Error("Model response exceeded the transport limit");
+    const response = new Response(body, {status: upstream.status, headers});
+    response.providerStreamed = false;
+    return response;
+  }
+  const data = await collectJson(upstream, protocol);
+  headers.set("content-type", "application/json");
+  const body = JSON.stringify(data);
   if (Buffer.byteLength(body) > LIMIT * 4) throw new Error("Model response exceeded the transport limit");
   const response = new Response(body, {status: upstream.status, headers});
-  response.providerStreamed = isStream(upstream);
+  response.providerStreamed = true;
   return response;
 }

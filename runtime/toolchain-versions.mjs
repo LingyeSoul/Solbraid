@@ -11,7 +11,16 @@ import {createHash, randomUUID} from "node:crypto";
 const requests = new AsyncLocalStorage();
 const descending = (a, b) => b.localeCompare(a, undefined, {numeric: true});
 function cacheContext() {
-  return createHash("sha256").update(JSON.stringify({schema: 5, arch: process.arch, platform: process.platform, network: requests.getStore()?.config || {}})).digest("hex");
+  return createHash("sha256").update(JSON.stringify({schema: 6, arch: process.arch, platform: process.platform, network: requests.getStore()?.config || {}})).digest("hex");
+}
+
+function preferCnMirror(dlNet = {}) {
+  return Boolean(
+    (dlNet?.npmRegistry || "").includes("npmmirror") ||
+    (dlNet?.pypiIndexUrl || "").includes("tuna.tsinghua") ||
+    (dlNet?.pypiIndexUrl || "").includes("aliyun") ||
+    (dlNet?.pypiIndexUrl || "").includes("ustc"),
+  );
 }
 
 const execFileAsync = promisify(execFile);
@@ -53,12 +62,15 @@ async function fetchText(url, timeoutMs = 20_000) {
   return downloadText(url, {...requests.getStore(), timeoutMs});
 }
 
-async function fetchGoVersions() {
+async function fetchGoVersions(dlNet = {}) {
   const goArch = process.arch === "arm64" ? "arm64" : "amd64";
-  const mirrors = ["https://go.dev/dl", "https://golang.google.cn/dl"];
+  const cn = preferCnMirror(dlNet);
+  const mirrors = cn
+    ? ["https://golang.google.cn/dl", "https://go.dev/dl"]
+    : ["https://go.dev/dl", "https://golang.google.cn/dl"];
   for (const base of mirrors) {
     try {
-      const releases = await fetchJson(`${base}/?mode=json&include=all`);
+      const releases = await fetchJson(`${base}/?mode=json&include=all`, 18_000);
       const out = [];
       const seenMinor = new Map();
       for (const rel of releases) {
@@ -72,10 +84,12 @@ async function fetchGoVersions() {
         const cnt = seenMinor.get(minor) || 0;
         if (cnt >= 3) continue; // 每个次版本保留最新 3 个修订版，兼顾新旧历史覆盖
         seenMinor.set(minor, cnt + 1);
+        const altBases = [...mirrors.filter(m => m !== base), "https://mirrors.aliyun.com/golang"];
         out.push({
           version: ver,
           channel: out.length < 2 ? "stable" : "archive",
           url: `${base}/${file.filename}`,
+          fallbackUrls: altBases.map(b => `${b}/${file.filename}`),
           filename: file.filename,
           sha256: file.sha256 || "",
           sizeBytes: Number(file.size) || 0,
@@ -85,7 +99,7 @@ async function fetchGoVersions() {
       if (out.length) return out;
     } catch {}
   }
-  throw new Error("无法获取 Go 官方历史版本列表，请检查网络连接");
+  throw new Error("无法获取 Go 官方历史版本列表，请检查网络连接或切换镜像源");
 }
 
 async function fetchZigVersions() {
@@ -133,11 +147,14 @@ async function fetchNodeVersions(dlNet = {}) {
         if (cnt >= 3) continue;
         seenMajor.set(major, cnt + 1);
         const filename = `node-v${ver}-linux-${nodeArch}.tar.gz`;
+        const altBase = bases.find(b => b !== base);
         out.push({
           version: ver,
           channel: item.lts ? `LTS (${item.lts})` : (out.length === 0 ? "current" : "archive"),
           url: `${base}/v${ver}/${filename}`,
+          fallbackUrls: altBase ? [`${altBase}/v${ver}/${filename}`] : [],
           shasumsUrl: `${base}/v${ver}/SHASUMS256.txt`,
+          fallbackShasumsUrls: altBase ? [`${altBase}/v${ver}/SHASUMS256.txt`] : [],
           filename,
           sha256: "",
           sizeBytes: 42 * 1024 * 1024,
@@ -305,8 +322,9 @@ export async function resolveAndroidPackages({home, ids, dlNet, env = process.en
   });
 }
 
-async function fetchGradleVersions() {
+async function fetchGradleVersions(dlNet = {}) {
   const arr = await fetchJson("https://services.gradle.org/versions/all", 15_000);
+  const cn = preferCnMirror(dlNet);
   const out = [];
   const seenMinor = new Map();
   for (const x of arr || []) {
@@ -319,10 +337,17 @@ async function fetchGradleVersions() {
     const cnt = seenMinor.get(minor) || 0;
     if (cnt >= 2) continue;
     seenMinor.set(minor, cnt + 1);
+    const ghUrl = `https://github.com/gradle/gradle-distributions/releases/download/v${ver}/gradle-${ver}-bin.zip`;
+    const tencentUrl = `https://mirrors.cloud.tencent.com/gradle/gradle-${ver}-bin.zip`;
+    const primaryUrl = cn
+      ? tencentUrl
+      : ((requests.getStore()?.config.githubMirrorPrefix && x.downloadUrl.startsWith("https://services.gradle.org/")) ? ghUrl : x.downloadUrl);
+    const fallbacks = cn ? [x.downloadUrl, ghUrl] : [ghUrl, tencentUrl].filter(u => u !== primaryUrl);
     out.push({
       version: ver,
       channel: out.length === 0 ? "stable" : "archive",
-      url: (requests.getStore()?.config.githubMirrorPrefix && x.downloadUrl.startsWith("https://services.gradle.org/")) ? `https://github.com/gradle/gradle-distributions/releases/download/v${ver}/gradle-${ver}-bin.zip` : x.downloadUrl,
+      url: primaryUrl,
+      fallbackUrls: fallbacks,
       checksumUrl: x.checksumUrl || `${x.downloadUrl}.sha256`,
       filename: `gradle-${ver}-bin.zip`,
       sha256: "",
@@ -356,11 +381,15 @@ async function fetchMavenVersions(dlNet = {}) {
         if ((seenMinor.get(minor) || 0) >= 3) continue;
         seenMinor.set(minor, (seenMinor.get(minor) || 0) + 1);
         const dlUrl = `${base}/org/apache/maven/apache-maven/${ver}/apache-maven-${ver}-bin.tar.gz`;
+        const altBase = bases.find(b => b !== base);
+        const altUrl = altBase ? `${altBase}/org/apache/maven/apache-maven/${ver}/apache-maven-${ver}-bin.tar.gz` : "";
         out.push({
           version: ver,
           channel: out.length === 0 ? "stable" : "archive",
           url: dlUrl,
+          fallbackUrls: altUrl ? [altUrl] : [],
           checksumUrl: `${dlUrl}.sha512`,
+          fallbackChecksumUrls: altUrl ? [`${altUrl}.sha512`] : [],
           filename: `apache-maven-${ver}-bin.tar.gz`,
           sha256: "",
           sizeBytes: 9 * 1024 * 1024,
@@ -410,36 +439,50 @@ async function fetchDotnetVersions() {
 
 async function fetchDartVersions(dlNet = {}) {
   const dartArch = process.arch === "arm64" ? "arm64" : "x64";
-  const preferCn = (dlNet.npmRegistry || "").includes("npmmirror");
-  const dlBase = preferCn
-    ? "https://storage.flutter-io.cn/dart-archive"
-    : "https://storage.googleapis.com/dart-archive";
+  const preferCn = preferCnMirror(dlNet);
+  const bases = preferCn
+    ? ["https://storage.flutter-io.cn/dart-archive", "https://storage.googleapis.com/dart-archive"]
+    : ["https://storage.googleapis.com/dart-archive", "https://storage.flutter-io.cn/dart-archive"];
+  let dlBase = bases[0];
+  let latest = null;
+  for (const cand of bases) {
+    try {
+      latest = await fetchJson(`${cand}/channels/stable/release/latest/VERSION`, 15_000);
+      if (latest?.version) { dlBase = cand; break; }
+    } catch {}
+  }
+  if (!latest?.version) throw new Error("无法获取 Dart SDK 版本索引，请检查网络连接");
+  const altBase = bases.find(b => b !== dlBase);
   const buildEntry = (ver, idx) => {
     const dlUrl = `${dlBase}/channels/stable/release/${ver}/sdk/dartsdk-linux-${dartArch}-release.zip`;
+    const altUrl = altBase ? `${altBase}/channels/stable/release/${ver}/sdk/dartsdk-linux-${dartArch}-release.zip` : "";
     return {
       version: ver,
       channel: idx === 0 ? "stable" : "archive",
       url: dlUrl,
+      fallbackUrls: altUrl ? [altUrl] : [],
       checksumUrl: `${dlUrl}.sha256sum`,
+      fallbackChecksumUrls: altUrl ? [`${altUrl}.sha256sum`] : [],
       filename: `dartsdk-linux-${dartArch}-${ver}.zip`,
       sha256: "",
       sizeBytes: 250 * 1024 * 1024,
     };
   };
-  const latest = await fetchJson(`${dlBase}/channels/stable/release/latest/VERSION`);
   const current = assertSafeVersion(latest.version);
   const versions = new Set([current]);
   // Listing is lexicographic and paginated; always seed the actual latest release.
   if (!preferCn) {
-    let token = "";
-    do {
-      const list = await fetchJson("https://storage.googleapis.com/storage/v1/b/dart-archive/o?prefix=channels/stable/release/&delimiter=/&maxResults=1000" + (token ? "&pageToken=" + encodeURIComponent(token) : ""));
-      for (const p of list.prefixes || []) {
-        const v = p.split("/").filter(Boolean).pop();
-        if (/^3\.\d+\.\d+$/.test(v)) versions.add(v);
-      }
-      token = list.nextPageToken || "";
-    } while (token);
+    try {
+      let token = "";
+      do {
+        const list = await fetchJson("https://storage.googleapis.com/storage/v1/b/dart-archive/o?prefix=channels/stable/release/&delimiter=/&maxResults=1000" + (token ? "&pageToken=" + encodeURIComponent(token) : ""));
+        for (const p of list.prefixes || []) {
+          const v = p.split("/").filter(Boolean).pop();
+          if (/^3\.\d+\.\d+$/.test(v)) versions.add(v);
+        }
+        token = list.nextPageToken || "";
+      } while (token);
+    } catch {}
   }
   const seen = new Map();
   return [...versions].sort(descending).filter(v => {
@@ -459,13 +502,13 @@ function defaultRustVersions() {
     {version: "stable", channel: "channel", sizeBytes: 260 * 1024 * 1024},
     {version: "beta", channel: "channel", sizeBytes: 260 * 1024 * 1024},
     {version: "nightly", channel: "channel", sizeBytes: 280 * 1024 * 1024},
+    {version: "1.90.0", channel: "archive", sizeBytes: 265 * 1024 * 1024},
+    {version: "1.88.0", channel: "archive", sizeBytes: 262 * 1024 * 1024},
+    {version: "1.86.0", channel: "archive", sizeBytes: 260 * 1024 * 1024},
     {version: "1.85.0", channel: "archive", sizeBytes: 260 * 1024 * 1024},
     {version: "1.84.1", channel: "archive", sizeBytes: 260 * 1024 * 1024},
-    {version: "1.83.0", channel: "archive", sizeBytes: 260 * 1024 * 1024},
     {version: "1.82.0", channel: "archive", sizeBytes: 255 * 1024 * 1024},
     {version: "1.80.1", channel: "archive", sizeBytes: 250 * 1024 * 1024},
-    {version: "1.78.0", channel: "archive", sizeBytes: 245 * 1024 * 1024},
-    {version: "1.75.0", channel: "archive", sizeBytes: 240 * 1024 * 1024},
   ];
 }
 
@@ -506,7 +549,7 @@ async function fetchVersionIndex({home, id, dlNet, refresh}) {
   }
   let versions;
   switch (id) {
-    case "go": versions = await fetchGoVersions(); break;
+    case "go": versions = await fetchGoVersions(dlNet); break;
     case "zig": versions = await fetchZigVersions(); break;
     case "node": versions = await fetchNodeVersions(dlNet); break;
     case "java": versions = await fetchJavaVersions(); break;
@@ -516,7 +559,7 @@ async function fetchVersionIndex({home, id, dlNet, refresh}) {
     case "python": versions = defaultPythonVersions(); break;
     case "cpp-apt": versions = await fetchCppAptVersions(); break;
     case "android-sdk": versions = await fetchAndroidSdkVersions(); break;
-    case "gradle": versions = await fetchGradleVersions(); break;
+    case "gradle": versions = await fetchGradleVersions(dlNet); break;
     case "kotlin": versions = await fetchKotlinVersions(dlNet); break;
     case "maven": versions = await fetchMavenVersions(dlNet); break;
     case "dotnet": versions = await fetchDotnetVersions(); break;
@@ -564,16 +607,25 @@ async function resolveDownload({home, id, version, dlNet, env, signal}) {
     return {version: clean, url: pkg.link, filename: pkg.name, sha256: pkg.checksum};
   }
   if (id === "go") {
-    const base = "https://go.dev/dl";
-    const releases = await fetchJson(base + "/?mode=json&include=all");
+    const cn = preferCnMirror(dlNet);
+    const bases = cn ? ["https://golang.google.cn/dl", "https://go.dev/dl"] : ["https://go.dev/dl", "https://golang.google.cn/dl"];
+    let releases = null;
+    let usedBase = bases[0];
+    for (const b of bases) {
+      try { releases = await fetchJson(b + "/?mode=json&include=all"); usedBase = b; break; } catch {}
+    }
+    if (!releases) throw new Error("无法获取 Go 官方版本列表，请检查网络或镜像配置");
     const file = releases.find(r => r.version === "go" + clean)?.files?.find(f => f.os === "linux" && f.arch === goArch && f.kind === "archive");
     if (!file?.filename) throw new Error(`Go 官方未发布本机架构的 ${clean} 版本`);
-    return {version: clean, channel: "custom", url: base + "/" + file.filename, filename: file.filename, sha256: file.sha256, sizeBytes: file.size};
+    const altBases = [...bases.filter(b => b !== usedBase), "https://mirrors.aliyun.com/golang"];
+    return {version: clean, channel: "custom", url: usedBase + "/" + file.filename, fallbackUrls: altBases.map(b => `${b}/${file.filename}`), filename: file.filename, sha256: file.sha256, sizeBytes: file.size};
   }
   if (id === "node") {
-    const base = (dlNet.npmRegistry || "").includes("npmmirror") ? "https://npmmirror.com/mirrors/node" : "https://nodejs.org/dist";
+    const cn = preferCnMirror(dlNet);
+    const base = cn ? "https://npmmirror.com/mirrors/node" : "https://nodejs.org/dist";
+    const altBase = cn ? "https://nodejs.org/dist" : "https://npmmirror.com/mirrors/node";
     const filename = `node-v${clean}-linux-${nodeArch}.tar.gz`;
-    return {version: clean, channel: "custom", url: `${base}/v${clean}/${filename}`, shasumsUrl: `${base}/v${clean}/SHASUMS256.txt`, filename, sha256: "", sizeBytes: 0};
+    return {version: clean, channel: "custom", url: `${base}/v${clean}/${filename}`, fallbackUrls: [`${altBase}/v${clean}/${filename}`], shasumsUrl: `${base}/v${clean}/SHASUMS256.txt`, fallbackShasumsUrls: [`${altBase}/v${clean}/SHASUMS256.txt`], filename, sha256: "", sizeBytes: 0};
   }
   if (id === "zig") {
     const index = await fetchJson("https://ziglang.org/download/index.json");
@@ -586,8 +638,10 @@ async function resolveDownload({home, id, version, dlNet, env, signal}) {
     return githubVersion("oven-sh/bun", "bun-v" + clean, `bun-linux-${arch}.zip`, clean);
   }
   if (id === "gradle") {
-    const u = `https://services.gradle.org/distributions/gradle-${clean}-bin.zip`;
-    return {version: clean, channel: "custom", url: u, checksumUrl: `${u}.sha256`, filename: `gradle-${clean}-bin.zip`, sha256: "", sizeBytes: 0};
+    const official = `https://services.gradle.org/distributions/gradle-${clean}-bin.zip`;
+    const tencent = `https://mirrors.cloud.tencent.com/gradle/gradle-${clean}-bin.zip`;
+    const primary = preferCnMirror(dlNet) ? tencent : official;
+    return {version: clean, channel: "custom", url: primary, fallbackUrls: [primary === tencent ? official : tencent], checksumUrl: `${official}.sha256`, filename: `gradle-${clean}-bin.zip`, sha256: "", sizeBytes: 0};
   }
   if (id === "kotlin") {
     return githubVersion("JetBrains/kotlin", "v" + clean, `kotlin-compiler-${clean}.zip`, clean);

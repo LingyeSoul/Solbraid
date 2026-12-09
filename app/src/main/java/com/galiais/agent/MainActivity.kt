@@ -148,6 +148,19 @@ class MainActivity : ComponentActivity() {
             incoming.removeExtra(com.galiais.agent.island.DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ENGINE)
             incoming.removeExtra(com.galiais.agent.island.DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ID)
         }
+        if (incoming.action == Intent.ACTION_VIEW) {
+            val rawUri = incoming.dataString?.trim().orEmpty()
+            if (rawUri.startsWith("solbraid://provider/", true)) {
+                val draft = com.galiais.agent.engine.parseProviderImportUri(rawUri)
+                if (draft != null) {
+                    app.conversations.requestImportProviderDraft(draft)
+                } else {
+                    app.conversations.notify("无效的服务商导入链接")
+                }
+                incoming.data = null
+                return
+            }
+        }
         val uris = when (incoming.action) {
             Intent.ACTION_SEND -> listOfNotNull(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

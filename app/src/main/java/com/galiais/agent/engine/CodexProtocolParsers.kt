@@ -17,11 +17,20 @@ private data class CuratedCodexFeatureMeta(
 private val CURATED_CODEX_FEATURES: Map<String, CuratedCodexFeatureMeta> = linkedMapOf(
     "memories" to CuratedCodexFeatureMeta("长期记忆（Memories）", "跨会话沉淀项目经验与偏好，并在新会话中自动参考"),
     "multi_agent_v2" to CuratedCodexFeatureMeta("多代理协作 v2", "允许 Codex 派生并协同多个子代理并行处理复杂任务"),
+    "guardian_approval" to CuratedCodexFeatureMeta("Guardian 自动审校", "由专用安全模型自动评估高风险命令与权限请求"),
+    "ultrafast_mode" to CuratedCodexFeatureMeta("极速模式", "在支持的模型上启用更高吞吐的服务档位"),
+    "fast_mode" to CuratedCodexFeatureMeta("快速模式", "允许在支持的模型上启用低延迟快速服务档位"),
+    "unified_exec" to CuratedCodexFeatureMeta("统一终端执行", "使用持久化 PTY 终端会话执行命令，支持交互与后台任务"),
     "shell_snapshot" to CuratedCodexFeatureMeta("Shell 环境快照", "缓存工作区 Shell 环境变量以加速重复命令执行"),
-    "unified_exec" to CuratedCodexFeatureMeta("统一终端执行（PTY）", "使用持久化 PTY 终端会话执行命令，支持交互与后台任务"),
+    "sleep_tool" to CuratedCodexFeatureMeta("定时等待工具", "允许模型在轮询构建或后台任务时执行可控等待"),
+    "goals" to CuratedCodexFeatureMeta("会话目标锚点", "为长任务设置目标与进度追踪"),
+    "image_generation" to CuratedCodexFeatureMeta("图像生成工具", "允许在对话中直接调用原生图像生成能力"),
+    "network_proxy" to CuratedCodexFeatureMeta("受管网络代理", "在沙盒内启用域名策略过滤与网络规则审批"),
+    "secret_auth_storage" to CuratedCodexFeatureMeta("系统密钥环存储", "将登录凭证保存至安全密钥存储"),
+    "reasoning_effort_override" to CuratedCodexFeatureMeta("推理强度覆盖", "允许按轮次动态覆盖模型推理强度"),
+    "write_stdin_approval" to CuratedCodexFeatureMeta("交互终端输入审批", "向运行中 PTY 写入标准输入前执行安全审批"),
     "code_mode" to CuratedCodexFeatureMeta("Code Mode 工具编排", "允许在沙盒脚本中批量组合多个工具调用以减少轮次"),
     "code_mode_host" to CuratedCodexFeatureMeta("Code Mode 独立宿主", "启用独立的 codex-code-mode-host 宿主进程执行编排脚本"),
-    "fast_mode" to CuratedCodexFeatureMeta("快速模式（Fast Mode）", "允许在支持的模型上启用低延迟快速服务档位"),
     "web_search_indexed_default" to CuratedCodexFeatureMeta("默认索引网页搜索", "优先使用高命中率的索引网页搜索通道"),
     "hooks" to CuratedCodexFeatureMeta("原生生命周期 Hooks", "启用工作区与用户目录配置的 Codex 生命周期钩子"),
     "plugins" to CuratedCodexFeatureMeta("原生插件系统", "启用 Codex 原生插件市场与插件工具加载"),
@@ -123,6 +132,9 @@ internal data class ParsedCodexUsage(
     val sessionCostUsd: Double?,
     val threadTotalTokens: Long?,
     val breakdown: List<Pair<String, String>>,
+    val resetCreditCount: Int = 0,
+    val spendControlReached: Boolean = false,
+    val creditsSummary: String? = null,
 )
 
 private fun formatCompactTokens(n: Long): String = when {
@@ -135,12 +147,37 @@ internal fun parseCodexUsageSummary(usageRes: JSONObject?, rlRes: JSONObject? = 
     val breakdown = mutableListOf<Pair<String, String>>()
     var sessionCostUsd: Double? = null
     var threadTotalTokens: Long? = null
+    var resetCreditCount = 0
+    var spendControlReached = false
+    var creditsSummary: String? = null
 
     rlRes?.optJSONObject("rateLimitResetCredits")?.let { credits ->
-        val count = credits.optLong("availableCount", 0L)
-        if (count > 0L) {
+        val count = credits.optLong("availableCount", 0L).toInt().coerceAtLeast(0)
+        resetCreditCount = count
+        if (count > 0) {
             breakdown += "可用配额重置积分" to "${count} 次"
         }
+    }
+    rlRes?.optJSONObject("rateLimits")?.let { rl ->
+        if (rl.optBoolean("spendControlReached", false)) {
+            spendControlReached = true
+            breakdown += "消费上限" to "已触发支出控制"
+        }
+        rl.optJSONObject("credits")?.let { cr ->
+            val unlimited = cr.optBoolean("unlimited", false)
+            val hasCredits = cr.optBoolean("hasCredits", false)
+            val bal = cr.str("balance")
+            creditsSummary = when {
+                unlimited -> "无限制点数"
+                !bal.isNullOrBlank() -> "余额 $bal"
+                hasCredits -> "点数可用"
+                else -> null
+            }
+            creditsSummary?.let { breakdown += "订阅点数" to it }
+        }
+    }
+    if (rlRes?.optBoolean("spendControlReached", false) == true) {
+        spendControlReached = true
     }
 
     if (usageRes != null) {
@@ -201,7 +238,7 @@ internal fun parseCodexUsageSummary(usageRes: JSONObject?, rlRes: JSONObject? = 
         }
     }
 
-    return ParsedCodexUsage(sessionCostUsd, threadTotalTokens, breakdown)
+    return ParsedCodexUsage(sessionCostUsd, threadTotalTokens, breakdown, resetCreditCount, spendControlReached, creditsSummary)
 }
 
 internal fun parseCodexDiagnosticsMetrics(obj: JSONObject): List<Pair<String, String>> {
@@ -231,9 +268,11 @@ internal fun parseCodexBackgroundTerminals(res: JSONObject): List<BackgroundTask
         val cmd = item.str("command").orEmpty()
         val osPid = item.optInt("osPid", -1).takeIf { it > 0 }
         val rssKb = item.optLong("rssKb", -1L).takeIf { it > 0L }
+        val cpuPct = item.optDouble("cpuPercent", Double.NaN).takeIf { !it.isNaN() && it >= 0.0 }
         val statusParts = mutableListOf<String>()
         statusParts += (item.str("status") ?: "running")
         if (osPid != null) statusParts += "PID $osPid"
+        if (cpuPct != null) statusParts += String.format(Locale.ROOT, "CPU %.0f%%", cpuPct)
         if (rssKb != null) statusParts += "${(rssKb / 1024L).coerceAtLeast(1L)} MB"
         BackgroundTaskEntry(
             id = id,
@@ -468,6 +507,10 @@ private fun camelToSnake(key: String): String {
     return sb.toString()
 }
 
+private val GUARDIAN_SNAKE_ENUM_KEYS = setOf(
+    "type", "source", "protocol", "status", "riskLevel", "userAuthorization", "decisionSource", "decision", "reviewReason",
+)
+
 private fun toSnakeCaseJson(value: Any?): Any? = when (value) {
     is JSONObject -> {
         val out = JSONObject()
@@ -476,7 +519,7 @@ private fun toSnakeCaseJson(value: Any?): Any? = when (value) {
             val k = keys.next()
             val v = value.opt(k)
             val snakeKey = camelToSnake(k)
-            val converted = if (k == "type" && v is String) camelToSnake(v) else toSnakeCaseJson(v)
+            val converted = if (k in GUARDIAN_SNAKE_ENUM_KEYS && v is String) camelToSnake(v) else toSnakeCaseJson(v)
             out.put(snakeKey, converted ?: JSONObject.NULL)
         }
         out
@@ -503,7 +546,12 @@ internal fun buildCodexGuardianAssessmentEvent(params: JSONObject): JSONObject {
     review.str("riskLevel")?.let { ev.put("risk_level", camelToSnake(it)) }
     review.str("userAuthorization")?.let { ev.put("user_authorization", camelToSnake(it)) }
     review.str("rationale")?.let { ev.put("rationale", it) }
-    params.str("decisionSource")?.let { ev.put("decision_source", camelToSnake(it)) }
+    (params.str("decisionSource") ?: review.str("decisionSource"))?.let { ev.put("decision_source", camelToSnake(it)) }
+    (params.str("reviewReason") ?: review.str("reviewReason"))?.let { ev.put("review_reason", camelToSnake(it)) }
+    val startedAt = params.optLong("startedAtMs", review.optLong("startedAtMs", -1L))
+    if (startedAt >= 0L) ev.put("started_at_ms", startedAt)
+    val completedAt = params.optLong("completedAtMs", review.optLong("completedAtMs", -1L))
+    if (completedAt >= 0L) ev.put("completed_at_ms", completedAt)
     params.optJSONObject("action")?.let { act ->
         ev.put("action", toSnakeCaseJson(act))
     }
@@ -518,27 +566,59 @@ internal fun formatCodexAutoApprovalStartedFocus(params: JSONObject): String {
     return "Guardian 正在审校：$kind…"
 }
 
-/** 解析 Codex `account/authRecovery` (started / completed / failed) 认证自愈事件提示。 */
+/** 解析 Codex `modelProvider/authRecoveryStarted|Completed`（及兼容旧版 `account/authRecovery` 通知）认证自愈事件提示。 */
 internal fun formatCodexAuthRecoveryNotice(method: String, params: JSONObject): Pair<String, Boolean>? {
-    val msg = params.str("message") ?: params.str("reason") ?: ""
+    val provider = (params.str("provider") ?: params.str("providerId"))?.takeIf { it.isNotBlank() }
+    val prefix = if (provider != null) "Codex（$provider）" else "Codex"
+    val msg = params.str("message") ?: params.str("reason") ?: params.str("error") ?: ""
     val suffix = if (msg.isNotBlank()) "：${msg.take(140)}" else ""
+    val status = params.str("status")?.lowercase().orEmpty()
+    val failed = status == "failed" || status == "error" || params.optBoolean("ok", true) == false
     return when (method) {
-        "account/authRecovery/started" -> ("Codex 认证已过期，正在自动恢复登录态$suffix") to false
-        "account/authRecovery/completed" -> ("Codex 认证已自动恢复$suffix") to false
-        "account/authRecovery/failed" -> ("Codex 认证自动恢复失败，请重新登录$suffix") to true
+        "modelProvider/authRecoveryStarted", "account/authRecovery/started" ->
+            ("${prefix}认证已过期，正在自动恢复登录态$suffix") to false
+        "modelProvider/authRecoveryCompleted", "account/authRecovery/completed" ->
+            if (failed) ("${prefix}认证自动恢复失败，请重新登录$suffix") to true
+            else ("${prefix}认证已自动恢复$suffix") to false
+        "account/authRecovery/failed" ->
+            ("${prefix}认证自动恢复失败，请重新登录$suffix") to true
         else -> null
     }
 }
 
-/** 解析 Codex `hook/completed` 生命周期钩子结果（仅在失败或显式输出反馈时提示）。 */
-internal fun formatCodexHookCompletedNotice(params: JSONObject): Pair<String, Boolean>? {
+/** 解析 Codex `hook/completed` 生命周期钩子结果（支持 0.174.0 嵌套 `params.run` 与旧版平铺字段）。 */
+internal fun parseCodexHookCompleted(params: JSONObject): Triple<String?, String, Boolean>? {
+    val run = params.obj("run")
+    if (run != null) {
+        val runId = run.str("id")
+        val name = run.str("eventName") ?: run.str("handlerType") ?: "Hook"
+        val status = run.str("status")?.lowercase() ?: "completed"
+        val entriesText = run.optJSONArray("entries")?.objects()
+            ?.mapNotNull { it.str("text")?.takeIf(String::isNotBlank) }
+            ?.joinToString("；")
+            .orEmpty()
+        val detail = (run.str("statusMessage")?.takeIf(String::isNotBlank) ?: entriesText).trim().take(160)
+        val isFailure = status in setOf("failed", "blocked", "stopped")
+        if (!isFailure && detail.isBlank()) return null
+        val text = when (status) {
+            "blocked" -> "Codex Hook「$name」已阻断操作" + if (detail.isNotBlank()) "：$detail" else ""
+            "stopped" -> "Codex Hook「$name」已中止执行" + if (detail.isNotBlank()) "：$detail" else ""
+            "failed" -> "Codex Hook「$name」执行失败" + if (detail.isNotBlank()) "：$detail" else ""
+            else -> "Codex Hook「$name」：$detail"
+        }
+        return Triple(runId, text, isFailure)
+    }
     val name = params.str("hookName") ?: params.str("event") ?: "Hook"
     val ok = params.optBoolean("ok", params.optInt("exitCode", 0) == 0)
     val detail = (params.str("error") ?: params.str("message") ?: params.str("stderr") ?: "").trim().take(140)
     if (ok && detail.isBlank()) return null
-    return if (!ok) {
-        "Codex Hook「$name」执行失败" + (if (detail.isNotBlank()) "：$detail" else "") to true
+    val text = if (!ok) {
+        "Codex Hook「$name」执行失败" + (if (detail.isNotBlank()) "：$detail" else "")
     } else {
-        "Codex Hook「$name」：$detail" to false
+        "Codex Hook「$name」：$detail"
     }
+    return Triple(params.str("hookId"), text, !ok)
 }
+
+internal fun formatCodexHookCompletedNotice(params: JSONObject): Pair<String, Boolean>? =
+    parseCodexHookCompleted(params)?.let { (_, text, isErr) -> text to isErr }

@@ -1,5 +1,7 @@
 package com.galiais.agent
 
+import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.fs.FileNode
 import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.ui.fileRevealListIndex
@@ -55,5 +57,36 @@ class ChatFileLinksTest {
         assertEquals(1, fileRevealListIndex(emptyList(), files, "/project/b.md"))
         assertEquals(0, fileRevealListIndex(dirs, emptyList(), "/project/src"))
         assertEquals(-1, fileRevealListIndex(dirs, files, "/project/missing"))
+    }
+
+    @Test
+    fun sessionLinksRoundTripAndExtractAcrossEngines() {
+        val agy = ConversationKey(EngineKind.of("antigravity"), "683d13a7-04f6-4b05-ae95-921d661e9c46")
+        assertEquals("solbraid://session/antigravity/683d13a7-04f6-4b05-ae95-921d661e9c46", agy.sessionLink)
+        assertEquals("sb://s/agy/683d13a7", agy.shortSessionLink)
+        assertEquals("683d13a7", agy.shortId)
+        assertEquals("测试 · #683d13a7", agy.sessionBadgeLabel("测试"))
+        assertEquals("Antigravity #683d13a7", agy.sessionBadgeLabel(null))
+        assertEquals(agy, ConversationKey.parseSessionLink(agy.sessionLink))
+        assertEquals(agy, ConversationKey.parseSessionLink("「${agy.sessionLink}」，"))
+        assertEquals(ConversationKey(EngineKind.of("antigravity"), "683d13a7"), ConversationKey.parseSessionLink(agy.shortSessionLink))
+        assertEquals(ConversationKey(EngineKind.CLAUDE, "abcd1234"), ConversationKey.parseSessionLink("sb://s/cc/abcd1234"))
+        assertEquals(ConversationKey(EngineKind.CODEX, "01a253b3"), ConversationKey.parseSessionLink("sb://s/cx/01a253b3"))
+
+        val encoded = ConversationKey(EngineKind.CODEX, "sess:with space")
+        assertEquals(encoded, ConversationKey.parseSessionLink(encoded.sessionLink))
+        assertEquals(encoded, ConversationKey.parseSessionLink(encoded.shortSessionLink))
+
+        val text = "请读取 sb://s/agy/683d13a7，并对比 solbraid://session/codex/01a253b3-2eef-7d83-83ec-d2139b1e4e0a。"
+        val extracted = ConversationKey.extractSessionLinks(text)
+        assertEquals(2, extracted.size)
+        assertEquals(ConversationKey(EngineKind.of("antigravity"), "683d13a7"), extracted[0])
+        assertEquals(ConversationKey(EngineKind.CODEX, "01a253b3-2eef-7d83-83ec-d2139b1e4e0a"), extracted[1])
+        assertEquals("修复问题", ConversationKey.stripSessionLinksForDisplay("修复问题 solbraid://session/antigravity/df39370c-4026-4ac6-8bc1-e33b8cb70e4b"))
+
+        assertNull(ConversationKey.parseSessionLink("solbraid://session/antigravity/../etc/passwd"))
+        assertNull(ConversationKey.parseSessionLink("sb://s/agy/../etc/passwd"))
+        assertNull(ConversationKey.parseSessionLink("https://example.com/session/a/b"))
+        assertNull(ConversationKey.parseSessionLink(""))
     }
 }

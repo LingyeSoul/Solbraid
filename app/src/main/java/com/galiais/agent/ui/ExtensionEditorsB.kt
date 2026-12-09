@@ -315,13 +315,21 @@ internal fun SubagentEditorSheet(
 }
 
 internal val HOOK_EVENT_SPECS = listOf(
-    "PreToolUse" to "工具调用前（退出码 2 可拦截本次调用）",
-    "PostToolUse" to "工具执行成功后触发（自动格式化/校验）",
-    "PostToolUseFailure" to "工具执行失败后触发（告警/记录）",
-    "UserPromptSubmit" to "用户提交消息前触发（上下文注入/校验）",
+    "PreToolUse" to "工具调用前，可阻断或审校本次调用",
+    "PostToolUse" to "工具执行成功后触发，适合自动格式化与校验",
+    "PostToolUseFailure" to "工具执行失败后触发，适合告警与记录",
+    "PermissionRequest" to "触发权限确认前执行，支持自定义审批逻辑",
+    "PermissionDenied" to "权限被拒绝后触发审计与记录",
+    "UserPromptSubmit" to "用户提交消息前触发，可注入上下文或校验",
+    "PreInvocation" to "Antigravity 模型调用前触发",
+    "PostInvocation" to "Antigravity 模型调用后触发",
+    "PreCompact" to "上下文压缩前触发",
+    "PostCompact" to "上下文压缩后触发",
     "Stop" to "主代理本轮回答结束时触发",
+    "SubagentStart" to "子代理启动时触发",
     "SubagentStop" to "子代理完成任务返回时触发",
-    "SessionStart" to "新会话启动时触发（环境初始化）",
+    "SessionStart" to "新会话启动时触发，用于环境初始化",
+    "SessionEnd" to "会话结束时触发清理与收尾",
     "Notification" to "产生待确认或通知事件时触发",
 )
 

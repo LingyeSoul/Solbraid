@@ -13,17 +13,25 @@ import {
   pipeChatToResponses, pipeAnthropicToResponses, pipeGeminiToResponses,
   pipeChatToAnthropic, pipeResponsesToAnthropic, pipeGeminiToAnthropic,
   chatToResponsesRequest, geminiToResponsesRequest, CompatibleResponseWriter, pipeResponsesToCompatible,
+  ResponsesSseWriter, extractResponsesTools, collectAnthropicSeenToolIds, estimateRequestTokens,
+  repairNativeAnthropicBody, normalizeNativeGeminiBody,
 } from "./provider-translators.mjs";
 import {recordUsageEvent} from "./usage-ledger.mjs";
 import {readDownloadNetwork} from "./download-network.mjs";
 import {applyGatewayEffort} from "./agent-model-options.mjs";
 import {expandSessionImageReferences} from "./session-images.mjs";
-import {providerApiRoot, normalizeProviderEndpoint, detectProviderEndpoint} from "./provider-endpoints.mjs";
+import {providerApiRoot, normalizeProviderEndpoint, detectProviderEndpoint, probeModelProtocolMatrix, pickCheapestProbeModel} from "./provider-endpoints.mjs";
 import {prepareProviderRequest, validateRequestOptions} from "./provider-request-options.mjs";
 import {keepProviderConnectionAlive, canRetryProviderResponse, startProviderStream, createStreamIdleHeartbeat, providerErrorMessage} from "./provider-connection.mjs";
 import {matchResponseTransport} from "./provider-response-format.mjs";
 import {restoreGeminiRequestSignatures, protectGeminiResponse} from "./gemini-signatures.mjs";
 import {callHostControl} from "./solbraid-ctl-client.mjs";
+import {
+  interpolateHeaders, isBothAuthRefused, unwrapBusinessErrorResponse,
+  zhipuCodingFallbackUrl, pairedRegionAlternateUrl, maybeFixUnsupportedParamBody,
+  isCustomToolRefusal, isAnthropicBetaRefusal, isHealableUpstreamError,
+} from "./provider-quirks.mjs";
+import {queryProviderBalance} from "./provider-balance.mjs";
 
 if (typeof process.getuid === "function" && process.getuid() === 0) throw new Error("Provider gateway must not run as root");
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
@@ -331,7 +339,10 @@ async function syncGatewayProxyEnv() {
   }
 }
 
-function resolveEffectiveProxyUrl(targetUrl, cfg) {
+function resolveEffectiveProxyUrl(targetUrl, cfg, providerProxyOverride = "") {
+  const override = String(providerProxyOverride || "").trim();
+  if (override.toLowerCase() === "direct" || override.toLowerCase() === "none") return "";
+  if (override) return override;
   if (cfg?.proxyMode === "none") return "";
   if (isPrivateHost(targetUrl.hostname)) return "";
   const raw = String(
@@ -489,12 +500,17 @@ async function proxiedFetch(urlStr, init, proxyRaw) {
   const signal = init.signal;
   if (signal?.aborted) throw (signal.reason || Object.assign(new Error("Aborted"), {name: "AbortError"}));
 
+  const insecureTls = Boolean(init.transportOpts?.insecureTls);
+  if (init.transportOpts?.forceHttp1 && !Object.keys(headers).some(k => k.toLowerCase() === "connection")) {
+    headers["Connection"] = "close";
+  }
+
   let reqMod;
   let reqOpts;
   if (proto === "socks5:" || proto === "socks5h:" || proto === "socks:") {
     const rawSock = await openSocks5Tunnel(proxy, target.hostname, targetPort, signal);
     const transportSock = isTargetHttps
-      ? tls.connect({socket: rawSock, host: target.hostname, servername: isIP(target.hostname) ? undefined : target.hostname})
+      ? tls.connect({socket: rawSock, host: target.hostname, servername: isIP(target.hostname) ? undefined : target.hostname, ...(insecureTls ? {rejectUnauthorized: false} : {})})
       : rawSock;
     reqMod = isTargetHttps ? https : http;
     reqOpts = {
@@ -508,7 +524,7 @@ async function proxiedFetch(urlStr, init, proxyRaw) {
   } else if (proto === "http:" || proto === "https:") {
     if (isTargetHttps) {
       const rawSock = await openHttpConnectTunnel(proxy, target.hostname, targetPort, signal);
-      const tlsSock = tls.connect({socket: rawSock, host: target.hostname, servername: isIP(target.hostname) ? undefined : target.hostname});
+      const tlsSock = tls.connect({socket: rawSock, host: target.hostname, servername: isIP(target.hostname) ? undefined : target.hostname, ...(insecureTls ? {rejectUnauthorized: false} : {})});
       reqMod = https;
       reqOpts = {
         method,
@@ -600,6 +616,11 @@ async function directHttpFetch(urlStr, init, netCfg, freshSocket = false) {
   }
   const signal = init.signal;
   if (signal?.aborted) throw (signal.reason || Object.assign(new Error("Aborted"), {name: "AbortError"}));
+  const insecureTls = Boolean(init.transportOpts?.insecureTls);
+  const forceHttp1 = Boolean(init.transportOpts?.forceHttp1);
+  if (forceHttp1 && !Object.keys(headers).some(k => k.toLowerCase() === "connection")) {
+    headers["Connection"] = "close";
+  }
   const reqMod = isHttps ? https : http;
   const reqOpts = {
     method,
@@ -607,7 +628,8 @@ async function directHttpFetch(urlStr, init, netCfg, freshSocket = false) {
     port: Number(target.port) || (isHttps ? 443 : 80),
     path: `${target.pathname}${target.search}`,
     headers,
-    agent: freshSocket ? false : (isHttps ? upstreamAgents.https : upstreamAgents.http),
+    agent: (freshSocket || insecureTls || forceHttp1) ? false : (isHttps ? upstreamAgents.https : upstreamAgents.http),
+    ...(isHttps && insecureTls ? {rejectUnauthorized: false} : {}),
     ...(netCfg?.preferIpv4 ? {family: 4} : {}),
   };
   try {
@@ -673,20 +695,27 @@ async function safeFetch(url, init = {}, maxRedirects = 3) {
   const initialParsed = new URL(currentUrl);
   const initialWasPrivate = isPrivateHost(initialParsed.hostname);
   let headers = {...(init.headers || {})};
+  const transportOpts = init.transportOpts || null;
+  let effectiveSignal = init.signal;
+  if (transportOpts?.timeoutSec > 0) {
+    const tSig = AbortSignal.timeout(transportOpts.timeoutSec * 1000);
+    effectiveSignal = effectiveSignal ? AbortSignal.any([effectiveSignal, tSig]) : tSig;
+  }
+  const initWithSignal = effectiveSignal === init.signal ? init : {...init, signal: effectiveSignal};
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const parsedNow = new URL(currentUrl);
-    const proxyUrl = resolveEffectiveProxyUrl(parsedNow, netCfg);
+    const proxyUrl = resolveEffectiveProxyUrl(parsedNow, netCfg, transportOpts?.proxyUrl || "");
     const remoteMaxRetries = isPrivateHost(parsedNow.hostname) ? 0 : 2;
     let resp;
     for (let netAttempt = 0; netAttempt <= remoteMaxRetries; netAttempt++) {
       try {
         resp = proxyUrl
-          ? await proxiedFetch(currentUrl, {...init, headers}, proxyUrl)
-          : await directHttpFetch(currentUrl, {...init, headers}, netCfg, netAttempt > 0);
+          ? await proxiedFetch(currentUrl, {...initWithSignal, headers}, proxyUrl)
+          : await directHttpFetch(currentUrl, {...initWithSignal, headers}, netCfg, netAttempt > 0);
         break;
       } catch (err) {
-        if (netAttempt >= remoteMaxRetries || init.signal?.aborted || !isRetryablePreHeaderError(err)) throw err;
-        await sleepAbortable(netAttempt === 0 ? 1200 : 3000, init.signal);
+        if (netAttempt >= remoteMaxRetries || effectiveSignal?.aborted || !isRetryablePreHeaderError(err)) throw err;
+        await sleepAbortable(netAttempt === 0 ? 1200 : 3000, effectiveSignal);
       }
     }
     if (resp.status >= 300 && resp.status < 400) {
@@ -727,6 +756,48 @@ const keyCursors = new Map();         // providerId -> next index
 const groupCursors = new Map();       // groupId -> next index
 const sessionRouteAffinity = new Map(); // `${groupId}:${sessionId}` -> pinned target index (LRU <= 512)
 const learnedAnthropicAuth = new Map(); // providerId -> "bearer" | "x-api-key"
+const learnedZhipuCoding = new Set();   // providerId using /api/coding/paas/v4
+const learnedStateFile = path.join(process.env.HOME || "/home/agent", ".galiais", "provider-learned.json");
+
+function loadLearnedState() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(learnedStateFile, "utf8"));
+    if (raw?.anthropicAuth && typeof raw.anthropicAuth === "object") {
+      for (const [k, v] of Object.entries(raw.anthropicAuth)) {
+        if (v === "bearer" || v === "x-api-key") learnedAnthropicAuth.set(k, v);
+      }
+    }
+    if (Array.isArray(raw?.zhipuCoding)) {
+      for (const id of raw.zhipuCoding) if (typeof id === "string" && id) learnedZhipuCoding.add(id);
+    }
+  } catch {}
+}
+
+function saveLearnedState() {
+  try {
+    fs.mkdirSync(path.dirname(learnedStateFile), {recursive: true, mode: 0o700});
+    const payload = {
+      anthropicAuth: Object.fromEntries(learnedAnthropicAuth.entries()),
+      zhipuCoding: [...learnedZhipuCoding],
+    };
+    fs.writeFileSync(learnedStateFile, JSON.stringify(payload), {mode: 0o600});
+  } catch {}
+}
+
+function setLearnedAnthropicAuth(providerId, mode) {
+  if (!providerId || (mode !== "bearer" && mode !== "x-api-key")) return;
+  if (learnedAnthropicAuth.get(providerId) === mode) return;
+  learnedAnthropicAuth.set(providerId, mode);
+  saveLearnedState();
+}
+
+function setLearnedZhipuCoding(providerId) {
+  if (!providerId || learnedZhipuCoding.has(providerId)) return;
+  learnedZhipuCoding.add(providerId);
+  saveLearnedState();
+}
+
+loadLearnedState();
 
 let localToken = randomBytes(32).toString("hex");
 const codexRouteFile = path.join(process.env.HOME || "/home/agent", ".galiais", "codex-routes.json");
@@ -763,7 +834,7 @@ function readCodexRoutes() {
   return storedCodexRoutes;
 }
 
-function changeCodexRoute({threadId, scope, providerId, model, parentId}, remove = false) {
+function changeCodexRoute({threadId, scope, providerId, model, parentId, serviceTier, effort, patchOptionsOnly = false, expectedProviderId = null}, remove = false) {
   if (!isThreadId(threadId) || (scope !== undefined && !isThreadId(scope)) || (parentId !== undefined && !isThreadId(parentId))) {
     throw new Error("Codex 线程标识无效");
   }
@@ -776,13 +847,37 @@ function changeCodexRoute({threadId, scope, providerId, model, parentId}, remove
       if (!parent) return {};
       providerId = parent.providerId;
       model = parent.model;
+      serviceTier = parent.serviceTier;
+      effort = parent.effort;
+    }
+    if (patchOptionsOnly && !remove) {
+      if (!previous) return {skipped: true, reason: "no_route"};
+      if (expectedProviderId && previous.providerId !== expectedProviderId) {
+        return {skipped: true, stale: true, providerId: previous.providerId};
+      }
+      providerId = previous.providerId;
+      model = previous.model;
+      scope = previous.scope;
     }
     if (remove && !previous) return {};
     const next = {...records};
     if (remove) delete next[threadId];
     else {
-      const record = {scope: previous?.scope || scope || threadId, providerId, model};
-      if (previous?.providerId === providerId && previous?.model === model) return previous;
+      const cleanTier = serviceTier === undefined ? (previous?.serviceTier ?? null) : (typeof serviceTier === "string" && serviceTier.trim() ? serviceTier.trim() : null);
+      const cleanEffort = effort === undefined ? (previous?.effort ?? null) : (typeof effort === "string" && effort.trim() ? effort.trim() : null);
+      const record = {
+        scope: previous?.scope || scope || threadId,
+        providerId: providerId ?? previous?.providerId,
+        model: model ?? previous?.model,
+        ...(cleanTier ? {serviceTier: cleanTier} : {}),
+        ...(cleanEffort ? {effort: cleanEffort} : {}),
+      };
+      if (
+        previous?.providerId === record.providerId &&
+        previous?.model === record.model &&
+        (previous?.serviceTier || null) === (record.serviceTier || null) &&
+        (previous?.effort || null) === (record.effort || null)
+      ) return previous;
       next[threadId] = record;
     }
     const indexed = indexCodexRoutes(next);
@@ -875,6 +970,35 @@ function normalizeProvider(raw) {
     }
   }
   const models = Array.isArray(raw.models) ? raw.models.map(m => String(m || "").trim()).filter(Boolean) : [];
+  const modelProtocols = {};
+  if (raw.modelProtocols && typeof raw.modelProtocols === "object") {
+    for (const [k, v] of Object.entries(raw.modelProtocols)) {
+      if (typeof k === "string" && k.trim() && PROTOCOLS.has(String(v || "").trim())) {
+        modelProtocols[k.trim()] = String(v).trim();
+      }
+    }
+  }
+  const keyMeta = Array.isArray(raw.keyMeta) ? raw.keyMeta.map(m => ({
+    label: typeof m?.label === "string" ? m.label.trim().slice(0, 48) : "",
+    enabled: m?.enabled !== false,
+    protocol: PROTOCOLS.has(String(m?.protocol || "").trim()) ? String(m.protocol).trim() : "",
+    models: Array.isArray(m?.models) ? m.models.map(x => String(x || "").trim()).filter(Boolean) : [],
+    weight: Math.max(1, Math.min(100, Math.round(Number(m?.weight || 1)) || 1)),
+    proxyUrl: typeof m?.proxyUrl === "string" ? m.proxyUrl.trim() : "",
+  })) : [];
+  const passReplyHeaders = Array.isArray(raw.passReplyHeaders)
+    ? raw.passReplyHeaders.map(h => String(h || "").trim().toLowerCase()).filter(h => /^[a-z0-9-]+$/.test(h))
+    : [];
+  const rawBal = raw.balanceConfig && typeof raw.balanceConfig === "object" ? raw.balanceConfig : {};
+  const balanceConfig = {
+    mode: ["auto", "custom", "off"].includes(String(rawBal.mode || "")) ? String(rawBal.mode) : "auto",
+    url: typeof rawBal.url === "string" ? rawBal.url.trim() : "",
+    method: String(rawBal.method || "GET").toUpperCase() === "POST" ? "POST" : "GET",
+    jsonPath: typeof rawBal.jsonPath === "string" ? rawBal.jsonPath.trim() : "",
+    currency: typeof rawBal.currency === "string" && rawBal.currency.trim() ? rawBal.currency.trim() : "USD",
+  };
+  const persistedAuth = raw.learnedAnthropicAuth === "bearer" || raw.learnedAnthropicAuth === "x-api-key" ? raw.learnedAnthropicAuth : "";
+  if (persistedAuth && !learnedAnthropicAuth.has(id)) learnedAnthropicAuth.set(id, persistedAuth);
   return {
     id,
     name: String(raw.name ?? id),
@@ -887,8 +1011,10 @@ function normalizeProvider(raw) {
     authMode,
     apiKey: apiKeys[0] || "",
     apiKeys,
+    keyMeta,
     models,
     modelMap,
+    modelProtocols,
     headers,
     queryParams,
     extraBody,
@@ -896,6 +1022,15 @@ function normalizeProvider(raw) {
     billingKind: String(raw.billingKind || ""),
     priceRate: Number.isFinite(Number(raw.priceRate)) && Number(raw.priceRate) >= 0 ? Number(raw.priceRate) : 1.0,
     anthropicAuthFallback: raw.anthropicAuthFallback !== false,
+    learnedAnthropicAuth: persistedAuth,
+    proxyUrl: typeof raw.proxyUrl === "string" ? raw.proxyUrl.trim() : "",
+    forceHttp1: Boolean(raw.forceHttp1),
+    insecureTls: Boolean(raw.insecureTls),
+    timeoutSec: Math.max(0, Math.min(600, Math.round(Number(raw.timeoutSec || 0)) || 0)),
+    maxImages: Math.max(0, Math.min(200, Math.round(Number(raw.maxImages || 0)) || 0)),
+    customUserAgent: typeof raw.customUserAgent === "string" ? raw.customUserAgent.trim().replace(/[\r\n]+/g, " ") : "",
+    passReplyHeaders,
+    balanceConfig,
     enabled: raw.enabled !== false,
   };
 }
@@ -947,24 +1082,62 @@ function resolveMappedModel(provider, requestedModel, targetProtocol = null) {
   return req;
 }
 
-function resolveNativeTarget(provider, desiredProtocol) {
-  if (desiredProtocol === "openai_responses" && provider.responsesUrl) return {protocol: "openai_responses", baseUrl: provider.responsesUrl};
-  if (desiredProtocol === "anthropic_messages" && provider.anthropicUrl) return {protocol: "anthropic_messages", baseUrl: provider.anthropicUrl};
-  if (desiredProtocol === "openai_chat" && provider.chatUrl) return {protocol: "openai_chat", baseUrl: provider.chatUrl};
-  if (desiredProtocol === "google_gemini" && provider.geminiUrl) return {protocol: "google_gemini", baseUrl: provider.geminiUrl};
+function resolveNativeTarget(provider, desiredProtocol, model = "") {
+  const pinnedProto = model && provider?.modelProtocols ? matchModelMap(provider.modelProtocols, model) : null;
+  const effectiveDesired = pinnedProto && PROTOCOLS.has(pinnedProto) ? pinnedProto : desiredProtocol;
+  const pickUrl = (proto) => {
+    if (proto === "openai_responses" && provider.responsesUrl) return provider.responsesUrl;
+    if (proto === "anthropic_messages" && provider.anthropicUrl) return provider.anthropicUrl;
+    if (proto === "openai_chat" && provider.chatUrl) return provider.chatUrl;
+    if (proto === "google_gemini" && provider.geminiUrl) return provider.geminiUrl;
+    return "";
+  };
+  const explicit = pickUrl(effectiveDesired);
+  if (explicit) return {protocol: effectiveDesired, baseUrl: explicit};
+  if (pinnedProto && PROTOCOLS.has(pinnedProto)) {
+    return {protocol: pinnedProto, baseUrl: provider.baseUrl};
+  }
   return {protocol: provider.protocol, baseUrl: provider.baseUrl};
 }
 
-function orderedKeyEntries(provider) {
+function keyMatchesModel(modelsList, model) {
+  if (!Array.isArray(modelsList) || modelsList.length === 0 || !model) return true;
+  const lower = String(model).trim().toLowerCase();
+  return modelsList.some(pat => {
+    const p = String(pat || "").trim().toLowerCase();
+    if (!p || p === "*") return true;
+    if (p === lower) return true;
+    if (p.includes("*")) {
+      const re = new RegExp("^" + p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$");
+      return re.test(lower);
+    }
+    return false;
+  });
+}
+
+function orderedKeyEntries(provider, protocol = "", model = "") {
   const keys = provider.apiKeys.length > 0 ? provider.apiKeys : [""];
+  const metaList = Array.isArray(provider.keyMeta) ? provider.keyMeta : [];
   const now = Date.now();
-  const start = (keyCursors.get(provider.id) || 0) % keys.length;
-  const healthy = [], cooling = [];
+  const eligible = [];
   for (let i = 0; i < keys.length; i++) {
-    const idx = (start + i) % keys.length;
-    const until = keyCooldowns.get(`${provider.id}:${idx}`) || 0;
-    const item = {idx, key: keys[idx]};
+    const meta = metaList[i] || null;
+    if (meta && meta.enabled === false) continue;
+    if (meta && meta.protocol && protocol && meta.protocol !== protocol) continue;
+    if (meta && meta.models?.length > 0 && model && !keyMatchesModel(meta.models, model)) continue;
+    eligible.push({idx: i, key: keys[i], meta});
+  }
+  const pool = eligible.length > 0 ? eligible : keys.map((k, i) => ({idx: i, key: k, meta: metaList[i] || null}));
+  const start = (keyCursors.get(provider.id) || 0) % pool.length;
+  const healthy = [], cooling = [];
+  for (let i = 0; i < pool.length; i++) {
+    const item = pool[(start + i) % pool.length];
+    const until = keyCooldowns.get(`${provider.id}:${item.idx}`) || 0;
     if (until > now) cooling.push(item); else healthy.push(item);
+  }
+  // Respect higher explicit weight first among healthy keys while preserving cursor rotation across equal weights
+  if (healthy.some(x => (x.meta?.weight || 1) > 1)) {
+    healthy.sort((a, b) => (b.meta?.weight || 1) - (a.meta?.weight || 1));
   }
   return [...healthy, ...cooling];
 }
@@ -987,8 +1160,12 @@ function joinUrl(base, subPath, extraQuery = {}, resolveEndpoint = true) {
   return u.toString();
 }
 
-function buildHeaders(provider, extra = {}, keyOverride = null, authModeOverride = null) {
-  const headers = {"Content-Type": "application/json", ...provider.headers, ...extra};
+function buildHeaders(provider, extra = {}, keyOverride = null, authModeOverride = null, vars = {}) {
+  const interpolated = interpolateHeaders(provider.headers, vars);
+  const headers = {"Content-Type": "application/json", ...interpolated, ...extra};
+  if (provider.customUserAgent && !Object.keys(headers).some(k => k.toLowerCase() === "user-agent")) {
+    headers["User-Agent"] = provider.customUserAgent;
+  }
   const key = keyOverride !== null ? keyOverride : provider.apiKey;
   const mode = authModeOverride || provider.authMode;
   if (key && mode !== "none") {
@@ -998,6 +1175,15 @@ function buildHeaders(provider, extra = {}, keyOverride = null, authModeOverride
     else if (mode === "api-key") headers["api-key"] = key;
   }
   return headers;
+}
+
+function transportOptsFor(provider, keyMeta = null) {
+  return {
+    proxyUrl: keyMeta?.proxyUrl || provider?.proxyUrl || "",
+    insecureTls: Boolean(provider?.insecureTls),
+    forceHttp1: Boolean(provider?.forceHttp1),
+    timeoutSec: Number(provider?.timeoutSec || 0),
+  };
 }
 
 function tokenValid(req) {
@@ -1106,55 +1292,131 @@ function stripCacheControlFields(payload) {
   return out;
 }
 
-/** 带多密钥池自动故障转移与 Anthropic 双认证头自适应重放的上游请求。 */
+/** 带多密钥池自动故障转移、厂商坑点自愈与 Anthropic 双认证头自适应重放的上游请求。 */
 async function fetchWithKeyPool(provider, url, payloadObj, extraHeaders, signal, options = {}) {
-  if (payloadObj == null || options.method === "GET" || options.method === "DELETE") return fetchWithKeyPoolRaw(provider, url, payloadObj, extraHeaders, signal, options);
-  const prepared = prepareProviderRequest(provider, url, payloadObj, extraHeaders);
-  const upstream = await fetchWithKeyPoolRaw(provider, prepared.url, prepared.body, prepared.headers, signal, options);
+  const vars = {
+    sessionId: options.sessionId || "",
+    threadId: options.threadId || options.sessionId || "",
+    subagentId: options.subagentId || "",
+    model: options.model || payloadObj?.model || "",
+  };
+  if (payloadObj == null || options.method === "GET" || options.method === "DELETE") {
+    return fetchWithKeyPoolRaw(provider, url, payloadObj, extraHeaders, signal, {...options, vars});
+  }
+  const prepared = prepareProviderRequest(provider, url, payloadObj, extraHeaders, vars);
+  const upstream = await fetchWithKeyPoolRaw(provider, prepared.url, prepared.body, prepared.headers, signal, {
+    ...options,
+    protocol: prepared.protocol,
+    vars,
+  });
   return matchResponseTransport(upstream, prepared.protocol, prepared.requestedStream);
 }
 
-async function fetchWithKeyPoolRaw(provider, url, payloadObj, extraHeaders, signal, {isAnthropic = false, stripStreamOptions = false, stripCacheControl = false, method = "POST"} = {}) {
-  const entries = orderedKeyEntries(provider);
+async function fetchWithKeyPoolRaw(provider, url, payloadObj, extraHeaders, signal, {
+  isAnthropic = false, stripStreamOptions = false, stripCacheControl = false, method = "POST", protocol = "", vars = {},
+} = {}) {
+  const entries = orderedKeyEntries(provider, protocol || provider.protocol, vars.model || payloadObj?.model || "");
   let lastResp = null;
   let lastErr = null;
+  let activeUrl = url;
+  if (learnedZhipuCoding.has(provider.id) && activeUrl.includes("/api/paas/v4") && !activeUrl.includes("/api/coding/")) {
+    activeUrl = activeUrl.replace("/api/paas/v4", "/api/coding/paas/v4");
+  }
   const hasBody = payloadObj != null && method !== "GET" && method !== "DELETE";
-  const bodyJson = hasBody ? JSON.stringify(payloadObj) : undefined;
+  let activePayload = payloadObj;
+  let activeExtraHeaders = {...(extraHeaders || {})};
   const makeHeaders = (key, authMode) => {
-    const h = buildHeaders(provider, extraHeaders, key, authMode);
+    const h = buildHeaders(provider, activeExtraHeaders, key, authMode, vars);
     if (!hasBody) delete h["Content-Type"];
     return h;
   };
+  const doFetch = async (targetUrl, key, authMode, bodyObj, keyMeta) => {
+    const bodyStr = hasBody && bodyObj != null ? JSON.stringify(bodyObj) : undefined;
+    const rawResp = await safeFetch(targetUrl, {
+      method,
+      headers: makeHeaders(key, authMode),
+      ...(bodyStr !== undefined ? {body: bodyStr} : {}),
+      signal,
+      transportOpts: transportOptsFor(provider, keyMeta),
+    });
+    return await unwrapBusinessErrorResponse(targetUrl, rawResp);
+  };
   for (let attempt = 0; attempt < entries.length; attempt++) {
-    const {idx, key} = entries[attempt];
+    const {idx, key, meta: keyMeta} = entries[attempt];
     const preferredAuth = isAnthropic ? (learnedAnthropicAuth.get(provider.id) || provider.authMode) : provider.authMode;
     let activeAuth = preferredAuth;
     try {
-      let resp = await safeFetch(url, {method, headers: makeHeaders(key, activeAuth), ...(hasBody ? {body: bodyJson} : {}), signal});
-      // 鉴权兜底重试：第三方 Anthropic 兼容端点常只认 Bearer 或只认 x-api-key，401/403 自动切换一次
-      if (isAnthropic && provider.anthropicAuthFallback && (resp.status === 401 || resp.status === 403) && key && activeAuth !== "none") {
-        resp.body?.cancel?.().catch(() => {});
-        const alt = activeAuth === "x-api-key" ? "bearer" : "x-api-key";
-        const retry = await safeFetch(url, {method, headers: makeHeaders(key, alt), ...(hasBody ? {body: bodyJson} : {}), signal});
-        if (retry.ok) { learnedAnthropicAuth.set(provider.id, alt); return retry; }
-        if (retry.status !== 401 && retry.status !== 403) {
-          activeAuth = alt;
-          learnedAnthropicAuth.set(provider.id, alt);
+      let resp = await doFetch(activeUrl, key, activeAuth, activePayload, keyMeta);
+      // 鉴权兜底重试：第三方 Anthropic 兼容端点常只认 Bearer 或只认 x-api-key，401/403 或双头冲突自动切换并持久化学习
+      if (isAnthropic && provider.anthropicAuthFallback && key && activeAuth !== "none") {
+        let shouldFlip = resp.status === 401 || resp.status === 403;
+        if (!shouldFlip && resp.status === 400) {
+          const preview400 = await resp.clone().text().catch(() => "");
+          shouldFlip = isBothAuthRefused(resp.status, preview400);
         }
-        resp = retry;
+        if (shouldFlip) {
+          resp.body?.cancel?.().catch(() => {});
+          const alt = activeAuth === "x-api-key" ? "bearer" : "x-api-key";
+          const retry = await doFetch(activeUrl, key, alt, activePayload, keyMeta);
+          if (retry.ok) { setLearnedAnthropicAuth(provider.id, alt); return retry; }
+          if (retry.status !== 401 && retry.status !== 403) {
+            activeAuth = alt;
+            setLearnedAnthropicAuth(provider.id, alt);
+          }
+          resp = retry;
+        }
       }
-      if (hasBody && stripStreamOptions && resp.status === 400 && payloadObj?.stream_options) {
+      // 智谱 / Z.ai Coding Plan 429/1113 自动切 /api/coding/paas/v4 并持久化学习
+      if (!resp.ok && (resp.status === 429 || resp.status === 403 || resp.status === 400)) {
+        const preview = await resp.clone().text().catch(() => "");
+        const codingUrl = zhipuCodingFallbackUrl(activeUrl, resp.status, preview);
+        if (codingUrl) {
+          resp.body?.cancel?.().catch(() => {});
+          const retryCoding = await doFetch(codingUrl, key, activeAuth, activePayload, keyMeta);
+          if (retryCoding.ok) {
+            activeUrl = codingUrl;
+            setLearnedZhipuCoding(provider.id);
+            return retryCoding;
+          }
+          resp = retryCoding;
+        }
+      }
+      if (hasBody && stripStreamOptions && resp.status === 400 && activePayload?.stream_options) {
         resp.body?.cancel?.().catch(() => {});
-        const clone = {...payloadObj};
+        const clone = {...activePayload};
         delete clone.stream_options;
-        resp = await safeFetch(url, {method, headers: makeHeaders(key, activeAuth), body: JSON.stringify(clone), signal});
+        activePayload = clone;
+        resp = await doFetch(activeUrl, key, activeAuth, activePayload, keyMeta);
       }
       if (hasBody && stripCacheControl && resp.status === 400) {
         const errPreview = await resp.clone().text().catch(() => "");
         if (/cache_control|ephemeral/i.test(errPreview)) {
           resp.body?.cancel?.().catch(() => {});
-          const stripped = stripCacheControlFields(payloadObj);
-          resp = await safeFetch(url, {method, headers: makeHeaders(key, activeAuth), body: JSON.stringify(stripped), signal});
+          activePayload = stripCacheControlFields(activePayload);
+          resp = await doFetch(activeUrl, key, activeAuth, activePayload, keyMeta);
+        }
+      }
+      // 第三方 Anthropic 中转拒绝新版 anthropic-beta 请求头时自动剥离并重试
+      if (isAnthropic && resp.status === 400 && activeExtraHeaders["anthropic-beta"]) {
+        const errPreview = await resp.clone().text().catch(() => "");
+        if (isAnthropicBetaRefusal(resp.status, errPreview)) {
+          resp.body?.cancel?.().catch(() => {});
+          delete activeExtraHeaders["anthropic-beta"];
+          resp = await doFetch(activeUrl, key, activeAuth, activePayload, keyMeta);
+        }
+      }
+      // 自动级联自愈常见 400/422 及中转包裹的 502(Upstream HTTP 400) 参数与签名不兼容（最多 4 轮且不重复同一修复动作）
+      if (hasBody && (resp.status === 400 || resp.status === 422 || resp.status === 502)) {
+        const healedReasons = new Set();
+        for (let healStep = 0; healStep < 4 && !resp.ok && (resp.status === 400 || resp.status === 422 || resp.status === 502); healStep++) {
+          const errPreview = await resp.clone().text().catch(() => "");
+          if (!isHealableUpstreamError(resp.status, errPreview)) break;
+          const fixed = maybeFixUnsupportedParamBody(activePayload, protocol || provider.protocol, resp.status, errPreview);
+          if (!fixed || healedReasons.has(fixed.reason)) break;
+          healedReasons.add(fixed.reason);
+          resp.body?.cancel?.().catch(() => {});
+          activePayload = fixed.body;
+          resp = await doFetch(activeUrl, key, activeAuth, activePayload, keyMeta);
         }
       }
       if (resp.ok) return resp;
@@ -1275,12 +1537,19 @@ const FORWARDED_RESPONSE_HEADERS = [
   "retry-after",
 ];
 
-function buildPassthroughResponseHeaders(upstream, contentType) {
+const BLOCKED_REPLY_HEADERS = new Set([
+  "set-cookie", "transfer-encoding", "content-length", "content-encoding", "connection", "keep-alive", "content-type",
+]);
+
+function buildPassthroughResponseHeaders(upstream, contentType, extraNames = []) {
   const headers = {"Content-Type": contentType, "Cache-Control": "no-cache"};
   if (upstream?.headers?.get) {
-    for (const h of FORWARDED_RESPONSE_HEADERS) {
-      const val = upstream.headers.get(h);
-      if (val) headers[h] = val;
+    const names = extraNames?.length ? [...new Set([...FORWARDED_RESPONSE_HEADERS, ...extraNames])] : FORWARDED_RESPONSE_HEADERS;
+    for (const h of names) {
+      const lower = String(h || "").toLowerCase();
+      if (!lower || BLOCKED_REPLY_HEADERS.has(lower)) continue;
+      const val = upstream.headers.get(lower);
+      if (val) headers[lower] = val;
     }
   }
   return headers;
@@ -1288,6 +1557,7 @@ function buildPassthroughResponseHeaders(upstream, contentType) {
 
 /** 透明直通并实时嗅探 SSE / JSON 中的 Token 用量、真实首字延迟（TTFT）与纯生成窗口，写入用量账本。 */
 async function passthroughWithUsage(upstream, res, meta, allowFailover = false) {
+  const extraReplyHeaders = providers.get(meta?.providerId)?.passReplyHeaders || [];
   const ct = upstream.headers.get("content-type") || "text/event-stream";
   const usage = createUsageAccumulator();
   if (ct.includes("application/json")) {
@@ -1307,13 +1577,13 @@ async function passthroughWithUsage(upstream, res, meta, allowFailover = false) 
       void recordUsageEvent({...meta, ...finalized, ms: Date.now() - meta.startedAt, status, err: errText});
       throw new FailoverError(status, errText, meta.providerName);
     }
-    res.writeHead(status, buildPassthroughResponseHeaders(upstream, ct));
+    res.writeHead(status, buildPassthroughResponseHeaders(upstream, ct, extraReplyHeaders));
     res.end(raw);
     void recordUsageEvent({...meta, ...finalized, ms: Date.now() - meta.startedAt, status, err: errText});
     return;
   }
   usage.streamed = upstream.providerStreamed !== false;
-  startProviderStream(res, upstream.status, buildPassthroughResponseHeaders(upstream, ct));
+  startProviderStream(res, upstream.status, buildPassthroughResponseHeaders(upstream, ct, extraReplyHeaders));
   if (!upstream.body) {
     res.end();
     void recordUsageEvent({...meta, ...finalizeUsageAccumulator(usage, meta.startedAt), ms: Date.now() - meta.startedAt, status: upstream.status});
@@ -1536,7 +1806,7 @@ function failOrSend(res, protocol, status, errText, meta, startedAt, allowFailov
 async function handleCompatibleIngress(provider, route, subPath, body, req, res, signal, agentLabel, reqMetaExtra = {}) {
   if (route === "gemini") body = await expandSessionImageReferences(body, path.join(process.env.HOME || process.env.USERPROFILE, ".galiais", "agent-sessions"));
   const allowFailover = Boolean(reqMetaExtra.allowFailover);
-  const cleanPath = subPath.replace(/^\/(v1|v1beta)(?=\/)/, "");
+  const cleanPath = subPath.replace(/^\/(v1|v1beta|v1alpha)(?=\/)/, "");
   if (route === "gemini" && /^\/cachedContents(?:\/[^/]+)?$/.test(cleanPath)) {
     const target = resolveNativeTarget(provider, "google_gemini");
     if (target.protocol !== "google_gemini") {
@@ -1592,7 +1862,8 @@ async function handleCompatibleIngress(provider, route, subPath, body, req, res,
   const meta = {startedAt, agent: agentLabel, providerId: provider.id, providerName: provider.name, model, requestedModel: effectiveRequested, sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   const desired = route === "gemini" ? "google_gemini" : "openai_chat";
   provider = {...provider, defaultStream: stream};
-  const target = resolveNativeTarget(provider, desired);
+  const target = resolveNativeTarget(provider, desired, model);
+  const sessionVars = {sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", model};
 
   if (PLUGIN_PROTOCOL_RE.test(String(target.protocol || ""))) {
     const {translatorId, upstream: plugUp} = await runPluginProtocolUpstream(provider, target, body, route, signal);
@@ -1622,8 +1893,9 @@ async function handleCompatibleIngress(provider, route, subPath, body, req, res,
 
   let upstream;
   if (route === "openai-chat" && target.protocol === "openai_chat") {
-    const chatBody = stream && !body.stream_options ? {...body, stream_options: {include_usage: true}} : body;
-    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/chat/completions", provider.queryParams), chatBody, {}, signal, {stripStreamOptions: true});
+    const rawChat = stream && !body.stream_options ? {...body, stream_options: {include_usage: true}} : body;
+    const chatBody = applyGatewayEffort(rawChat, target.protocol, reqMetaExtra.reasoningEffort, model);
+    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/chat/completions", provider.queryParams), chatBody, {}, signal, {...sessionVars, stripStreamOptions: true});
     if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, route, upstream.status, err, meta, startedAt, allowFailover); return; }
     await passthroughWithUsage(upstream, res, meta, allowFailover);
     return;
@@ -1638,42 +1910,68 @@ async function handleCompatibleIngress(provider, route, subPath, body, req, res,
     }
     const extraHeaders = {};
     if (req.headers["x-goog-api-client"]) extraHeaders["x-goog-api-client"] = String(req.headers["x-goog-api-client"]);
-    const geminiPayload = applyGatewayEffort(restoreGeminiRequestSignatures({...body}), target.protocol, action === "countTokens" ? null : reqMetaExtra.reasoningEffort, model);
+    const restoredGemini = normalizeNativeGeminiBody(restoreGeminiRequestSignatures({...body}));
+    const geminiPayload = applyGatewayEffort(restoredGemini, target.protocol, action === "countTokens" ? null : reqMetaExtra.reasoningEffort, model);
     delete geminiPayload.model;
-    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, `/models/${encodeURIComponent(model)}:${action}`, query), geminiPayload, extraHeaders, signal);
+    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, `/models/${encodeURIComponent(model)}:${action}`, query), geminiPayload, extraHeaders, signal, sessionVars);
+    if (!upstream.ok && action === "countTokens" && [404, 405, 501].includes(upstream.status)) {
+      upstream.body?.cancel?.().catch(() => {});
+      res.writeHead(200, {"Content-Type": "application/json; charset=utf-8"});
+      res.end(JSON.stringify({totalTokens: estimateRequestTokens(body)}));
+      return;
+    }
     if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, route, upstream.status, err, meta, startedAt, allowFailover); return; }
     // Native only: preserve relay routing suffixes in a bytes-compatible envelope.
     upstream = await protectGeminiResponse(upstream);
     await passthroughWithUsage(upstream, res, meta, allowFailover);
     return;
   }
-  if (action === "countTokens") { sendError(res, route, 501, "Exact Gemini token counting requires a Gemini upstream provider"); return; }
+  if (action === "countTokens") {
+    res.writeHead(200, {"Content-Type": "application/json; charset=utf-8"});
+    res.end(JSON.stringify({totalTokens: estimateRequestTokens(body)}));
+    return;
+  }
 
   let normalized;
+  const targetToolNameMap = new Map();
   try {
+    const normOpts = {
+      sessionId: reqMetaExtra.sessionId,
+      providerId: provider.id,
+      ...(target.protocol === "openai_responses" ? {toolNameMap: targetToolNameMap} : {}),
+    };
     normalized = route === "gemini"
-      ? geminiToResponsesRequest(body, model, {sessionId: reqMetaExtra.sessionId})
-      : chatToResponsesRequest(body, {sessionId: reqMetaExtra.sessionId});
+      ? geminiToResponsesRequest(body, model, normOpts)
+      : chatToResponsesRequest(body, normOpts);
   }
   catch (error) { sendError(res, route, 400, error.message); return; }
-  const writer = new CompatibleResponseWriter(res, model, route, stream);
   const withEffort = payload => applyGatewayEffort(payload, target.protocol, reqMetaExtra.reasoningEffort, model);
+  let targetNsMap = new Map();
   if (target.protocol === "openai_responses") {
-    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses", provider.queryParams), withEffort(normalized), {Accept: "text/event-stream"}, signal);
+    const respPayload = {...normalized};
+    delete respPayload.stop;
+    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses", provider.queryParams), withEffort(respPayload), {Accept: "text/event-stream"}, signal, sessionVars);
   } else if (target.protocol === "openai_chat") {
-    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/chat/completions", provider.queryParams), withEffort(responsesToChatRequest(normalized).req), {Accept: "text/event-stream"}, signal, {stripStreamOptions: true});
+    const built = responsesToChatRequest(normalized, {providerId: provider.id});
+    targetNsMap = built.namespaceMap;
+    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/chat/completions", provider.queryParams), withEffort(built.req), {Accept: "text/event-stream"}, signal, {...sessionVars, stripStreamOptions: true});
   } else if (target.protocol === "anthropic_messages") {
-    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/v1/messages", provider.queryParams), withEffort(responsesToAnthropicRequest(normalized).req), {"anthropic-version": "2023-06-01", Accept: "text/event-stream"}, signal, {isAnthropic: true, stripCacheControl: true});
+    const built = responsesToAnthropicRequest(normalized, {providerId: provider.id});
+    targetNsMap = built.namespaceMap;
+    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/v1/messages", provider.queryParams), withEffort(built.req), {"anthropic-version": "2023-06-01", Accept: "text/event-stream"}, signal, {...sessionVars, isAnthropic: true, stripCacheControl: true});
   } else {
-    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, `/models/${encodeURIComponent(model.replace(/^models\//, ""))}:streamGenerateContent`, {...provider.queryParams, alt: "sse"}), withEffort(responsesToGeminiRequest(normalized).req), {Accept: "text/event-stream"}, signal);
+    const built = responsesToGeminiRequest(normalized, {providerId: provider.id});
+    targetNsMap = built.namespaceMap;
+    upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, `/models/${encodeURIComponent(model.replace(/^models\//, ""))}:streamGenerateContent`, {...provider.queryParams, alt: "sse"}), withEffort(built.req), {Accept: "text/event-stream"}, signal, sessionVars);
   }
+  const writer = new CompatibleResponseWriter(res, model, route, stream, {namespaceMap: targetNsMap, toolNameMap: targetToolNameMap});
   if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, route, upstream.status, err, meta, startedAt, allowFailover); return; }
   const {wrapped, usage} = wrapUpstreamForUsage(upstream, startedAt);
   await runPipeWithUsage(meta, usage, startedAt, res, signal, async () => {
     if (target.protocol === "openai_responses") await pipeResponsesToCompatible(wrapped, writer);
-    else if (target.protocol === "openai_chat") await pipeChatToResponses(wrapped, res, model, new Map(), new Set(), writer);
-    else if (target.protocol === "anthropic_messages") await pipeAnthropicToResponses(wrapped, res, model, new Map(), new Set(), writer);
-    else await pipeGeminiToResponses(wrapped, res, model, new Map(), new Set(), writer);
+    else if (target.protocol === "openai_chat") await pipeChatToResponses(wrapped, res, model, targetNsMap, new Set(), writer, stream, {providerId: provider.id});
+    else if (target.protocol === "anthropic_messages") await pipeAnthropicToResponses(wrapped, res, model, targetNsMap, new Set(), writer, stream, {providerId: provider.id});
+    else await pipeGeminiToResponses(wrapped, res, model, targetNsMap, new Set(), writer, stream, {providerId: provider.id});
   });
 }
 
@@ -1784,15 +2082,42 @@ async function handleCompatibleResponsesCompact(provider, target, body, res, sig
   res.end(JSON.stringify(compactPayload));
 }
 
+function downgradeResponsesCustomTools(body) {
+  const {tools, namespaceMap, customSet} = extractResponsesTools(body.tools);
+  if (customSet.size === 0 && namespaceMap.size === 0) return null;
+  const flatTools = tools.map(t => ({type: "function", name: t.name, description: t.description, parameters: t.parameters}));
+  const input = Array.isArray(body.input) ? body.input.map(item => {
+    if (!item || typeof item !== "object") return item;
+    if (item.type === "custom_tool_call") {
+      return {
+        type: "function_call",
+        call_id: item.call_id,
+        name: item.namespace ? `${item.namespace}__${item.name}` : item.name,
+        arguments: JSON.stringify({input: item.input ?? ""}),
+      };
+    }
+    if (item.type === "custom_tool_call_output") {
+      return {type: "function_call_output", call_id: item.call_id, output: item.output};
+    }
+    if (item.type === "function_call" && item.namespace) {
+      return {...item, namespace: undefined, name: `${item.namespace}__${item.name}`};
+    }
+    return item;
+  }) : body.input;
+  return {req: {...body, tools: flatTools, input}, namespaceMap, customSet};
+}
+
 async function handleCodexIngress(provider, subPath, body, req, res, signal, reqMetaExtra = {}) {
+  const cleanSubPath = subPath.replace(/^\/v1(?=\/)/, "");
   const allowFailover = Boolean(reqMetaExtra.allowFailover);
   const startedAt = Date.now();
   const meta = {startedAt, agent: "codex", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
-  provider = {...provider, defaultStream: subPath === "/responses/compact" ? false : body.stream !== false};
-  const target = resolveNativeTarget(provider, "openai_responses");
-  if (subPath === "/responses/compact") {
+  provider = {...provider, defaultStream: cleanSubPath === "/responses/compact" ? false : body.stream !== false};
+  const target = resolveNativeTarget(provider, "openai_responses", body.model || "");
+  const sessionVars = {sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", subagentId: String(req.headers["x-openai-subagent"] || ""), model: body.model || ""};
+  if (cleanSubPath === "/responses/compact") {
     if (target.protocol === "openai_responses") {
-      const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses/compact", provider.queryParams), body, {}, signal);
+      const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses/compact", provider.queryParams), body, {}, signal, sessionVars);
       if (upstream.ok) {
         await passthroughWithUsage(upstream, res, meta, allowFailover);
         return;
@@ -1808,7 +2133,7 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
     await handleCompatibleResponsesCompact(provider, target, body, res, signal, meta, startedAt, allowFailover);
     return;
   }
-  if (subPath !== "/responses") { sendError(res, "openai", 404, "Unknown Codex endpoint"); return; }
+  if (cleanSubPath !== "/responses") { sendError(res, "openai", 404, "Unknown Codex endpoint"); return; }
 
   if (PLUGIN_PROTOCOL_RE.test(String(target.protocol || ""))) {
     const {translatorId, upstream: plugUp} = await runPluginProtocolUpstream(provider, target, body, "openai-responses", signal);
@@ -1835,9 +2160,11 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
   const wantStream = body.stream !== false;
   if (target.protocol === "openai_responses") {
     const extra = {Accept: wantStream ? "text/event-stream" : "application/json"};
-    // 透传 Codex 0.172 粘滞路由与会话亲和请求头（含 x-codex-turn-state / x-codex-window-id 等）
+    // 透传 Codex 0.174 粘滞路由与会话亲和请求头
     for (const h of [
       "session_id",
+      "session-id",
+      "thread-id",
       "openai-beta",
       "x-client-request-id",
       "x-codex-turn-state",
@@ -1845,39 +2172,58 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
       "x-codex-turn-metadata",
       "x-codex-installation-id",
       "x-codex-parent-thread-id",
+      "x-codex-root-turn-id",
       "x-codex-beta-features",
+      "x-codex-exclude",
+      "x-codex-exclude-stream-fields",
+      "x-codex-routing-hint",
       "x-openai-subagent",
       "x-openai-internal-codex-responses-lite",
     ]) {
       if (req.headers[h]) extra[h] = String(req.headers[h]);
     }
-    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses", provider.queryParams), {...body, stream: wantStream}, extra, signal);
-    if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, "openai", upstream.status, err, meta, startedAt, allowFailover); return; }
+    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses", provider.queryParams), {...body, stream: wantStream}, extra, signal, sessionVars);
+    if (!upstream.ok) {
+      const err = await readErrorText(upstream);
+      if (isCustomToolRefusal(upstream.status, err)) {
+        const downgraded = downgradeResponsesCustomTools({...body, stream: wantStream});
+        if (downgraded) {
+          const retryUp = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses", provider.queryParams), downgraded.req, extra, signal, sessionVars);
+          if (!retryUp.ok) { const err2 = await readErrorText(retryUp); failOrSend(res, "openai", retryUp.status, err2, meta, startedAt, allowFailover); return; }
+          const {wrapped, usage} = wrapUpstreamForUsage(retryUp, startedAt);
+          const writer = new ResponsesSseWriter(res, body.model, downgraded.namespaceMap, downgraded.customSet, wantStream);
+          await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeResponsesToCompatible(wrapped, writer));
+          return;
+        }
+      }
+      failOrSend(res, "openai", upstream.status, err, meta, startedAt, allowFailover);
+      return;
+    }
     await passthroughWithUsage(upstream, res, meta, allowFailover);
     return;
   }
   if (target.protocol === "openai_chat") {
-    const {req: chatReq, namespaceMap, customSet} = responsesToChatRequest(body);
-    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/chat/completions", provider.queryParams), chatReq, {Accept: "text/event-stream"}, signal, {stripStreamOptions: true});
+    const {req: chatReq, namespaceMap, customSet} = responsesToChatRequest(body, {providerId: provider.id});
+    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/chat/completions", provider.queryParams), chatReq, {Accept: "text/event-stream"}, signal, {...sessionVars, stripStreamOptions: true});
     if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, "openai", upstream.status, err, meta, startedAt, allowFailover); return; }
     const {wrapped, usage} = wrapUpstreamForUsage(upstream, startedAt);
-    await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeChatToResponses(wrapped, res, body.model, namespaceMap, customSet, undefined, wantStream));
+    await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeChatToResponses(wrapped, res, body.model, namespaceMap, customSet, undefined, wantStream, {providerId: provider.id}));
     return;
   }
   if (target.protocol === "anthropic_messages") {
-    const {req: antReq, namespaceMap, customSet} = responsesToAnthropicRequest(body);
-    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/v1/messages", provider.queryParams), antReq, {"anthropic-version": "2023-06-01", Accept: "text/event-stream"}, signal, {isAnthropic: true, stripCacheControl: true});
+    const {req: antReq, namespaceMap, customSet} = responsesToAnthropicRequest(body, {providerId: provider.id});
+    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/v1/messages", provider.queryParams), antReq, {"anthropic-version": "2023-06-01", Accept: "text/event-stream"}, signal, {...sessionVars, isAnthropic: true, stripCacheControl: true});
     if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, "openai", upstream.status, err, meta, startedAt, allowFailover); return; }
     const {wrapped, usage} = wrapUpstreamForUsage(upstream, startedAt);
-    await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeAnthropicToResponses(wrapped, res, body.model, namespaceMap, customSet, undefined, wantStream));
+    await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeAnthropicToResponses(wrapped, res, body.model, namespaceMap, customSet, undefined, wantStream, {providerId: provider.id}));
     return;
   }
-  const {req: gemReq, namespaceMap, customSet} = responsesToGeminiRequest(body);
+  const {req: gemReq, namespaceMap, customSet} = responsesToGeminiRequest(body, {providerId: provider.id});
   const modelName = String(body.model || "").replace(/^models\//, "");
-  const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, `/models/${encodeURIComponent(modelName)}:streamGenerateContent`, {alt: "sse", ...provider.queryParams}), gemReq, {Accept: "text/event-stream"}, signal);
+  const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, `/models/${encodeURIComponent(modelName)}:streamGenerateContent`, {alt: "sse", ...provider.queryParams}), gemReq, {Accept: "text/event-stream"}, signal, sessionVars);
   if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, "openai", upstream.status, err, meta, startedAt, allowFailover); return; }
   const {wrapped, usage} = wrapUpstreamForUsage(upstream, startedAt);
-  await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeGeminiToResponses(wrapped, res, body.model, namespaceMap, customSet, undefined, wantStream));
+  await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeGeminiToResponses(wrapped, res, body.model, namespaceMap, customSet, undefined, wantStream, {providerId: provider.id}));
 }
 
 async function handleClaudeIngress(provider, subPath, query, body, req, res, signal, reqMetaExtra = {}) {
@@ -1885,19 +2231,27 @@ async function handleClaudeIngress(provider, subPath, query, body, req, res, sig
   const startedAt = Date.now();
   const meta = {startedAt, agent: "claude", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   provider = {...provider, defaultStream: body.stream === true};
-  const target = resolveNativeTarget(provider, "anthropic_messages");
+  const target = resolveNativeTarget(provider, "anthropic_messages", body.model || "");
+  const sessionVars = {sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", model: body.model || ""};
   if (subPath === "/v1/messages/count_tokens" || subPath === "/messages/count_tokens") {
     if (target.protocol === "anthropic_messages") {
       const extra = {"anthropic-version": req.headers["anthropic-version"] || "2023-06-01"};
       if (req.headers["anthropic-beta"]) extra["anthropic-beta"] = req.headers["anthropic-beta"];
-      const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/v1/messages/count_tokens", provider.queryParams), body, extra, signal, {isAnthropic: true});
-      if (!upstream.ok) { sendError(res, "anthropic", upstream.status, await readErrorText(upstream)); return; }
-      const raw = await upstream.text();
-      res.writeHead(upstream.status, {"Content-Type": upstream.headers.get("content-type") || "application/json"});
-      res.end(raw);
-      return;
+      const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/v1/messages/count_tokens", provider.queryParams), body, extra, signal, {...sessionVars, isAnthropic: true});
+      if (upstream.ok) {
+        const raw = await upstream.text();
+        res.writeHead(upstream.status, {"Content-Type": upstream.headers.get("content-type") || "application/json"});
+        res.end(raw);
+        return;
+      }
+      if (![404, 405, 501].includes(upstream.status)) {
+        sendError(res, "anthropic", upstream.status, await readErrorText(upstream));
+        return;
+      }
+      upstream.body?.cancel?.().catch(() => {});
     }
-    sendError(res, "anthropic", 501, "Exact Anthropic token counting requires an Anthropic upstream provider");
+    res.writeHead(200, {"Content-Type": "application/json; charset=utf-8"});
+    res.end(JSON.stringify({input_tokens: estimateRequestTokens(body)}));
     return;
   }
   if (subPath !== "/v1/messages" && subPath !== "/messages") { sendError(res, "anthropic", 404, "Unknown Anthropic endpoint"); return; }
@@ -1942,38 +2296,42 @@ async function handleClaudeIngress(provider, subPath, query, body, req, res, sig
   }
 
   const wantStream = body.stream === true;
+  const withEffort = payload => applyGatewayEffort(payload, target.protocol, reqMetaExtra.reasoningEffort, body.model || "");
   if (target.protocol === "anthropic_messages") {
     const extra = {"anthropic-version": req.headers["anthropic-version"] || "2023-06-01", Accept: wantStream ? "text/event-stream" : "application/json"};
     if (req.headers["anthropic-beta"]) extra["anthropic-beta"] = req.headers["anthropic-beta"];
     const mergedQuery = {...provider.queryParams};
     for (const [k, v] of query.entries()) if (!(k in mergedQuery)) mergedQuery[k] = v;
-    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/v1/messages", mergedQuery), body, extra, signal, {isAnthropic: true});
+    const safeBody = withEffort(repairNativeAnthropicBody(body, {stripUnsignedThinking: true}));
+    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/v1/messages", mergedQuery), safeBody, extra, signal, {...sessionVars, isAnthropic: true, stripCacheControl: true});
     if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, "anthropic", upstream.status, err, meta, startedAt, allowFailover); return; }
     await passthroughWithUsage(upstream, res, meta, allowFailover);
     return;
   }
+  const seenToolIds = collectAnthropicSeenToolIds(body);
+  const toolNameMap = new Map();
   if (target.protocol === "openai_chat") {
-    const chatReq = anthropicToChatRequest(body);
-    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/chat/completions", provider.queryParams), chatReq, {Accept: "text/event-stream"}, signal, {stripStreamOptions: true});
+    const chatReq = withEffort(anthropicToChatRequest(body, {toolNameMap, providerId: provider.id}));
+    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/chat/completions", provider.queryParams), chatReq, {Accept: "text/event-stream"}, signal, {...sessionVars, stripStreamOptions: true});
     if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, "anthropic", upstream.status, err, meta, startedAt, allowFailover); return; }
     const {wrapped, usage} = wrapUpstreamForUsage(upstream, startedAt);
-    await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeChatToAnthropic(wrapped, res, body.model, wantStream));
+    await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeChatToAnthropic(wrapped, res, body.model, wantStream, {seenToolIds, toolNameMap, providerId: provider.id}));
     return;
   }
   if (target.protocol === "openai_responses") {
-    const respReq = anthropicToResponsesRequest(body, {sessionId: reqMetaExtra.sessionId});
-    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses", provider.queryParams), respReq, {Accept: "text/event-stream"}, signal);
+    const respReq = withEffort(anthropicToResponsesRequest(body, {sessionId: reqMetaExtra.sessionId, toolNameMap}));
+    const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, "/responses", provider.queryParams), respReq, {Accept: "text/event-stream"}, signal, sessionVars);
     if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, "anthropic", upstream.status, err, meta, startedAt, allowFailover); return; }
     const {wrapped, usage} = wrapUpstreamForUsage(upstream, startedAt);
-    await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeResponsesToAnthropic(wrapped, res, body.model, wantStream));
+    await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeResponsesToAnthropic(wrapped, res, body.model, wantStream, {seenToolIds, toolNameMap}));
     return;
   }
-  const gemReq = anthropicToGeminiRequest(body);
+  const gemReq = withEffort(anthropicToGeminiRequest(body, {providerId: provider.id, toolNameMap}));
   const modelName = String(body.model || "").replace(/^models\//, "");
-  const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, `/models/${encodeURIComponent(modelName)}:streamGenerateContent`, {alt: "sse", ...provider.queryParams}), gemReq, {Accept: "text/event-stream"}, signal);
+  const upstream = await fetchWithKeyPool(provider, joinUrl(target.baseUrl, `/models/${encodeURIComponent(modelName)}:streamGenerateContent`, {alt: "sse", ...provider.queryParams}), gemReq, {Accept: "text/event-stream"}, signal, sessionVars);
   if (!upstream.ok) { const err = await readErrorText(upstream); failOrSend(res, "anthropic", upstream.status, err, meta, startedAt, allowFailover); return; }
   const {wrapped, usage} = wrapUpstreamForUsage(upstream, startedAt);
-  await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeGeminiToAnthropic(wrapped, res, body.model, wantStream));
+  await runPipeWithUsage(meta, usage, startedAt, res, signal, () => pipeGeminiToAnthropic(wrapped, res, body.model, wantStream, {seenToolIds, toolNameMap, providerId: provider.id}));
 }
 
 async function handleHttp(req, res) {
@@ -1983,17 +2341,19 @@ async function handleHttp(req, res) {
     : /^\/(openai-responses|anthropic|openai-chat|gemini)\/([a-z0-9_-]+)(?:\/sid\/([^/]+))?(\/.*)?$/i.exec(url.pathname);
   const ingress = match?.[1] === "anthropic" ? "anthropic" : match?.[1] === "gemini" ? "gemini" : "openai";
   if (!tokenValid(req)) { sendError(res, ingress, 401, "Unauthorized local gateway request"); return; }
-  if (!match || (req.method !== "POST" && !["openai-chat", "gemini"].includes(match[1]))) { sendError(res, ingress, 404, "Not found"); return; }
+  if (!match || (req.method !== "POST" && req.method !== "GET" && match[1] !== "gemini")) { sendError(res, ingress, 404, "Not found"); return; }
   const route = match[1];
   let targetId = match[2];
   const urlSessionId = match[3] ? decodeURIComponent(match[3]) : (url.searchParams.get("solbraid_sid") || "");
   if (url.searchParams.has("solbraid_sid")) url.searchParams.delete("solbraid_sid");
-  const effortPath = /^\/effort\/(low|medium|high|xhigh|max)(\/.*)$/.exec(match[4] || "");
-  const reasoningEffort = route === "gemini" ? effortPath?.[1] : null;
+  const effortPath = /^\/effort\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,47})(\/.*)$/.exec(match[4] || "");
+  const reasoningEffort = (route === "gemini" || route === "anthropic") ? effortPath?.[1] : null;
   const subPath = reasoningEffort ? effortPath[2] : (match[4] || "");
   const headerThread = req.headers["thread-id"] || req.headers.thread_id;
   const nativeThread = isThreadId(headerThread) ? headerThread : null;
   let switchedModel;
+  let codexRouteServiceTier = null;
+  let codexRouteEffort = null;
   if (route === "openai-responses") {
     const {records, scopes} = await readCodexRoutes();
     const parent = req.headers["x-codex-parent-thread-id"];
@@ -2003,12 +2363,14 @@ async function handleHttp(req, res) {
       // 已打开的 CLI 可能仍使用旧地址和模型；只纠正这个线程发往旧服务商的请求。
       if (own && targetId && targetId !== own.providerId) switchedModel = own.model;
       targetId = binding.providerId;
+      if (typeof binding.serviceTier === "string" && binding.serviceTier.trim()) codexRouteServiceTier = binding.serviceTier.trim();
+      if (typeof binding.effort === "string" && binding.effort.trim()) codexRouteEffort = binding.effort.trim();
     }
     if (!targetId) { sendError(res, ingress, 409, "请为此 Codex 会话选择服务商"); return; }
   }
 
   if (req.method === "GET") {
-    const cleanPath = subPath.replace(/^\/(v1|v1beta)(?=\/)/, "");
+    const cleanPath = subPath.replace(/^\/(v1|v1beta|v1alpha)(?=\/)/, "");
     if (cleanPath === "/models") {
       const cands = resolveRouteCandidates(targetId, null, urlSessionId);
       if (!cands.length) { sendError(res, route, 404, "该服务商或路由组已删除或未同步"); return; }
@@ -2026,7 +2388,7 @@ async function handleHttp(req, res) {
       return;
     }
   } else if (req.method !== "POST") {
-    const cleanPath = subPath.replace(/^\/(v1|v1beta)(?=\/)/, "");
+    const cleanPath = subPath.replace(/^\/(v1|v1beta|v1alpha)(?=\/)/, "");
     if (!(route === "gemini" && ["PATCH", "DELETE"].includes(req.method) && /^\/cachedContents\/[^/]+$/.test(cleanPath))) {
       sendError(res, ingress, 405, "Method not allowed");
       return;
@@ -2037,10 +2399,10 @@ async function handleHttp(req, res) {
   if (req.method === "POST" || req.method === "PATCH") {
     try { body = await readJsonBody(req); } catch (e) { sendError(res, ingress, 400, e.message); return; }
   }
-  const geminiPathModel = route === "gemini" && /^\/(?:(?:v1|v1beta)\/)?models\/(.+):(?:generateContent|streamGenerateContent|countTokens)$/.exec(subPath)?.[1];
+  const geminiPathModel = route === "gemini" && /^\/(?:(?:v1|v1beta|v1alpha)\/)?models\/(.+):(?:generateContent|streamGenerateContent|countTokens)$/.exec(subPath)?.[1];
   const initialRequestedModel = switchedModel || body.model || (geminiPathModel ? decodeURIComponent(geminiPathModel) : "");
   const inferredSessionId = (route === "openai-responses" && nativeThread) || urlSessionId
-    || String(req.headers["x-solbraid-session-id"] || req.headers["session_id"] || "")
+    || String(req.headers["x-solbraid-session-id"] || req.headers["session_id"] || req.headers["session-id"] || "")
     || (typeof body?.prompt_cache_key === "string" ? body.prompt_cache_key : "");
   const candidates = resolveRouteCandidates(targetId, initialRequestedModel, inferredSessionId);
   if (!candidates.length) { sendError(res, ingress, 404, "该服务商或路由组已删除、已停用或未同步，请在服务商设置中检查"); return; }
@@ -2054,9 +2416,20 @@ async function handleHttp(req, res) {
       const allowFailover = ci + 1 < candidates.length;
       const requestedModel = picked.model || initialRequestedModel || "";
       const desiredProto = route === "openai-responses" ? "openai_responses" : route === "anthropic" ? "anthropic_messages" : route === "gemini" ? "google_gemini" : "openai_chat";
-      const targetProto = resolveNativeTarget(picked.provider, desiredProto).protocol;
+      const targetProto = resolveNativeTarget(picked.provider, desiredProto, requestedModel).protocol;
       const mappedModel = resolveMappedModel(picked.provider, requestedModel, targetProto);
-      const effectiveBody = (route !== "gemini" && mappedModel) ? {...body, model: mappedModel} : body;
+      let effectiveBody = (route !== "gemini" && mappedModel) ? {...body, model: mappedModel} : body;
+      if (route === "openai-responses" && (codexRouteServiceTier || codexRouteEffort)) {
+        effectiveBody = {...effectiveBody};
+        // Codex CLI 会剥离其内置枚举之外的速度档位（如 ultrafast 或用户自定义档位），在本地协议网关层强制回填以确保直达 OpenAI 上游。
+        if (codexRouteServiceTier && (targetProto === "openai_responses" || targetProto === "openai_chat" || PLUGIN_PROTOCOL_RE.test(String(targetProto || "")))) {
+          effectiveBody.service_tier = codexRouteServiceTier;
+        }
+        // 自定义服务商下，网关路由上的推理强度为权威值（允许绕过 Codex CLI 对非内置自定义强度档位的限制）。
+        if (codexRouteEffort) {
+          effectiveBody.reasoning = {...(effectiveBody.reasoning || {}), effort: codexRouteEffort};
+        }
+      }
       const reqMetaExtra = {
         allowFailover,
         reasoningEffort,
@@ -2151,23 +2524,24 @@ async function fetchModels(provider) {
     } else {
       url = joinUrl(base, "/models", provider.queryParams, !PLUGIN_PROTOCOL_RE.test(String(proto)));
     }
-    const entries = orderedKeyEntries(provider);
+    const entries = orderedKeyEntries(provider, proto);
     let resp = null;
     for (let i = 0; i < entries.length; i++) {
-      const {key} = entries[i];
+      const {key, meta: keyMeta} = entries[i];
       const preferredAuth = proto === "anthropic_messages" ? (learnedAnthropicAuth.get(provider.id) || provider.authMode) : provider.authMode;
       const headers = buildHeaders(provider, extra, key, preferredAuth);
       delete headers["Content-Type"];
-      resp = await safeFetch(url, {method: "GET", headers, signal: controller.signal});
+      const tOpts = transportOptsFor(provider, keyMeta);
+      resp = await unwrapBusinessErrorResponse(url, await safeFetch(url, {method: "GET", headers, signal: controller.signal, transportOpts: tOpts}));
       if (resp.ok) break;
       if (proto === "anthropic_messages" && provider.anthropicAuthFallback && (resp.status === 401 || resp.status === 403) && key && preferredAuth !== "none") {
         resp.body?.cancel?.().catch(() => {});
         const alt = preferredAuth === "x-api-key" ? "bearer" : "x-api-key";
         const h2 = buildHeaders(provider, extra, key, alt);
         delete h2["Content-Type"];
-        resp = await safeFetch(url, {method: "GET", headers: h2, signal: controller.signal});
+        resp = await unwrapBusinessErrorResponse(url, await safeFetch(url, {method: "GET", headers: h2, signal: controller.signal, transportOpts: tOpts}));
         if (resp.ok) {
-          learnedAnthropicAuth.set(provider.id, alt);
+          setLearnedAnthropicAuth(provider.id, alt);
           break;
         }
       }
@@ -2175,7 +2549,11 @@ async function fetchModels(provider) {
         resp.body?.cancel?.().catch(() => {});
       }
     }
-    if (!resp || !resp.ok) throw new Error(`HTTP ${resp?.status || 0}: ${resp ? await readErrorText(resp) : "无响应"}`);
+    if (!resp || !resp.ok) {
+      const err = new Error(`HTTP ${resp?.status || 0}: ${resp ? await readErrorText(resp) : "无响应"}`);
+      err.httpStatus = resp?.status || 0;
+      throw err;
+    }
     const data = await resp.json();
     if (proto === "google_gemini") {
       const list = (data.models ?? [])
@@ -2201,7 +2579,7 @@ async function pingProviderCompletion(provider, modelHint) {
     }
     if (!model) throw new Error("请先填写或获取至少 1 个模型 ID 再进行推理实测");
     const mapped = resolveMappedModel(provider, model);
-    const target = resolveNativeTarget(provider, provider.protocol);
+    const target = resolveNativeTarget(provider, provider.protocol, mapped);
     if (PLUGIN_PROTOCOL_RE.test(String(target.protocol || ""))) {
       const {translatorId, upstream: plugUp} = await runPluginProtocolUpstream(
         provider,
@@ -2321,7 +2699,7 @@ async function dispatch(method, params) {
     }
     server = http.createServer((req, res) => { handleHttp(req, res).catch(error => {
       if (res.headersSent) res.destroy();
-      else sendError(res, req.url?.startsWith("/anthropic/") ? "anthropic" : "openai", 502, error.message);
+      else sendError(res, req.url?.startsWith("/anthropic/") ? "anthropic" : req.url?.startsWith("/gemini/") ? "gemini" : "openai", 502, error.message);
     }); });
     // 禁用 Node 默认 5 分钟 requestTimeout 与 5 秒短 keepAliveTimeout，防止长流式思考被强断或回环复连竞态 EOF
     server.requestTimeout = 0;
@@ -2404,6 +2782,7 @@ async function dispatch(method, params) {
         coolingCount,
         maxCooldownSec,
         learnedAnthropicAuth: learnedAnthropicAuth.get(pid) || null,
+        learnedZhipuCoding: learnedZhipuCoding.has(pid),
       };
     }
     return {
@@ -2417,9 +2796,11 @@ async function dispatch(method, params) {
   if (method === "providers/detect") {
     const p = normalizeProvider(params.provider);
     p.baseUrl = validateUrl(params.provider.baseUrl, true);
+    const tOpts = transportOptsFor(p);
     return await detectProviderEndpoint(p, (candidate, url, init) => safeFetch(url, {
       ...init,
       headers: buildHeaders(candidate, candidate.protocol === "anthropic_messages" ? {"anthropic-version": "2023-06-01"} : {}),
+      transportOpts: tOpts,
     }));
   }
   if (method === "providers/listModels") {
@@ -2431,13 +2812,252 @@ async function dispatch(method, params) {
     const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
     if (!p) throw new Error("Provider not found");
     const started = Date.now();
-    const models = await fetchModels(p);
-    return {ok: true, latencyMs: Date.now() - started, modelCount: models.length, models, sampleModels: models.slice(0, 5)};
+    try {
+      const models = await fetchModels(p);
+      return {
+        ok: true,
+        latencyMs: Date.now() - started,
+        modelCount: models.length,
+        models,
+        sampleModels: models.slice(0, 5),
+        learnedAnthropicAuth: learnedAnthropicAuth.get(p.id) || null,
+      };
+    } catch (err) {
+      // Auto-suggest /v1 if bare URL returned 404
+      if (err?.httpStatus === 404) {
+        try {
+          const u = new URL(p.baseUrl);
+          if (!/\/v\d+(?:beta\d*)?\/?$/i.test(u.pathname)) {
+            const withV1 = p.baseUrl.replace(/\/+$/, "") + (p.protocol === "google_gemini" ? "/v1beta" : "/v1");
+            const altModels = await fetchModels({...p, baseUrl: withV1, chatUrl: ""});
+            return {
+              ok: true,
+              latencyMs: Date.now() - started,
+              modelCount: altModels.length,
+              models: altModels,
+              sampleModels: altModels.slice(0, 5),
+              suggestedBaseUrl: withV1,
+              autoFixNote: `原地址缺少版本路径，已自动探测到可用地址：${withV1}`,
+            };
+          }
+        } catch {}
+      }
+      // Auto-suggest paired China/Global region if 401
+      if (err?.httpStatus === 401 || err?.httpStatus === 403) {
+        const pair = pairedRegionAlternateUrl(p.baseUrl);
+        if (pair) {
+          try {
+            const altModels = await fetchModels({...p, baseUrl: pair.url, chatUrl: ""});
+            return {
+              ok: true,
+              latencyMs: Date.now() - started,
+              modelCount: altModels.length,
+              models: altModels,
+              sampleModels: altModels.slice(0, 5),
+              suggestedBaseUrl: pair.url,
+              autoFixNote: `当前密钥在${pair.fromRegion}返回 ${err.httpStatus}，在${pair.toRegion}（${pair.url}）验证通过！`,
+            };
+          } catch {}
+        }
+      }
+      throw err;
+    }
   }
   if (method === "providers/ping") {
     const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
     if (!p) throw new Error("Provider not found");
     return await pingProviderCompletion(p, params.model || null);
+  }
+  if (method === "providers/balance") {
+    const force = Boolean(params.force);
+    const makeFetcher = (prov) => {
+      const tOpts = transportOptsFor(prov);
+      return (u, init) => safeFetch(u, {...init, transportOpts: tOpts});
+    };
+    if (params.provider || params.providerId) {
+      const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
+      if (!p) throw new Error("Provider not found");
+      return await queryProviderBalance(p, makeFetcher(p), {force});
+    }
+    const results = {};
+    await Promise.all([...providers.values()].filter(p => p.enabled && p.balanceConfig?.mode !== "off").map(async p => {
+      try {
+        results[p.id] = await queryProviderBalance(p, makeFetcher(p), {force});
+      } catch (e) {
+        results[p.id] = {ok: false, error: e?.message || String(e)};
+      }
+    }));
+    return {ok: true, balances: results};
+  }
+  if (method === "providers/probeMatrix") {
+    const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
+    if (!p) throw new Error("Provider not found");
+    let targetModels = Array.isArray(params.models) && params.models.length > 0 ? params.models : p.models;
+    if (!targetModels || targetModels.length === 0) {
+      targetModels = await fetchModels(p).catch(() => []);
+    }
+    if (!targetModels.length) throw new Error("请先拉取或添加至少 1 个模型再执行协议矩阵探测");
+    const tOpts = transportOptsFor(p);
+    return await probeModelProtocolMatrix(p, async (cand, url, init) => {
+      const auth = cand.protocol === "anthropic_messages" ? (learnedAnthropicAuth.get(p.id) || cand.authMode) : cand.authMode;
+      const extra = cand.protocol === "anthropic_messages" ? {"anthropic-version": "2023-06-01"} : {};
+      const raw = await safeFetch(url, {...init, headers: buildHeaders(cand, extra, null, auth), transportOpts: tOpts});
+      return await unwrapBusinessErrorResponse(url, raw);
+    }, {models: targetModels});
+  }
+  if (method === "providers/probeKeyModels") {
+    const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
+    if (!p) throw new Error("Provider not found");
+    const keys = p.apiKeys || [];
+    if (keys.length < 2) throw new Error("需要至少 2 个 API Key 才能执行多 Key 模型子集探测");
+    const lists = await Promise.all(keys.map(async (k, idx) => {
+      const single = {...p, apiKey: k, apiKeys: [k], keyMeta: p.keyMeta?.[idx] ? [p.keyMeta[idx]] : []};
+      try {
+        const ms = await fetchModels(single);
+        return {index: idx, ok: true, models: ms};
+      } catch (e) {
+        return {index: idx, ok: false, models: [], error: e?.message || String(e)};
+      }
+    }));
+    const union = new Set();
+    for (const item of lists) for (const m of item.models) union.add(m);
+    // Only bind subset models when a key's list is strictly smaller than the union
+    const results = lists.map(item => ({
+      ...item,
+      isSubset: item.ok && item.models.length > 0 && item.models.length < union.size,
+      recommendedModels: (item.ok && item.models.length > 0 && item.models.length < union.size) ? item.models : [],
+    }));
+    return {ok: true, totalUnion: union.size, keys: results};
+  }
+  if (method === "providers/diagnose") {
+    const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
+    if (!p) throw new Error("Provider not found");
+    const checks = [];
+    const fixes = {};
+    const tOpts = transportOptsFor(p);
+    const t0 = Date.now();
+    // 1. Multi-protocol zero-cost detection
+    let detected = null;
+    try {
+      const rawDetectP = {...p, baseUrl: validateUrl(params.provider?.baseUrl || p.baseUrl, true)};
+      detected = await detectProviderEndpoint(rawDetectP, (cand, url, init) => safeFetch(url, {
+        ...init,
+        headers: buildHeaders(cand, cand.protocol === "anthropic_messages" ? {"anthropic-version": "2023-06-01"} : {}),
+        transportOpts: tOpts,
+      }), {timeoutMs: 12000, attemptTimeoutMs: 4000});
+      checks.push({
+        step: "protocols",
+        ok: true,
+        ms: detected.latencyMs,
+        title: `协议探测通过（${detected.supportedProtocols?.length || 1} 种协议）`,
+        detail: `可用协议：${(detected.supportedProtocols || [detected.protocol]).join(", ")}；主地址：${detected.baseUrl}`,
+      });
+      if (detected.discoveredEndpoints && Object.keys(detected.discoveredEndpoints).length > 1) {
+        fixes.discoveredEndpoints = detected.discoveredEndpoints;
+      }
+      if (detected.baseUrl && detected.baseUrl !== p.baseUrl) fixes.suggestedBaseUrl = detected.baseUrl;
+      if (detected.authMode && detected.authMode !== p.authMode) fixes.suggestedAuthMode = detected.authMode;
+    } catch (e) {
+      const msg = providerErrorMessage(e);
+      const isCertErr = /CERT_|UNABLE_TO_VERIFY|SELF_SIGNED|DEPTH_ZERO/i.test(msg);
+      checks.push({
+        step: "protocols",
+        ok: false,
+        ms: Date.now() - t0,
+        title: isCertErr ? "TLS 证书校验失败" : "自动协议探测未通过",
+        detail: isCertErr ? `${msg} — 若为内网/自签证书中转，可开启「允许自签证书 TLS」` : msg,
+      });
+      if (isCertErr) fixes.insecureTls = true;
+    }
+    // 2. Models list + /v1 or China<->Global region auto-check
+    let models = detected?.models || [];
+    const tModels = Date.now();
+    try {
+      const probeP = fixes.suggestedBaseUrl ? {...p, baseUrl: fixes.suggestedBaseUrl} : p;
+      models = await fetchModels(probeP);
+      checks.push({
+        step: "models",
+        ok: true,
+        ms: Date.now() - tModels,
+        title: `模型列表拉取成功（${models.length} 个）`,
+        detail: models.slice(0, 5).join(", ") || "服务商返回空模型列表，可手动填写模型 ID",
+      });
+      const learnedAuth = learnedAnthropicAuth.get(p.id);
+      if (learnedAuth && learnedAuth !== p.authMode && p.protocol === "anthropic_messages") {
+        fixes.learnedAnthropicAuth = learnedAuth;
+      }
+    } catch (e) {
+      let detail = providerErrorMessage(e);
+      if (e?.httpStatus === 401 || e?.httpStatus === 403) {
+        const pair = pairedRegionAlternateUrl(p.baseUrl);
+        if (pair) {
+          try {
+            const altModels = await fetchModels({...p, baseUrl: pair.url, chatUrl: ""});
+            models = altModels;
+            fixes.suggestedBaseUrl = pair.url;
+            detail = `当前${pair.fromRegion}鉴权失败，已自动验证${pair.toRegion}（${pair.url}）可用（${altModels.length} 个模型）`;
+          } catch {}
+        }
+      }
+      checks.push({
+        step: "models",
+        ok: Boolean(fixes.suggestedBaseUrl && models.length > 0),
+        ms: Date.now() - tModels,
+        title: fixes.suggestedBaseUrl && models.length > 0 ? "已自动发现可用区域地址" : "模型列表拉取失败",
+        detail,
+      });
+    }
+    // 3. Minimal inference Ping with cheapest model
+    const probeModel = params.model || pickCheapestProbeModel(models.length ? models : p.models, p.protocol);
+    if (probeModel) {
+      const tPing = Date.now();
+      try {
+        const pingTarget = fixes.suggestedBaseUrl ? {...p, baseUrl: fixes.suggestedBaseUrl} : p;
+        const res = await pingProviderCompletion(pingTarget, probeModel);
+        checks.push({
+          step: "ping",
+          ok: true,
+          ms: res.latencyMs,
+          title: `推理实测通过（${res.mappedModel}）`,
+          detail: `TTFT ${res.ttftMs}ms / 总 ${res.latencyMs}ms · 回复「${res.preview}」`,
+        });
+      } catch (e) {
+        const msg = providerErrorMessage(e);
+        checks.push({
+          step: "ping",
+          ok: false,
+          ms: Date.now() - tPing,
+          title: `推理实测失败（${probeModel}）`,
+          detail: msg,
+        });
+        if (/stream|sse|premature|eof|socket/i.test(msg)) fixes.suggestNonStream = true;
+      }
+    }
+    // 4. Auto balance check
+    let balance = null;
+    if (p.balanceConfig?.mode !== "off") {
+      try {
+        const balTarget = fixes.suggestedBaseUrl ? {...p, baseUrl: fixes.suggestedBaseUrl} : p;
+        balance = await queryProviderBalance(balTarget, (u, init) => safeFetch(u, {...init, transportOpts: tOpts}), {force: true});
+        if (balance?.ok) {
+          checks.push({
+            step: "balance",
+            ok: true,
+            ms: 0,
+            title: `余额读取成功（${balance.display}）`,
+            detail: `来源：${balance.source}`,
+          });
+        }
+      } catch {}
+    }
+    return {
+      ok: checks.some(c => c.ok),
+      checks,
+      fixes,
+      models,
+      balance,
+      totalMs: Date.now() - t0,
+    };
   }
   if (method === "providers/resetCooldowns") {
     const pid = params.providerId ? String(params.providerId) : "";
@@ -2445,7 +3065,14 @@ async function dispatch(method, params) {
     for (const k of [...keyCooldowns.keys()]) {
       if (!pid || k.startsWith(pid + ":")) { keyCooldowns.delete(k); cleared++; }
     }
-    if (pid) learnedAnthropicAuth.delete(pid); else learnedAnthropicAuth.clear();
+    if (pid) {
+      learnedAnthropicAuth.delete(pid);
+      learnedZhipuCoding.delete(pid);
+    } else {
+      learnedAnthropicAuth.clear();
+      learnedZhipuCoding.clear();
+    }
+    saveLearnedState();
     return {ok: true, cleared};
   }
   throw new Error("Unsupported gateway method: " + method);

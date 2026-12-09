@@ -133,6 +133,27 @@ fun GeneralSettingsScreen(
                     onCheckedChange = app.settings::setEnterToSend,
                 )
                 Hairline()
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("多环境与克隆切换方式", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                    Text(
+                        if (settings.workspaceUiMode == com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER) {
+                            "顶部下拉切换当前环境，列表仅显示所选环境的会话"
+                        } else {
+                            "列表顶部以胶囊快速筛选克隆与发行版，支持随时切换查看全部"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = G.inkMuted,
+                    )
+                    SegmentedPillBar(
+                        options = listOf(
+                            com.galiais.agent.engine.WORKSPACE_UI_MODE_PILLS to "筛选胶囊",
+                            com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER to "全局切换器",
+                        ),
+                        selected = settings.workspaceUiMode,
+                        onSelect = app.settings::setWorkspaceUiMode,
+                    )
+                }
+                Hairline()
                 SettingsToggleRow(
                     title = "保留未发送草稿",
                     subtitle = "切换会话或重启后恢复未发送内容",

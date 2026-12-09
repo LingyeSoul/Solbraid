@@ -64,16 +64,21 @@ import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ExperimentalFeatureItem
 import com.galiais.agent.engine.McpServerSummary
 import com.galiais.agent.engine.ModelOption
+import com.galiais.agent.engine.ParsedProviderDraft
 import com.galiais.agent.engine.ProviderAuthMode
+import com.galiais.agent.engine.ProviderBalanceSnapshot
 import com.galiais.agent.engine.ProviderHealthSnapshot
 import com.galiais.agent.engine.RateLimitSummary
 import com.galiais.agent.engine.RoutingGroup
 import com.galiais.agent.engine.RoutingTarget
 import com.galiais.agent.engine.SkillSummary
 import com.galiais.agent.engine.WEB_SEARCH_APIS
+import com.galiais.agent.engine.buildProviderShareUri
 import com.galiais.agent.engine.exportProvidersBundleJson
 import com.galiais.agent.engine.newProviderId
+import com.galiais.agent.engine.parsePastedProvider
 import com.galiais.agent.engine.parseProvidersBundleJson
+import com.galiais.agent.engine.cleanStr
 import com.galiais.agent.engine.str
 import com.galiais.agent.engine.reasoningEfforts
 import com.galiais.agent.engine.selectedModel
@@ -84,8 +89,11 @@ internal data class ProviderTestResult(val ok: Boolean, val latencyMs: Int?, val
 
 private val claudeAliases = listOf(
     ModelOption("sonnet", "Sonnet（别名）"),
+    ModelOption("sonnet[1m]", "Sonnet 1M（别名）"),
     ModelOption("opus", "Opus（别名）"),
+    ModelOption("opus[1m]", "Opus 1M（别名）"),
     ModelOption("haiku", "Haiku（别名）"),
+    ModelOption("fable", "Fable（别名）"),
 )
 
 /** 服务商中心（支持多协议端点、密钥池故障转移与跨服务商路由组）。 */
@@ -103,6 +111,7 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     var activeTab by rememberSaveable { mutableStateOf("providers") } // "providers" | "groups"
     var editingProvider by remember { mutableStateOf<CustomProvider?>(null) }
     var addingProvider by remember { mutableStateOf(false) }
+    var pendingImportDraft by remember { mutableStateOf<ParsedProviderDraft?>(null) }
     var deletingProvider by remember { mutableStateOf<CustomProvider?>(null) }
     var editingGroup by remember { mutableStateOf<RoutingGroup?>(null) }
     var addingGroup by remember { mutableStateOf(false) }
@@ -114,7 +123,18 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     val testStatus = remember { mutableStateMapOf<String, ProviderTestResult>() }
     val busyActions = remember { mutableStateMapOf<String, String>() }
     val healthMap = remember { mutableStateMapOf<String, ProviderHealthSnapshot>() }
+    val balanceMap = remember { mutableStateMapOf<String, ProviderBalanceSnapshot>() }
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    val incomingDeepLinkDraft by app.conversations.pendingProviderImport.collectAsState()
+
+    LaunchedEffect(incomingDeepLinkDraft) {
+        val draft = incomingDeepLinkDraft ?: return@LaunchedEffect
+        app.conversations.consumePendingProviderImport(draft)
+        activeTab = "providers"
+        editingProvider = null
+        pendingImportDraft = draft
+        addingProvider = true
+    }
 
     fun refreshHealth() {
         if (!runtime.ready) {
@@ -131,10 +151,14 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     LaunchedEffect(runtime.ready, settings.providers, settings.routingGroups) {
         if (!runtime.ready) {
             healthMap.clear()
+            balanceMap.clear()
         } else {
             val latest = runCatching { app.conversations.fetchProviderHealth() }.getOrDefault(emptyMap())
             healthMap.clear()
             healthMap.putAll(latest)
+            val bals = runCatching { app.conversations.fetchAllProviderBalances(force = false) }.getOrDefault(emptyMap())
+            balanceMap.clear()
+            balanceMap.putAll(bals)
         }
     }
 
@@ -342,10 +366,32 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         busyAction = busyAction,
                         status = testStatus[provider.id],
                         health = healthMap[provider.id],
+                        balance = balanceMap[provider.id],
                         onEdit = { editingProvider = provider },
                         onToggleEnabled = { on -> app.conversations.saveProvider(provider.copy(enabled = on), null) },
                         onFetchModels = ::runFetchModels,
                         onPing = ::runPingProvider,
+                        onRefreshBalance = {
+                            if (!runtime.ready || busyAction != null) return@CustomProviderListCard
+                            busyActions[provider.id] = "balance"
+                            scope.launch {
+                                runCatching { app.conversations.fetchProviderBalance(provider, force = true) }
+                                    .onSuccess { bal ->
+                                        balanceMap[provider.id] = bal
+                                        if (bal.ok) app.conversations.notify("「${provider.name}」余额：${bal.display}")
+                                        else app.conversations.notify(bal.error.ifBlank { "未识别到余额接口" })
+                                    }
+                                    .onFailure { app.conversations.notify("余额查询失败：${it.message}") }
+                                busyActions.remove(provider.id)
+                            }
+                        },
+                        onCopyShareLink = {
+                            val link = buildProviderShareUri(provider)
+                            scope.launch {
+                                clipboard.setClipEntry(ClipData.newPlainText("solbraid-provider-link", link).toClipEntry())
+                                app.conversations.notify("已复制安全分享链接（不含 API Key）")
+                            }
+                        },
                         onMoveUp = { app.conversations.moveProvider(provider.id, -1) },
                         onMoveDown = { app.conversations.moveProvider(provider.id, +1) },
                         onDuplicate = {
@@ -381,8 +427,13 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     }
 
     if (addingProvider || editingProvider != null) {
-        ProviderEditorDialog(app, editingProvider, onDismiss = { addingProvider = false; editingProvider = null }) { saved ->
-            addingProvider = false; editingProvider = null
+        ProviderEditorDialog(
+            app = app,
+            initial = editingProvider,
+            importedDraft = if (editingProvider == null) pendingImportDraft else null,
+            onDismiss = { addingProvider = false; editingProvider = null; pendingImportDraft = null },
+        ) { saved ->
+            addingProvider = false; editingProvider = null; pendingImportDraft = null
             app.conversations.notify("已保存服务商「${saved.name}」")
         }
     }
@@ -417,30 +468,49 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
 
     if (showImportDialog) {
         GaliaisAlertDialog(
-            title = "导入服务商 JSON",
+            title = "智能导入服务商",
             onDismissRequest = { showImportDialog = false },
-            confirmText = "导入",
+            confirmText = "识别并导入",
             confirmEnabled = importJsonText.isNotBlank(),
             onConfirm = {
-                runCatching {
-                    val (providers, groups) = parseProvidersBundleJson(importJsonText)
+                val bundleAttempt = runCatching { parseProvidersBundleJson(importJsonText) }
+                if (bundleAttempt.isSuccess) {
+                    val (providers, groups) = bundleAttempt.getOrThrow()
+                    if (providers.size == 1 && groups.isEmpty() && !importJsonText.trim().startsWith("[") && !importJsonText.contains("\"providers\"")) {
+                        val draft = parsePastedProvider(importJsonText)
+                        if (draft != null) {
+                            showImportDialog = false
+                            importJsonText = ""
+                            pendingImportDraft = draft
+                            editingProvider = null
+                            addingProvider = true
+                            return@GaliaisAlertDialog
+                        }
+                    }
                     providers.forEach { p -> app.conversations.saveProvider(p, null) }
                     groups.forEach { g -> app.conversations.saveRoutingGroup(g) }
-                    providers.size to groups.size
-                }
-                    .onSuccess { (pCount, gCount) ->
+                    showImportDialog = false
+                    importJsonText = ""
+                    app.conversations.notify("已导入 ${providers.size} 个服务商" + if (groups.isNotEmpty()) "与 ${groups.size} 个路由组" else "")
+                } else {
+                    val smartDraft = parsePastedProvider(importJsonText)
+                    if (smartDraft != null) {
                         showImportDialog = false
                         importJsonText = ""
-                        app.conversations.notify("已导入 $pCount 个服务商" + if (gCount > 0) "与 $gCount 个路由组" else "")
+                        pendingImportDraft = smartDraft
+                        editingProvider = null
+                        addingProvider = true
+                    } else {
+                        importError = "未能识别有效配置：支持 JSON 导出包、cURL、.env、Claude settings、OpenCode、solbraid:// 链接或“地址+Key”"
                     }
-                    .onFailure { importError = "导入失败：${it.message}" }
+                }
             },
         ) {
-            Text("粘贴由「导出」生成的 JSON（或单条服务商配置）。导入后请在对应服务商中补充 API Key。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+            Text("支持直接粘贴 Solbraid 导出 JSON、cURL 命令、.env / export、Claude settings.json、opencode.json、solbraid:// 分享链接或普通“地址 + API Key”。单条配置将打开编辑确认页。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
             GaliaisTextField(
                 value = importJsonText,
                 onValueChange = { importJsonText = it; importError = null },
-                label = { Text("服务商 JSON") },
+                label = { Text("粘贴任意服务商配置 / 链接 / cURL") },
                 shape = D.fieldShape,
                 colors = galiaisTextFieldColors(),
                 textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
@@ -704,7 +774,9 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
     var codexKey by remember { mutableStateOf("") }
 
     fun report(action: String, block: suspend () -> Unit) = scope.launch {
-        try { block() } catch (e: Exception) { app.conversations.notify("$action：${e.message}") }
+        try { block() }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (e: Exception) { app.conversations.notify("$action：${e.message}") }
     }
 
     LaunchedEffect(runtime.ready, accountVersion) {
@@ -716,13 +788,14 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
         account = try {
             val result = app.conversations.codex.account()
             val value = result.optJSONObject("account")
-            when (value?.optString("type")) {
+            when (value?.cleanStr("type")) {
                 null -> if (result.optBoolean("requiresOpenaiAuth")) "未登录" else "无需登录"
                 "apiKey" -> "已使用 API Key 登录"
-                "chatgpt" -> "ChatGPT 账号 ${value.str("email") ?: ""}"
-                else -> value.optString("type")
+                "chatgpt" -> "ChatGPT 账号" + (value.cleanStr("email")?.let { " · $it" } ?: "")
+                else -> value.cleanStr("type") ?: "已登录"
             }
-        } catch (e: Exception) { "读取失败：${e.message}" }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (e: Exception) { "读取失败：${e.message}" }
         accountSessions = try { app.conversations.codex.accountSessions() } catch (_: Exception) { emptyList() }
         mcpServers = try { app.conversations.codex.mcpServers() } catch (_: Exception) { emptyList() }
         skills = try { app.conversations.codex.skills(settings.defaultCwd) } catch (_: Exception) { emptyList() }
@@ -757,7 +830,12 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
         CrispCard { CliUpdateControls(app, "codex") }
         AgentConfigurationEntry(app, "codex")
         ProviderModelEffortsCard(app, "codex")
-        AgentMultiAccountPoolCard(app = app, agentId = "codex")
+        AgentMultiAccountPoolCard(
+            app = app,
+            agentId = "codex",
+            refreshTrigger = accountVersion,
+            onAccountChanged = { app.conversations.codex.notifyAccountChanged() },
+        )
         SectionLabel("模型与接入方式")
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -964,19 +1042,78 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                     }
                 }
                 val efforts = codexModelOption?.reasoningEfforts().orEmpty()
-                if (efforts.isNotEmpty()) {
+                var showCodexCustomEffort by remember { mutableStateOf(false) }
+                var showCodexCustomTier by remember { mutableStateOf(false) }
+                if (efforts.isNotEmpty() || settings.codexEffort != null) {
                     Hairline()
-                    AgentOptionChips("默认推理强度", listOf(null to "默认") + efforts.map { it to effortLabel(it) },
-                        settings.codexEffort, app.settings::setCodexEffort)
+                    AgentOptionChips(
+                        title = "默认推理强度",
+                        options = listOf(null to "默认") + efforts.map { it to effortLabel(it) },
+                        selected = settings.codexEffort,
+                        enabled = true,
+                        onManageCustom = if (codexProvider != null) ({ showCodexCustomEffort = true }) else null,
+                        onSelect = app.settings::setCodexEffort,
+                    )
                 }
-                if (codexModelOption?.serviceTiers?.isNotEmpty() == true) {
-                    AgentOptionChips("默认服务档位", listOf(null to "默认") + codexModelOption.serviceTiers.map { it.id to it.name },
-                        settings.codexServiceTier, app.settings::setCodexServiceTier)
+                val codexTiers = if (codexProvider != null) {
+                    codexModelOption?.serviceTiers.orEmpty()
+                } else {
+                    com.galiais.agent.engine.mergeServiceTiers(
+                        codexModelOption?.serviceTiers.orEmpty(),
+                        emptyList(),
+                        includeBuiltinDefaults = true,
+                    )
+                }
+                if (codexTiers.isNotEmpty() || settings.codexServiceTier != null) {
+                    AgentOptionChips(
+                        title = "默认速度档位",
+                        options = listOf(null to "默认") + codexTiers.map { it.id to serviceTierLabel(it.id, it.name) },
+                        selected = settings.codexServiceTier,
+                        enabled = true,
+                        onManageCustom = if (codexProvider != null) ({ showCodexCustomTier = true }) else null,
+                        onSelect = app.settings::setCodexServiceTier,
+                    )
+                }
+                if (showCodexCustomEffort) {
+                    CustomModelOptionDialog(
+                        title = "自定义推理强度",
+                        placeholder = "例如：deep、turbo、xhigh",
+                        hint = "添加后全局可用，点击已添加标签可删除。",
+                        customItems = settings.customReasoningEfforts,
+                        onAdd = { raw ->
+                            val added = app.settings.addCustomReasoningEffort(raw)
+                            app.settings.setCodexEffort(added)
+                            app.conversations.notify("已添加默认推理强度：$added")
+                        },
+                        onDelete = { value ->
+                            app.conversations.removeCustomReasoningEffort(value)
+                            app.conversations.notify("已删除自定义推理强度：$value")
+                        },
+                        onDismiss = { showCodexCustomEffort = false },
+                    )
+                }
+                if (showCodexCustomTier) {
+                    CustomModelOptionDialog(
+                        title = "自定义速度档位",
+                        placeholder = "例如：ultrafast、turbo、batch",
+                        hint = "已内置 Fast、Ultrafast、Flex；可继续添加服务商支持的速度档位，点击已添加标签可删除。",
+                        customItems = settings.customServiceTiers,
+                        onAdd = { raw ->
+                            val added = app.settings.addCustomServiceTier(raw)
+                            app.settings.setCodexServiceTier(added)
+                            app.conversations.notify("已添加默认速度档位：${serviceTierLabel(added)}")
+                        },
+                        onDelete = { value ->
+                            app.conversations.removeCustomServiceTier(value)
+                            app.conversations.notify("已删除自定义速度档位：$value")
+                        },
+                        onDismiss = { showCodexCustomTier = false },
+                    )
                 }
                 AgentOptionChips("默认工作模式", listOf("default" to "执行", "plan" to "计划"), settings.codexCollaborationMode) {
                     if (it != null) app.settings.setCodexCollaborationMode(it)
                 }
-                AgentOptionChips("网页搜索", listOf(null to "默认", "disabled" to "关闭", "cached" to "缓存", "live" to "实时"),
+                AgentOptionChips("网页搜索", listOf(null to "默认", "disabled" to "关闭", "cached" to "缓存", "indexed" to "索引", "live" to "实时"),
                     settings.codexWebSearch, app.settings::setCodexWebSearch)
             }
         }
@@ -986,6 +1123,7 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val activePosture = when {
                     settings.approvalPolicy == "never" -> "never"
+                    settings.approvalsReviewer == "guardian_subagent" -> "guardian_subagent"
                     settings.approvalsReviewer == "auto_review" -> "auto_review"
                     settings.approvalPolicy == "untrusted" -> "untrusted"
                     else -> "on-request"
@@ -1001,6 +1139,10 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                 RadioChoiceRow("AI 自动审校", activePosture == "auto_review") {
                     app.settings.setApprovalPolicy("on-request")
                     app.settings.setApprovalsReviewer("auto_review")
+                }
+                RadioChoiceRow("Guardian 子代理审校", activePosture == "guardian_subagent") {
+                    app.settings.setApprovalPolicy("on-request")
+                    app.settings.setApprovalsReviewer("guardian_subagent")
                 }
                 RadioChoiceRow("完全访问（跳过确认，慎用）", activePosture == "never") {
                     app.settings.setApprovalPolicy("never")
@@ -1091,7 +1233,7 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                     if (skills.isEmpty()) {
                         Text("当前工作区未发现 Codex 技能。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                     } else {
-                        skills.take(15).forEach { sk ->
+                        ScrollableItems(skills) { sk ->
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(sk.name, fontFamily = Mono, fontSize = 12.sp, color = if (sk.enabled) G.ink else G.inkSubtle, fontWeight = FontWeight.Medium)
@@ -1124,7 +1266,7 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                     if (nativePlugins.isEmpty()) {
                         Text("暂无可用的 Codex 原生插件。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                     } else {
-                        nativePlugins.take(15).forEach { pl ->
+                        ScrollableItems(nativePlugins) { pl ->
                             val busy = pluginActionBusy == pl.id
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1168,7 +1310,7 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                     if (nativeHooks.isEmpty()) {
                         Text("暂无 Codex 钩子，可在「资源库 → 钩子」添加。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                     } else {
-                        nativeHooks.take(15).forEach { hk ->
+                        ScrollableItems(nativeHooks) { hk ->
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(hk.name, fontFamily = Mono, fontSize = 12.sp, color = if (hk.enabled) G.ink else G.inkSubtle, fontWeight = FontWeight.Medium)
@@ -1240,7 +1382,9 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
     var addingProject by remember { mutableStateOf(false) }
 
     fun report(action: String, block: suspend () -> Unit) = scope.launch {
-        try { block() } catch (e: Exception) { app.conversations.notify("$action：${e.message}") }
+        try { block() }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (e: Exception) { app.conversations.notify("$action：${e.message}") }
     }
 
     LaunchedEffect(runtime.ready, refreshTick, authCompletedVersion, claudeAuthState?.done) {
@@ -1298,8 +1442,8 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                         !runtime.ready -> "运行环境未就绪"
                         claudeAuthStatus?.loggedIn == true -> buildString {
                             append("Claude.ai 已登录")
-                            claudeAuthStatus?.email?.let { append(" · $it") }
-                            claudeAuthStatus?.subscriptionType?.let { append(" ($it)") }
+                            claudeAuthStatus?.email?.takeIf { it.isNotBlank() && !it.equals("null", true) }?.let { append(" · $it") }
+                            claudeAuthStatus?.subscriptionType?.takeIf { it.isNotBlank() && !it.equals("null", true) }?.let { append(" · $it") }
                         }
                         settings.hasClaudeOauthToken -> "已保存长效 OAuth Token"
                         settings.hasClaudeKey -> "已保存 Anthropic API Key"
@@ -1490,10 +1634,35 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                     }
                 }
                 val efforts = claudeModelOption?.reasoningEfforts().orEmpty()
-                if (efforts.isNotEmpty()) {
+                var showClaudeCustomEffort by remember { mutableStateOf(false) }
+                if (efforts.isNotEmpty() || settings.claudeEffort != null) {
                     Hairline()
-                    AgentOptionChips("默认推理强度", listOf(null to "默认") + efforts.map { it to effortLabel(it) },
-                        settings.claudeEffort, app.settings::setClaudeEffort)
+                    AgentOptionChips(
+                        title = "默认推理强度",
+                        options = listOf(null to "默认") + efforts.map { it to effortLabel(it) },
+                        selected = settings.claudeEffort,
+                        enabled = true,
+                        onManageCustom = if (claudeProvider != null) ({ showClaudeCustomEffort = true }) else null,
+                        onSelect = app.settings::setClaudeEffort,
+                    )
+                }
+                if (showClaudeCustomEffort) {
+                    CustomModelOptionDialog(
+                        title = "自定义推理强度",
+                        placeholder = "例如：deep、turbo、xhigh",
+                        hint = "添加后全局可用，点击已添加标签可删除。",
+                        customItems = settings.customReasoningEfforts,
+                        onAdd = { raw ->
+                            val added = app.settings.addCustomReasoningEffort(raw)
+                            app.settings.setClaudeEffort(added)
+                            app.conversations.notify("已添加默认推理强度：$added")
+                        },
+                        onDelete = { value ->
+                            app.conversations.removeCustomReasoningEffort(value)
+                            app.conversations.notify("已删除自定义推理强度：$value")
+                        },
+                        onDismiss = { showClaudeCustomEffort = false },
+                    )
                 }
                 if (claudeModelOption?.supportsFastMode == true) {
                     AgentOptionChips("默认快速模式", listOf(null to "默认", "true" to "开启", "false" to "关闭"), settings.claudeFastMode?.toString()) {
@@ -1504,10 +1673,22 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                     settings.claudeWebSearch, app.settings::setClaudeWebSearch)
                 Hairline()
                 AgentOptionChips(
+                    title = "思维链展示",
+                    options = listOf("auto" to "默认", "summarized" to "显示", "omitted" to "隐藏"),
+                    selected = settings.claudeThinkingDisplay,
+                    onSelect = { if (it != null) app.settings.setClaudeThinkingDisplay(it) },
+                )
+                AgentOptionChips(
                     title = "Prompt 缓存窗口",
                     options = listOf(null to "默认", "5m" to "5 分钟", "1h" to "1 小时"),
                     selected = settings.claudePromptCacheTtl,
                     onSelect = app.settings::setClaudePromptCacheTtl,
+                )
+                SettingsToggleRow(
+                    title = "预计算上下文压缩",
+                    subtitle = "在后台提前准备压缩摘要以缩短等待耗时",
+                    checked = settings.claudePrecomputeCompaction,
+                    onCheckedChange = app.settings::setClaudePrecomputeCompaction,
                 )
                 SettingsToggleRow(
                     title = "Git 提交附加署名",
@@ -1515,6 +1696,38 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                     checked = settings.claudeCommitAttribution,
                     onCheckedChange = { app.settings.setClaudeCommitAttribution(it) },
                 )
+                var fallbackDraft by remember(settings.claudeFallbackModel) { mutableStateOf(settings.claudeFallbackModel.orEmpty()) }
+                var budgetDraft by remember(settings.claudeMaxBudgetUsd) { mutableStateOf(settings.claudeMaxBudgetUsd?.toString().orEmpty()) }
+                Collapsible("容灾模型与预算上限", initiallyOpen = !settings.claudeFallbackModel.isNullOrBlank() || settings.claudeMaxBudgetUsd != null) {
+                    Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GaliaisTextField(
+                            value = fallbackDraft,
+                            onValueChange = { fallbackDraft = it.trim() },
+                            label = { Text("回退模型 ID（选填，如 sonnet）") },
+                            singleLine = true,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        GaliaisTextField(
+                            value = budgetDraft,
+                            onValueChange = { budgetDraft = it.trim() },
+                            label = { Text("单会话费用上限 USD（选填，如 5.0）") },
+                            singleLine = true,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        SecondaryPillButton("保存回退与预算", onClick = {
+                            val parsedBudget = budgetDraft.toDoubleOrNull()?.takeIf { it > 0.0 }
+                            app.settings.setClaudeFallbackModel(fallbackDraft.ifBlank { null })
+                            app.settings.setClaudeMaxBudgetUsd(parsedBudget)
+                            app.conversations.notify("已保存回退模型与预算设置")
+                        })
+                    }
+                }
             }
         }
 
@@ -1598,6 +1811,7 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                 RadioChoiceRow("默认询问（高风险操作确认）", settings.claudePermissionMode == "default") { app.settings.setClaudePermissionMode("default") }
                 RadioChoiceRow("自动允许编辑（放行文件修改）", settings.claudePermissionMode == "acceptEdits") { app.settings.setClaudePermissionMode("acceptEdits") }
                 RadioChoiceRow("计划模式（先规划再执行）", settings.claudePermissionMode == "plan") { app.settings.setClaudePermissionMode("plan") }
+                RadioChoiceRow("仅自动放行（未预授权则自动拒绝）", settings.claudePermissionMode == "dontAsk") { app.settings.setClaudePermissionMode("dontAsk") }
                 if (claudeModelOption?.supportsAutoMode == true) {
                     RadioChoiceRow("AI 自动审校", settings.claudePermissionMode == "auto") { app.settings.setClaudePermissionMode("auto") }
                 }
@@ -1618,7 +1832,9 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                         Text("暂无活动 MCP 服务，打开会话后查看。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                     } else {
                         claudeMcpServers.forEach { s ->
-                            var mcpPermOverride by remember(s.name) { mutableStateOf<String?>(null) }
+                            var mcpPermOverride by remember(s.name, refreshTick) {
+                                mutableStateOf(app.conversations.claude.mcpPermissionOverride(s.name))
+                            }
                             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {

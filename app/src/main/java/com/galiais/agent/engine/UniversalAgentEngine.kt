@@ -304,15 +304,20 @@ class AgentHubController(val repo: ConversationRepository) {
             val id = s.str("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val known = AgentCatalog.find(agentId)
             val label = known?.name ?: s.str("driverName")?.takeIf { it.isNotBlank() } ?: activeDriverNames[agentId] ?: agentId
+            val engineKind = EngineKind(agentId, label)
             val delegatedHint = s.has("allowDelegation") && !s.optBoolean("allowDelegation", true)
+            val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
+            val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
+            val resolvedParentKind = explicitParentKind ?: if (delegatedHint) ConversationParentKind.DELEGATION else null
             ConversationSummary(
-                key = ConversationKey(EngineKind(agentId, label), id),
+                key = ConversationKey(engineKind, id),
                 title = s.str("title") ?: "新会话",
                 preview = s.optString("preview"),
                 cwd = s.str("cwd") ?: DEFAULT_WORKSPACE,
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
                 running = s.optBoolean("running"),
-                parentKind = if (delegatedHint) ConversationParentKind.DELEGATION else null,
+                parent = parentId?.let { ConversationKey(engineKind, it) },
+                parentKind = resolvedParentKind,
             )
         }
         return SessionList(sessions, res.optInt("unreadableCount"))
@@ -520,11 +525,11 @@ class AgentHubController(val repo: ConversationRepository) {
         return CliAuthStatus(
             agentId = agentId,
             loggedIn = res.optBoolean("loggedIn", false),
-            authMethod = res.optString("authMethod", "none"),
-            email = res.str("email"),
-            subscriptionType = res.str("subscriptionType"),
-            orgName = res.str("orgName"),
-            raw = res.optString("raw", ""),
+            authMethod = res.cleanStr("authMethod") ?: "none",
+            email = res.cleanStr("email"),
+            subscriptionType = res.cleanStr("subscriptionType"),
+            orgName = res.cleanStr("orgName"),
+            raw = res.cleanStr("raw").orEmpty(),
         )
     }
 
@@ -532,6 +537,8 @@ class AgentHubController(val repo: ConversationRepository) {
         check(runtime.hubAvailable) { "运行环境未就绪" }
         runtime.hubRequest("agents/authLogout", jsonOf("agentId" to agentId), 20_000)
         authStatesFlow.value = authStatesFlow.value - agentId
+        reloadAccountChannelIfNeeded(agentId)
+        accountSwitchVersionFlow.value += 1L
     }
 
     fun dismissAuthState(agentId: String) {
@@ -770,7 +777,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 efforts = m.arr("efforts").strings(),
             )
         }
-        val models = if (key.engine.id == "antigravity" && session.str("providerId") == null) canonicalizeAgyModels(rawModels) else rawModels
+        val models = if (key.engine.isAntigravityFamily && session.str("providerId") == null) canonicalizeAgyModels(rawModels) else rawModels
         if (models.isNotEmpty()) availableModels[key] = models
 
         val modes = session.optJSONArray("availableModes")?.objects().orEmpty().mapNotNull { m ->
@@ -991,9 +998,28 @@ class AgentHubController(val repo: ConversationRepository) {
         )
     }
 
+    /** 切换/登出/恢复 Codex 或 Claude 凭据后重载独立进程通道，确保新凭据立即可用。 */
+    private suspend fun reloadAccountChannelIfNeeded(agentId: String) {
+        val clean = agentId.trim().lowercase()
+        if (clean != "codex" && clean != "claude") return
+        val targetEngine = if (clean == "codex") EngineKind.CODEX else EngineKind.CLAUDE
+        val hasRunning = repo.conversations.value.values.any { it.summary.key.engine == targetEngine && it.running }
+        if (!hasRunning && runtime.snapshot.value.ready) {
+            runCatching { runtime.reloadSingleEngine(clean, failRuntimeOnError = false) }
+        }
+        if (clean == "codex") repo.codex.notifyAccountChanged()
+    }
+
     suspend fun listAccountPools(agentId: String? = null): JSONObject {
         check(runtime.hubAvailable) { "运行环境未就绪" }
         return runtime.hubRequest("accounts/list", jsonOf("agentId" to agentId), 15_000)
+    }
+
+    /** 触发指定 Agent 账号池对账并将最新凭据快照落盘。 */
+    suspend fun reconcileAccountPool(agentId: String) {
+        if (!runtime.hubAvailable) return
+        runCatching { runtime.hubRequest("accounts/list", jsonOf("agentId" to agentId), 12_000) }
+        accountSwitchVersionFlow.value += 1L
     }
 
     suspend fun prepareAccountAdd(
@@ -1005,14 +1031,48 @@ class AgentHubController(val repo: ConversationRepository) {
         check(runtime.hubAvailable) { "运行环境未就绪" }
         return runtime.hubRequest(
             "accounts/prepareAdd",
-            jsonOf("agentId" to agentId, "alias" to alias, "expectedEmail" to expectedEmail, "clearLive" to clearLive),
+            jsonOf(
+                "agentId" to agentId,
+                "alias" to alias?.trim()?.takeIf { it.isNotEmpty() },
+                "expectedEmail" to expectedEmail?.trim()?.takeIf { it.isNotEmpty() },
+                "clearLive" to clearLive,
+            ),
             15_000,
-        )
+        ).also {
+            if (clearLive) reloadAccountChannelIfNeeded(agentId)
+            accountSwitchVersionFlow.value += 1L
+        }
     }
 
-    suspend fun completeAccountAdd(agentId: String, alias: String? = null): JSONObject {
+    suspend fun completeAccountAdd(agentId: String, alias: String? = null, note: String? = null): JSONObject {
         check(runtime.hubAvailable) { "运行环境未就绪" }
-        return runtime.hubRequest("accounts/completeAdd", jsonOf("agentId" to agentId, "alias" to alias), 15_000).also {
+        return runtime.hubRequest(
+            "accounts/completeAdd",
+            jsonOf(
+                "agentId" to agentId,
+                "alias" to alias?.trim()?.takeIf { it.isNotEmpty() },
+                "note" to note?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+            15_000,
+        ).also {
+            if (it.optBoolean("ok")) {
+                reloadAccountChannelIfNeeded(agentId)
+                accountSwitchVersionFlow.value += 1L
+            }
+        }
+    }
+
+    suspend fun saveCurrentAccount(agentId: String, alias: String? = null, note: String? = null): JSONObject {
+        check(runtime.hubAvailable) { "运行环境未就绪" }
+        return runtime.hubRequest(
+            "accounts/saveCurrent",
+            jsonOf(
+                "agentId" to agentId,
+                "alias" to alias?.trim()?.takeIf { it.isNotEmpty() },
+                "note" to note?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+            15_000,
+        ).also {
             if (it.optBoolean("ok")) accountSwitchVersionFlow.value += 1L
         }
     }
@@ -1020,6 +1080,15 @@ class AgentHubController(val repo: ConversationRepository) {
     suspend fun rollbackAccountAdd(agentId: String): JSONObject {
         check(runtime.hubAvailable) { "运行环境未就绪" }
         return runtime.hubRequest("accounts/rollbackAdd", jsonOf("agentId" to agentId), 15_000).also {
+            reloadAccountChannelIfNeeded(agentId)
+            accountSwitchVersionFlow.value += 1L
+        }
+    }
+
+    suspend fun restoreLastAccountBackup(agentId: String): JSONObject {
+        check(runtime.hubAvailable) { "运行环境未就绪" }
+        return runtime.hubRequest("accounts/restoreBackup", jsonOf("agentId" to agentId), 15_000).also {
+            reloadAccountChannelIfNeeded(agentId)
             accountSwitchVersionFlow.value += 1L
         }
     }
@@ -1027,18 +1096,79 @@ class AgentHubController(val repo: ConversationRepository) {
     suspend fun switchAccount(agentId: String, key: String): JSONObject {
         check(runtime.hubAvailable) { "运行环境未就绪" }
         return runtime.hubRequest("accounts/switch", jsonOf("agentId" to agentId, "key" to key), 20_000).also {
+            reloadAccountChannelIfNeeded(agentId)
             accountSwitchVersionFlow.value += 1L
         }
     }
 
-    suspend fun updateAccount(agentId: String, key: String, alias: String? = null, disabled: Boolean? = null): JSONObject {
+    suspend fun switchNextAccount(agentId: String, excludeKey: String? = null): JSONObject {
         check(runtime.hubAvailable) { "运行环境未就绪" }
-        return runtime.hubRequest("accounts/update", jsonOf("agentId" to agentId, "key" to key, "alias" to alias, "disabled" to disabled), 15_000)
+        return runtime.hubRequest("accounts/switchNext", jsonOf("agentId" to agentId, "excludeKey" to excludeKey), 20_000).also {
+            reloadAccountChannelIfNeeded(agentId)
+            accountSwitchVersionFlow.value += 1L
+        }
+    }
+
+    suspend fun updateAccount(
+        agentId: String,
+        key: String,
+        alias: String? = null,
+        note: String? = null,
+        disabled: Boolean? = null,
+        priority: Int? = null,
+    ): JSONObject {
+        check(runtime.hubAvailable) { "运行环境未就绪" }
+        return runtime.hubRequest(
+            "accounts/update",
+            jsonOf(
+                "agentId" to agentId,
+                "key" to key,
+                "alias" to alias,
+                "note" to note,
+                "disabled" to disabled,
+                "priority" to priority,
+            ),
+            15_000,
+        ).also {
+            accountSwitchVersionFlow.value += 1L
+        }
     }
 
     suspend fun removeAccount(agentId: String, key: String): JSONObject {
         check(runtime.hubAvailable) { "运行环境未就绪" }
         return runtime.hubRequest("accounts/remove", jsonOf("agentId" to agentId, "key" to key), 15_000).also {
+            reloadAccountChannelIfNeeded(agentId)
+            accountSwitchVersionFlow.value += 1L
+        }
+    }
+
+    suspend fun exportAccountBackup(agentId: String? = null): JSONObject {
+        check(runtime.hubAvailable) { "运行环境未就绪" }
+        return runtime.hubRequest("accounts/exportBackup", jsonOf("agentId" to agentId), 15_000)
+    }
+
+    suspend fun importAccountBackup(
+        rawJson: String,
+        agentId: String? = null,
+        alias: String? = null,
+        note: String? = null,
+        overwrite: Boolean = true,
+        activate: Boolean = false,
+    ): JSONObject {
+        check(runtime.hubAvailable) { "运行环境未就绪" }
+        return runtime.hubRequest(
+            "accounts/importBackup",
+            jsonOf(
+                "raw" to rawJson,
+                "agentId" to agentId,
+                "alias" to alias?.trim()?.takeIf { it.isNotEmpty() },
+                "note" to note?.trim()?.takeIf { it.isNotEmpty() },
+                "overwrite" to overwrite,
+                "activate" to activate,
+            ),
+            20_000,
+        ).also {
+            if (activate && !agentId.isNullOrBlank()) reloadAccountChannelIfNeeded(agentId)
             accountSwitchVersionFlow.value += 1L
         }
     }
@@ -1354,6 +1484,9 @@ class AgentHubController(val repo: ConversationRepository) {
                                 runCatching {
                                     proc.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
                                         var firstLineChecked = false
+                                        var aptPct = 25
+                                        var lastEmitMs = 0L
+                                        val tcRepo = (runtime.app as? com.galiais.agent.GaliaisApplication)?.toolchains
                                         while (true) {
                                             val line = br.readLine() ?: break
                                             if (!firstLineChecked && line.startsWith(pgidMarker)) {
@@ -1369,6 +1502,25 @@ class AgentHubController(val repo: ConversationRepository) {
                                                 if (ring.length > maxKeep) {
                                                     ring.delete(0, ring.length - maxKeep)
                                                 }
+                                            }
+                                            val cleanLine = line.trim()
+                                            val nowMs = System.currentTimeMillis()
+                                            if (cleanLine.isNotEmpty() && tcRepo != null && nowMs - lastEmitMs >= 300L) {
+                                                lastEmitMs = nowMs
+                                                aptPct = when {
+                                                    cleanLine.startsWith("Setting up ") -> maxOf(aptPct, 82)
+                                                    cleanLine.startsWith("Unpacking ") -> maxOf(aptPct, 62)
+                                                    cleanLine.startsWith("Get:") -> (aptPct + 3).coerceAtMost(58)
+                                                    else -> (aptPct + 2).coerceAtMost(90)
+                                                }
+                                                tcRepo.onProgressEvent(
+                                                    JSONObject()
+                                                        .put("id", "apt")
+                                                        .put("stage", "apt")
+                                                        .put("percent", aptPct)
+                                                        .put("message", "apt-get $act…")
+                                                        .put("logLine", cleanLine.take(180)),
+                                                )
                                             }
                                         }
                                     }
@@ -1451,6 +1603,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 description = params.str("description"),
                 model = params.str("model"),
                 effort = params.str("effort"),
+                serviceTier = params.str("serviceTier") ?: params.str("service_tier"),
                 resumeSessionId = params.str("resumeSessionId"),
             )
             return
@@ -1485,6 +1638,7 @@ class AgentHubController(val repo: ConversationRepository) {
                     status = ItemStatus.RUNNING,
                 ))
             }
+            val diffChanges = extractAcpFileDiffs(toolKind, rawInput, toolCall.arr("content").objects())
             repo.addRequest(PendingRequest.ToolApproval(
                 engine = kind,
                 requestId = reqId,
@@ -1492,7 +1646,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 toolName = title,
                 input = rawInput,
                 reason = toolCall.str("kind"),
-                changes = emptyList(),
+                changes = diffChanges,
                 permissionOptions = options,
                 isExitPlanMode = isPlanReview,
                 planMarkdown = planMd,
@@ -1855,6 +2009,27 @@ class AgentHubController(val repo: ConversationRepository) {
 
     private fun handleAcpUpdate(key: ConversationKey, update: JSONObject) {
         when (update.optString("sessionUpdate")) {
+            "user_message_chunk" -> {
+                val text = update.optJSONObject("content")?.optString("text") ?: update.optString("text")
+                if (text.isEmpty()) return
+                val id = update.str("itemId")?.takeIf { it.isNotBlank() } ?: ("user-" + newId())
+                repo.appendStreamingDelta(key, id, text, "user") { TimelineItem.UserMessage(id, "") }
+            }
+            "session_info_update" -> {
+                val newTitle = update.cleanStr("title") ?: update.cleanStr("name")
+                val newPreview = update.cleanStr("preview") ?: update.cleanStr("summary")
+                if (newTitle != null || newPreview != null) {
+                    repo.update(key) { st ->
+                        st.copy(
+                            summary = st.summary.copy(
+                                title = newTitle ?: st.summary.title,
+                                preview = newPreview ?: st.summary.preview,
+                                updatedAt = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                }
+            }
             "agent_message_complete" -> closeActiveMessage(key)
             "agent_thought_complete" -> closeActiveThought(key)
             "agent_message_chunk" -> {
@@ -1941,7 +2116,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 if (writtenPlan != null) {
                     val reqFeedback = writtenPlan.requestFeedback
                     repo.upsertItem(key, TimelineItem.Plan(
-                        id = writtenPlan.path?.let { "brain-${it.substringAfterLast('/')}" } ?: "plan-$callId",
+                        id = writtenPlan.path?.let(::sanitizeBrainPlanId) ?: "plan-$callId",
                         text = writtenPlan.text,
                         title = extractPlanTitle(writtenPlan.text, writtenPlan.path),
                         streaming = st == ItemStatus.RUNNING,
@@ -1999,7 +2174,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 val planMd = update.str("markdown") ?: update.str("text") ?: update.str("plan")
                 if (!planMd.isNullOrBlank()) {
                     val planPath = update.str("path")
-                    val planId = update.str("id") ?: planPath?.let { "brain-${it.substringAfterLast('/')}" } ?: "acp-plan-${key.id}"
+                    val planId = update.str("id") ?: planPath?.let(::sanitizeBrainPlanId) ?: "acp-plan-${key.id}"
                     val reqFeedback = update.optBoolean("requestFeedback", false)
                     val artType = update.str("artifactType") ?: inferPlanArtifactType(planPath)
                     if (artType == "task" && update.optJSONArray("entries") == null && !update.optBoolean("clear")) {
@@ -2071,11 +2246,14 @@ class AgentHubController(val repo: ConversationRepository) {
                         efforts = m.arr("efforts").strings(),
                     )
                 }
-                val models = if (key.engine.id == "antigravity") canonicalizeAgyModels(rawModels) else rawModels
+                val models = if (key.engine.isAntigravityFamily) canonicalizeAgyModels(rawModels) else rawModels
                 if (models.isNotEmpty()) availableModels[key] = models
             }
         }
     }
+
+    internal fun sanitizeBrainPlanId(path: String): String =
+        "brain-" + path.substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "_")
 
     private data class ExtractedPlanArtifact(
         val path: String?,
@@ -2209,37 +2387,50 @@ class AgentHubController(val repo: ConversationRepository) {
     suspend fun usageReport(key: ConversationKey): EngineUsageReport {
         val st = repo.state(key)
         val u = st?.tokenUsage
-        val auth = if (key.engine.id == "antigravity") {
-            runCatching { runtime.hubRequest("agents/authStatus", jsonOf("agentId" to "antigravity"), timeoutMs = 10_000) }.getOrNull()
+        val isAgy = key.engine.isAntigravityFamily
+        val auth = if (isAgy) {
+            runCatching { runtime.hubRequest("agents/authStatus", jsonOf("agentId" to key.engine.id), timeoutMs = 10_000) }.getOrNull()
         } else null
-        val liveQuota = if (key.engine.id == "antigravity") {
+        val liveQuota = if (isAgy) {
             runCatching { runtime.hubRequest("agy/usage", jsonOf("force" to true), timeoutMs = 25_000).optJSONObject("quota") }.getOrNull()
         } else null
         val windows = parseAntigravityUsageWindows(liveQuota)
+        val g1 = liveQuota?.optJSONObject("g1Credits")
+        val promptCredits = g1?.takeIf { it.has("availablePromptCredits") && !it.isNull("availablePromptCredits") }
+            ?.optDouble("availablePromptCredits", Double.NaN)?.takeIf { !it.isNaN() }
+        val flowCredits = g1?.takeIf { it.has("availableFlowCredits") && !it.isNull("availableFlowCredits") }
+            ?.optDouble("availableFlowCredits", Double.NaN)?.takeIf { !it.isNaN() }
+        val flexCredits = g1?.takeIf { it.has("availableFlexCredits") && !it.isNull("availableFlexCredits") }
+            ?.optDouble("availableFlexCredits", Double.NaN)?.takeIf { !it.isNaN() }
+        val topUpStatus = g1?.cleanStr("topUpStatus")
         return EngineUsageReport(
             engine = key.engine,
-            planLabel = liveQuota?.str("tier") ?: auth?.str("subscriptionType") ?: auth?.str("authMethod")?.takeIf { it != "none" },
-            accountLabel = auth?.str("email"),
+            planLabel = liveQuota?.cleanStr("tier") ?: auth?.cleanStr("subscriptionType") ?: auth?.cleanStr("authMethod")?.takeIf { it != "none" },
+            accountLabel = auth?.cleanStr("email"),
             rateLimitsAvailable = windows.isNotEmpty(),
             windows = windows,
             sessionTokens = u?.sessionTotalTokens ?: u?.totalTokens,
             note = when {
-                key.engine.id == "antigravity" && windows.isNotEmpty() ->
+                isAgy && windows.isNotEmpty() ->
                     "以上为 Antigravity CLI 实时返回的各模型组 5 小时 / 7 天滚动限额窗口。"
-                key.engine.id == "antigravity" ->
+                isAgy ->
                     "当前已展示本地实时上下文/Token 统计。未获取到云端配额（可能未登录官方账号或使用自定义服务商）。"
                 else ->
                     "当前展示该外部 Agent 会话的本地累计 Token 统计。"
             },
-            tuiHint = if (key.engine.id == "antigravity" && windows.isEmpty()) {
+            tuiHint = if (isAgy && windows.isEmpty()) {
                 "点击下方按钮将以同一会话 ID 打开内置原生 agy TUI，输入 /usage 即可核对实时云端配额，退出后自动回到本会话。"
             } else null,
+            g1PromptCredits = promptCredits,
+            g1FlowCredits = flowCredits,
+            g1FlexCredits = flexCredits,
+            g1TopUpStatus = topUpStatus,
         )
     }
 
     /** Antigravity `/doctor` 环境与认证自检。 */
     suspend fun diagnosticsReport(key: ConversationKey): EngineDiagnosticsReport {
-        if (key.engine.id != "antigravity") {
+        if (!key.engine.isAntigravityFamily) {
             val st = statusesFlow.value[key.engine.id]
             return EngineDiagnosticsReport(
                 engine = key.engine,
@@ -2297,6 +2488,7 @@ class AgentHubController(val repo: ConversationRepository) {
         val session = res.getJSONObject("session")
         val newId = session.getString("id")
         val newKey = ConversationKey(key.engine, newId)
+        updateSessionMetadata(newKey, session)
         val current = repo.state(key)
         repo.update(newKey) {
             ConversationState(
@@ -2330,9 +2522,74 @@ class AgentHubController(val repo: ConversationRepository) {
     }
 
     /** 同步原生 `agy` TUI 创建的持久化会话到 Solbraid 列表。 */
-    suspend fun syncAgyNativeSessions(cwd: String? = null): Int {
-        val res = runtime.hubRequest("sessions/syncAcp", jsonOf("agentId" to "antigravity", "cwd" to cwd), timeoutMs = 30_000)
+    suspend fun syncAgyNativeSessions(cwd: String? = null, agentId: String = "antigravity"): Int {
+        val res = runtime.hubRequest("sessions/syncAcp", jsonOf("agentId" to agentId, "cwd" to cwd), timeoutMs = 30_000)
         return res.optInt("imported", 0)
+    }
+
+    /** 列举 Antigravity 当前会话关联的子代理会话（`conversation_parents` / 索引库）。 */
+    suspend fun listAgySubagents(key: ConversationKey): List<Pair<String, String>> {
+        val remoteId = repo.state(key)?.remoteSessionId
+        val res = runtime.hubRequest(
+            "agy/subagents",
+            jsonOf("agentId" to key.engine.id, "sessionId" to key.id, "remoteSessionId" to remoteId),
+            timeoutMs = 15_000,
+        )
+        return res.arr("subagents").objects().mapNotNull { item ->
+            val id = item.cleanStr("id") ?: return@mapNotNull null
+            val title = item.cleanStr("title") ?: item.cleanStr("agentName") ?: id.take(12)
+            id to title
+        }
+    }
+
+    /** 读取 Antigravity 单个子代理原生会话轨迹消息。 */
+    suspend fun agySubagentMessages(key: ConversationKey, subagentId: String): List<SubagentMessageEntry> {
+        val res = runtime.hubRequest(
+            "agy/subagentMessages",
+            jsonOf("agentId" to key.engine.id, "subagentId" to subagentId),
+            timeoutMs = 20_000,
+        )
+        return res.arr("messages").objects().mapNotNull { m ->
+            val role = m.cleanStr("role") ?: "assistant"
+            val body = m.optString("text").trim()
+            if (body.isEmpty()) return@mapNotNull null
+            val title = when (role) {
+                "user" -> "用户"
+                "tool" -> m.cleanStr("name") ?: "工具"
+                else -> "子代理"
+            }
+            SubagentMessageEntry(role = role, title = title, body = body)
+        }
+    }
+
+    /** 对 Antigravity 原生 SQLite 会话库执行离线瘦身 / 撤销 / 清理备份。 */
+    suspend fun compactAgyDb(
+        agentId: String = "antigravity",
+        dryRun: Boolean = false,
+        deleteBackups: Boolean = false,
+        undo: Boolean = false,
+    ): String {
+        val res = runtime.hubRequest(
+            "agy/compactDb",
+            jsonOf("agentId" to agentId, "dryRun" to dryRun, "deleteBackups" to deleteBackups, "undo" to undo),
+            timeoutMs = 65_000,
+        )
+        return res.optString("output").ifBlank { "已完成会话库维护" }
+    }
+
+    /** 清理 Antigravity 旧会话（`agy conversations clean`）。 */
+    suspend fun cleanAgyConversations(
+        agentId: String = "antigravity",
+        dryRun: Boolean = true,
+        olderThan: String? = null,
+        keepRecent: Int = 20,
+    ): String {
+        val res = runtime.hubRequest(
+            "agy/conversationsClean",
+            jsonOf("agentId" to agentId, "dryRun" to dryRun, "olderThan" to olderThan, "keepRecent" to keepRecent),
+            timeoutMs = 65_000,
+        )
+        return res.optString("output").ifBlank { "清理检查完成" }
     }
 
     /** 获取官方 `agy changelog`。 */
@@ -2343,6 +2600,7 @@ class AgentHubController(val repo: ConversationRepository) {
     suspend fun logoutAgyAccount() {
         runtime.hubRequest("agy/authLogout", jsonOf(), timeoutMs = 20_000)
         authStatesFlow.value = authStatesFlow.value - "antigravity"
+        accountSwitchVersionFlow.value += 1L
     }
 
     /** 通过 ACP `authenticate(methodId)` 切换官方 4 类认证方式（oauth-personal / oauth-business / gemini-api-key / agent-platform）。 */
@@ -2352,6 +2610,105 @@ class AgentHubController(val repo: ConversationRepository) {
             jsonOf("methodId" to methodId, "apiKey" to settings.antigravityApiKey()),
             timeoutMs = 35_000,
         )
+
+    /** 读取 Antigravity 已保存的持久化权限授权及配置修订版本（`~/.gemini/config/config.json`）。 */
+    suspend fun listAgyGrants(agentId: String = "antigravity"): AgyGrantsSnapshot {
+        val res = runtime.hubRequest("agy/grantsList", jsonOf("agentId" to agentId), timeoutMs = 15_000)
+        return AgyGrantsSnapshot(
+            revision = res.cleanStr("revision") ?: "missing",
+            rules = parseAgyGrantRules(res),
+        )
+    }
+
+    /** 撤销单条或全部 Antigravity 持久化权限授权（携带 revision 与 fingerprint 防并发误删）。 */
+    suspend fun revokeAgyGrant(
+        agentId: String = "antigravity",
+        bucket: String? = null,
+        rule: String? = null,
+        fingerprint: String? = null,
+        index: Int? = null,
+        expectedRevision: String? = null,
+        clearAll: Boolean = false,
+    ): AgyGrantsSnapshot {
+        val payload = jsonOf("agentId" to agentId, "clearAll" to clearAll)
+        if (!expectedRevision.isNullOrBlank()) payload.put("expectedRevision", expectedRevision)
+        if (!bucket.isNullOrBlank() && !rule.isNullOrBlank()) {
+            payload.put("bucket", bucket).put("rule", rule)
+        } else if (!fingerprint.isNullOrBlank()) {
+            payload.put("fingerprint", fingerprint)
+        } else if (index != null) {
+            payload.put("index", index)
+        }
+        val res = runtime.hubRequest("agy/grantsRevoke", payload, timeoutMs = 15_000)
+        return AgyGrantsSnapshot(
+            revision = res.cleanStr("revision") ?: "missing",
+            rules = parseAgyGrantRules(res),
+        )
+    }
+}
+
+@androidx.compose.runtime.Immutable
+data class AgyGrantsSnapshot(
+    val revision: String = "missing",
+    val rules: List<AgyGrantRule> = emptyList(),
+)
+
+@androidx.compose.runtime.Immutable
+data class AgyGrantRule(
+    val id: String,
+    val label: String,
+    val detail: String,
+    val bucket: String? = null,
+    val rule: String? = null,
+    val fingerprint: String? = null,
+    val grantV2Index: Int? = null,
+)
+
+internal fun parseAgyGrantRules(res: JSONObject): List<AgyGrantRule> = buildList {
+    val perms = res.optJSONObject("permissions")
+    if (perms != null) {
+        perms.keys().forEach { bucket ->
+            val arr = perms.optJSONArray(bucket) ?: return@forEach
+            for (i in 0 until arr.length()) {
+                val raw = arr.optString(i).trim()
+                if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) continue
+                add(
+                    AgyGrantRule(
+                        id = "perm:$bucket:$i:$raw",
+                        label = bucket,
+                        detail = raw,
+                        bucket = bucket,
+                        rule = raw,
+                    ),
+                )
+            }
+        }
+    }
+    val grantsV2 = res.optJSONArray("grantsV2") ?: res.optJSONArray("grants_v2")
+    val fingerprints = res.optJSONArray("grantFingerprints")
+    if (grantsV2 != null) {
+        for (i in 0 until grantsV2.length()) {
+            val item = grantsV2.opt(i) ?: continue
+            val fp = fingerprints?.optString(i)?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+            val (label, detail) = if (item is JSONObject) {
+                val tool = item.cleanStr("tool") ?: item.cleanStr("kind") ?: item.cleanStr("action") ?: "授权规则"
+                val pattern = item.cleanStr("pattern") ?: item.cleanStr("path") ?: item.cleanStr("command") ?: item.toString()
+                tool to pattern
+            } else {
+                "授权规则" to item.toString()
+            }
+            if (detail.isBlank() || detail.equals("null", ignoreCase = true)) continue
+            add(
+                AgyGrantRule(
+                    id = fp?.let { "v2:$it:$i" } ?: "v2:$i:$label:$detail",
+                    label = label,
+                    detail = detail,
+                    fingerprint = fp,
+                    grantV2Index = i,
+                ),
+            )
+        }
+    }
 }
 
 /** 单个外部 Agent 的通用协议适配器：将 `EngineAdapter` 全部方法路由到 `agent-hub.mjs`。 */
@@ -2365,6 +2722,10 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val res = runtime.hubRequest("sessions/list", jsonOf("agentId" to kind.id))
         return res.arr("sessions").objects().map { s ->
             val id = s.optString("id")
+            val delegatedHint = s.has("allowDelegation") && !s.optBoolean("allowDelegation", true)
+            val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
+            val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
+            val resolvedParentKind = explicitParentKind ?: if (delegatedHint) ConversationParentKind.DELEGATION else null
             ConversationSummary(
                 key = ConversationKey(kind, id),
                 title = s.str("title") ?: "新会话",
@@ -2372,6 +2733,8 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 cwd = s.str("cwd") ?: DEFAULT_WORKSPACE,
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
                 running = s.optBoolean("running"),
+                parent = parentId?.let { ConversationKey(kind, it) },
+                parentKind = resolvedParentKind,
             )
         }
     }
@@ -2385,8 +2748,8 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         // 会话记录是服务商与模型的唯一来源，不用当前全局默认值冒充历史会话的配置。
         val providerId = session.str("providerId")
         val rawModel = session.str("model")
-        val (model, splitEff) = if (kind.id == "antigravity" && providerId == null) hub.splitAgyModelEffort(rawModel) else rawModel to null
-        val mode = session.str("mode") ?: if (kind.id == "antigravity") settings.state.value.antigravityPermissionMode else "default"
+        val (model, splitEff) = if (kind.isAntigravityFamily && providerId == null) hub.splitAgyModelEffort(rawModel) else rawModel to null
+        val mode = session.str("mode") ?: if (kind.isAntigravityFamily) settings.state.value.antigravityPermissionMode else "default"
         val effort = session.str("effort") ?: splitEff ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue
         hub.updateSessionMetadata(key, session)
         val resolvedEffort = effort ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue
@@ -2539,7 +2902,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                     if (md.isBlank() || (p != null && p in existingPlanPaths)) return@forEach
                     val reqFb = bp.optBoolean("requestFeedback", false)
                     add(TimelineItem.Plan(
-                        id = bp.str("id") ?: "brain-${p?.substringAfterLast('/') ?: newId()}",
+                        id = bp.str("id") ?: p?.let { hub.sanitizeBrainPlanId(it) } ?: "brain-${newId()}",
                         text = md,
                         title = bp.str("title") ?: extractPlanTitle(md, p),
                         streaming = false,
@@ -2573,12 +2936,14 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             repo.syncProvidersNow()
         }
         repo.envSsh.syncBeforeLaunch()
-        val directApiKey = if (resolvedProviderId == null && kind.id == "antigravity") settings.antigravityApiKey() else null
-        val defaultMode = options.permissionMode ?: if (kind.id == "antigravity") st.antigravityPermissionMode else null
-        val rawEffort = options.effort ?: if (!options.inheritConfiguration && kind.id == "antigravity") st.antigravityEffort else null
+        val isAgy = kind.isAntigravityFamily
+        val directApiKey = if (resolvedProviderId == null && isAgy) settings.antigravityApiKey() else null
+        val defaultMode = options.permissionMode ?: if (isAgy) st.antigravityPermissionMode else null
+        val rawEffort = options.effort ?: if (!options.inheritConfiguration && isAgy) st.antigravityEffort else null
         val defaultEffort = rawEffort?.takeIf { effort ->
             val provider = st.provider(resolvedProviderId)
-            provider == null || effort in provider.reasoningEffortsFor(resolvedModel.orEmpty())
+            if (provider == null) effort in REASONING_EFFORT_VALUES
+            else effort in provider.reasoningEffortsFor(resolvedModel.orEmpty(), extraCustomEfforts = st.customReasoningEfforts)
         }
         require(options.effort == null || defaultEffort == options.effort) { "当前模型不支持所选推理强度" }
         val res = runtime.hubRequest("sessions/create", jsonOf(
@@ -2587,10 +2952,10 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             "model" to resolvedModel,
             "mode" to defaultMode,
             "effort" to defaultEffort,
-            "sandbox" to (kind.id == "antigravity" && st.antigravitySandbox),
-            "bypassPermissions" to (kind.id == "antigravity" && defaultMode == "bypass"),
-            "agentName" to if (kind.id == "antigravity") st.antigravityAgent else null,
-            "transport" to if (kind.id == "antigravity") st.antigravityTransport else "acp",
+            "sandbox" to (isAgy && st.antigravitySandbox),
+            "bypassPermissions" to (isAgy && defaultMode == "bypass"),
+            "agentName" to if (isAgy) st.antigravityAgent else null,
+            "transport" to if (isAgy) st.antigravityTransport else "acp",
             "allowDelegation" to options.allowDelegation,
             "provider" to hub.providerPayload(kind.id, resolvedProviderId, resolvedModel),
             "apiKey" to directApiKey,
@@ -2646,10 +3011,10 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 st.copy(
                     running = true,
                     turnStartedAt = System.currentTimeMillis(),
-                    focusText = null,
+                    focusText = if (st.remoteSessionId.isNullOrBlank()) "正在连接 ${kind.label}…" else null,
                     turnDiff = null,
                     summary = st.summary.copy(
-                        title = if (kind.id != "antigravity" && st.summary.title in setOf("新会话", "未命名会话")) preview else st.summary.title,
+                        title = if (!kind.isAntigravityFamily && st.summary.title in setOf("新会话", "未命名会话")) preview else st.summary.title,
                         updatedAt = System.currentTimeMillis(),
                     ),
                 )
@@ -2659,7 +3024,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             }
             if (current?.providerId != null) repo.syncProvidersNow()
             repo.envSsh.syncBeforeLaunch()
-            val directApiKey = if (current?.providerId == null && kind.id == "antigravity") settings.antigravityApiKey() else null
+            val directApiKey = if (current?.providerId == null && kind.isAntigravityFamily) settings.antigravityApiKey() else null
             val timeoutMs = resolvePromptHandshakeTimeoutMs(runtime.hubSupportsAsyncPrompt)
             val res = runtime.hubRequest("sessions/prompt", jsonOf(
                 "agentId" to kind.id,
@@ -2735,17 +3100,39 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         runtime.hubRequest("sessions/cancel", jsonOf("agentId" to kind.id, "sessionId" to key.id))
     }
 
-    /** 截断持久化消息记录至指定用户消息之前，并重置远端驱动会话以在下次发送时桥接剩余上下文。 */
-    suspend fun revertBeforeTurn(key: ConversationKey, userMessageId: String, userTurnIndex: Int) {
+    internal data class HubRevertResult(
+        val mode: String,
+        val remappedCursor: String?,
+        val retainedCount: Int,
+    )
+
+    /** 截断持久化消息记录至指定用户消息之前，并复用热驱动会话在下次发送时桥接剩余上下文。 */
+    internal suspend fun revertBeforeTurn(
+        key: ConversationKey,
+        userMessageId: String,
+        userTurnIndex: Int,
+        userTurnIndexFromTail: Int = -1,
+        beforeText: String = "",
+        currentCursor: String? = null,
+    ): HubRevertResult {
         hub.clearTurnStream(key)
-        runtime.hubRequest(
+        val res = runtime.hubRequest(
             "sessions/revertBefore",
             jsonOf(
                 "agentId" to kind.id,
                 "sessionId" to key.id,
                 "messageId" to userMessageId,
                 "userTurnIndex" to userTurnIndex,
+                "userTurnIndexFromTail" to userTurnIndexFromTail,
+                "beforeText" to beforeText,
+                "cursor" to currentCursor,
+                "allowLocalFallback" to true,
             ),
+        )
+        return HubRevertResult(
+            mode = res.optString("mode", "reverted"),
+            remappedCursor = res.str("remappedCursor"),
+            retainedCount = res.optInt("retainedCount", 0),
         )
     }
 
@@ -2787,7 +3174,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         }
         val fromHub = hub.modelsOf(key)
         if (fromHub.isNotEmpty()) return fromHub
-        if (kind.id == "antigravity") {
+        if (kind.isAntigravityFamily) {
             val cached = hub.globalModelsOf("antigravity")
             if (cached.isNotEmpty()) return cached
             return runCatching { hub.fetchAgyCatalog() }.getOrDefault(emptyList())
@@ -2837,7 +3224,8 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val custom = settings.state.value.provider(repo.state(key)?.providerId)
         if (custom != null) {
             val model = repo.state(key)?.model ?: custom.models.firstOrNull().orEmpty()
-            require(effort == null || effort in custom.reasoningEffortsFor(model)) { "此服务商模型未启用所选推理档位，请在 Agent 管理中配置模型能力" }
+            val allowed = custom.reasoningEffortsFor(model, extraCustomEfforts = settings.state.value.customReasoningEfforts)
+            require(effort == null || effort in allowed) { "此服务商模型未启用所选推理档位，请在 Agent 管理中配置模型能力" }
             val previous = repo.state(key)?.effort
             repo.update(key) { it.copy(effort = effort) }
             try {
@@ -2854,7 +3242,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val probe = "${opt.category} ${opt.id} ${opt.name}".lowercase()
             "thought" in probe || "thinking" in probe || "effort" in probe || "reasoning" in probe
         }
-        val configId = target?.id ?: if (kind.id == "antigravity") "thought_level" else error("当前会话未暴露思考/推理强度配置项")
+        val configId = target?.id ?: if (kind.isAntigravityFamily) "thought_level" else error("当前会话未暴露思考/推理强度配置项")
         val value = effort ?: target?.options?.firstOrNull()?.value ?: "high"
         val previous = repo.state(key)?.effort
         repo.update(key) { it.copy(effort = value) }
@@ -2889,21 +3277,31 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
     override fun resolve(request: PendingRequest, decision: Decision) {
         when (request) {
             is PendingRequest.UserInput -> {
-                if (decision is Decision.Answers) {
-                    val answersObj = JSONObject()
-                    decision.values.forEach { (qId, vals) ->
-                        answersObj.put(qId, if (vals.size == 1) vals.first() else JSONArray(vals))
+                when (decision) {
+                    is Decision.Answers -> {
+                        val answersObj = JSONObject()
+                        decision.values.forEach { (qId, vals) ->
+                            answersObj.put(qId, if (vals.size == 1) vals.first() else JSONArray(vals))
+                        }
+                        runtime.hubRespond(request.requestId, jsonOf("cancelled" to false, "answers" to answersObj))
                     }
-                    runtime.hubRespond(request.requestId, jsonOf("cancelled" to false, "answers" to answersObj))
-                } else {
-                    runtime.hubRespond(request.requestId, jsonOf("cancelled" to true, "answers" to JSONObject()))
+                    is Decision.SkipQuestions -> {
+                        val answersObj = JSONObject()
+                        decision.values.forEach { (qId, vals) ->
+                            answersObj.put(qId, if (vals.size == 1) vals.first() else JSONArray(vals))
+                        }
+                        runtime.hubRespond(request.requestId, jsonOf("cancelled" to decision.values.isEmpty(), "answers" to answersObj))
+                    }
+                    else -> {
+                        runtime.hubRespond(request.requestId, jsonOf("cancelled" to true, "answers" to JSONObject()))
+                    }
                 }
                 return
             }
             is PendingRequest.Elicitation -> {
                 val res = when (decision) {
                     is Decision.FormSubmit -> jsonOf("action" to "accept", "content" to decision.content)
-                    is Decision.Allow, is Decision.AllowForSession, is Decision.AllowWithRule -> jsonOf("action" to "accept", "content" to JSONObject())
+                    is Decision.Allow, is Decision.AllowStrictAutoReview, is Decision.AllowForSession, is Decision.AllowWithRule -> jsonOf("action" to "accept", "content" to JSONObject())
                     is Decision.Deny -> jsonOf("action" to if (decision.interrupt) "cancel" else "decline")
                     else -> jsonOf("action" to "decline")
                 }
@@ -2914,14 +3312,26 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         }
         val options = (request as? PendingRequest.ToolApproval)?.permissionOptions.orEmpty()
         val selected = when (decision) {
-            Decision.Allow -> options.firstOrNull { it.kind == "allow_once" }
+            Decision.Allow, Decision.AllowStrictAutoReview -> options.firstOrNull { it.kind == "allow_once" }
                 ?: error("该 Agent 未提供单次授权选项，请在应用内选择")
             Decision.AllowForSession, is Decision.AllowWithRule ->
                 options.firstOrNull { it.kind == "allow_always" } ?: options.firstOrNull { it.kind == "allow_once" }
                     ?: error("该 Agent 未提供持久授权选项")
             is Decision.Answers -> options.firstOrNull { it.id == decision.values["optionId"]?.singleOrNull() }
                 ?: error("审批选项已失效，请重新打开请求")
-            is Decision.Deny, is Decision.FormSubmit, is Decision.AllowDelegation -> null
+            is Decision.Deny -> {
+                if (decision.interrupt) {
+                    null
+                } else {
+                    val preferAlways = decision.reason.equals("always", ignoreCase = true)
+                    if (preferAlways) {
+                        options.firstOrNull { it.kind == "reject_always" } ?: options.firstOrNull { it.kind == "reject_once" }
+                    } else {
+                        options.firstOrNull { it.kind == "reject_once" } ?: options.firstOrNull { it.kind == "reject_always" }
+                    }
+                }
+            }
+            is Decision.SkipQuestions, is Decision.FormSubmit, is Decision.AllowDelegation -> null
         }
         val outcome = jsonOf("outcome" to if (selected == null) jsonOf("outcome" to "cancelled")
             else jsonOf("outcome" to "selected", "optionId" to selected.id))
@@ -2936,15 +3346,15 @@ internal fun parseAntigravityUsageWindows(quota: JSONObject?): List<RateLimitSum
     val arr = quota.optJSONArray("windows") ?: return emptyList()
     val out = mutableListOf<RateLimitSummary>()
     for (w in arr.objects()) {
-        val label = w.str("label")?.takeIf { it.isNotBlank() } ?: w.str("id") ?: continue
+        val label = w.cleanStr("label") ?: w.cleanStr("id") ?: continue
         val usedPrecise = if (w.has("usedPercentPrecise") && !w.isNull("usedPercentPrecise")) {
             w.optDouble("usedPercentPrecise", Double.NaN).takeIf { !it.isNaN() }?.coerceIn(0.0, 100.0)
         } else null
         val usedPct = w.optInt("usedPercent", -1).takeIf { it >= 0 }
             ?: usedPrecise?.let { kotlin.math.round(it).toInt() }
             ?: continue
-        val resetRaw = w.str("resetTime")
-            ?.takeIf { it.isNotBlank() && !it.startsWith("1970-01-01") }
+        val resetRaw = w.cleanStr("resetTime")
+            ?.takeIf { !it.startsWith("1970-01-01") }
             ?.replace('T', ' ')?.substringBefore('.')?.removeSuffix("Z")?.take(16)
         out += RateLimitSummary(
             label = label,

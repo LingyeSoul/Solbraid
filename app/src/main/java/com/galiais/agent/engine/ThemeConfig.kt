@@ -32,6 +32,10 @@ data class ThemeConfig(
     val codeTheme: String = "auto",
     val codeLineNumbers: Boolean = false,
     val bubbleStyle: String = "auto",
+    val inlineCodeStyle: String = "tinted_pill",
+    val inlineCodeColor: Long = 0L,
+    val linkColor: Long = 0L,
+    val linkStyle: String = "underline",
 ) {
     val isMaterial: Boolean get() = style == STYLE_MATERIAL
 
@@ -58,6 +62,10 @@ data class ThemeConfig(
         .put("codeTheme", codeTheme)
         .put("codeLineNumbers", codeLineNumbers)
         .put("bubbleStyle", bubbleStyle)
+        .put("inlineCodeStyle", inlineCodeStyle)
+        .put("inlineCodeColor", inlineCodeColor)
+        .put("linkColor", linkColor)
+        .put("linkStyle", linkStyle)
 
     /** 统一做白名单与范围校验，保证任何来源的数据都能安全渲染。 */
     fun sanitized(): ThemeConfig = copy(
@@ -81,6 +89,10 @@ data class ThemeConfig(
         codeFontScale = codeFontScale.coerceIn(0.8f, 1.4f).takeIf { !it.isNaN() } ?: 1f,
         codeTheme = codeTheme.takeIf { it in CODE_THEMES } ?: "auto",
         bubbleStyle = bubbleStyle.takeIf { it in BUBBLE_STYLES } ?: "auto",
+        inlineCodeStyle = inlineCodeStyle.takeIf { it in INLINE_CODE_STYLES } ?: "tinted_pill",
+        inlineCodeColor = if (inlineCodeColor == 0L) 0L else inlineCodeColor or 0xFF000000,
+        linkColor = if (linkColor == 0L) 0L else linkColor or 0xFF000000,
+        linkStyle = linkStyle.takeIf { it in LINK_STYLES } ?: "underline",
     )
 
     companion object {
@@ -111,6 +123,8 @@ data class ThemeConfig(
         val DENSITIES = setOf("compact", "standard", "relaxed")
         val CODE_THEMES = setOf("auto", "github-dark", "one-dark", "dracula", "nord", "github-light", "solarized-light")
         val BUBBLE_STYLES = setOf("auto", "neutral", "accent")
+        val INLINE_CODE_STYLES = setOf("tinted_pill", "soft_shadow", "outlined", "plain_text")
+        val LINK_STYLES = setOf("underline", "none", "pill")
 
         fun fromJson(raw: String?, legacyMode: String? = null): ThemeConfig {
             if (raw.isNullOrBlank()) return ThemeConfig(mode = legacyMode ?: "system").sanitized()
@@ -142,6 +156,10 @@ data class ThemeConfig(
                     codeTheme = o.optString("codeTheme", d.codeTheme),
                     codeLineNumbers = o.optBoolean("codeLineNumbers", d.codeLineNumbers),
                     bubbleStyle = o.optString("bubbleStyle", d.bubbleStyle),
+                    inlineCodeStyle = o.optString("inlineCodeStyle", d.inlineCodeStyle),
+                    inlineCodeColor = o.optLong("inlineCodeColor", d.inlineCodeColor),
+                    linkColor = o.optLong("linkColor", d.linkColor),
+                    linkStyle = o.optString("linkStyle", d.linkStyle),
                 ).sanitized()
             } catch (_: Exception) {
                 ThemeConfig(mode = legacyMode ?: "system").sanitized()

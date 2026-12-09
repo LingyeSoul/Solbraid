@@ -113,8 +113,8 @@ android {
         applicationId = "com.galiais.agent"
         minSdk = 28
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.0.3"
+        versionCode = 14
+        versionName = "1.0.4"
         testInstrumentationRunner = "com.galiais.agent.acceptance.DeviceAcceptanceRunner"
         val engines = componentConfig["engines"] as Map<*, *>
         for (id in listOf("codex", "claude", "antigravity")) {
@@ -230,7 +230,7 @@ android {
     }
 
     val explicitReleaseProp = providers.gradleProperty("solbraidReleaseSigningProperties").orNull?.takeIf { it.isNotBlank() }
-    val resolvedReleaseSigningFile: File? = when {
+    val dedicatedReleaseSigningFile: File? = when {
         explicitReleaseProp != null -> rootProject.file(explicitReleaseProp).also {
             require(it.isFile) { "未找到正式发布签名配置文件：$explicitReleaseProp" }
         }
@@ -238,10 +238,11 @@ android {
             System.getenv("SOLBRAID_RELEASE_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
             rootProject.file("release-signing.properties"),
             File(System.getProperty("user.home"), ".galiais/release-signing.properties"),
-            explicitSigningProp?.let { rootProject.file(it) },
         ).firstOrNull { it.isFile }
     }
     val buildingRelease = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+    val resolvedReleaseSigningFile: File? = dedicatedReleaseSigningFile
+        ?: if (buildingRelease) explicitSigningProp?.let { rootProject.file(it) }?.takeIf { it.isFile } else null
     if (resolvedReleaseSigningFile != null) {
         val spec = loadSigningSpec(resolvedReleaseSigningFile, rejectDebugKey = true)
         val releaseSign = signingConfigs.create("solbraidRelease") {

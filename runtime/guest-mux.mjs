@@ -94,8 +94,8 @@ function classifyTurnSignal(msgOrMethod, direction) {
 const CHANNELS = {
   "codex": {
     cmd: "/opt/galiais-codex/usr/lib/chatgpt/resources/codex",
-    // Android 使用原生执行，初始化时也必须覆盖沙箱默认值，避免检查 bubblewrap。
-    args: ["-c", "sandbox_mode=\"danger-full-access\"", "-c", "thread_unload_delay_secs=0", "app-server", "--listen", "stdio://"],
+    // Android 使用原生执行，初始化时也必须覆盖沙箱默认值，避免检查 bubblewrap；同步开启 ultrafast_mode 特性门控。
+    args: ["-c", "sandbox_mode=\"danger-full-access\"", "-c", "thread_unload_delay_secs=0", "-c", "features.ultrafast_mode=true", "app-server", "--listen", "stdio://"],
   },
   "claude": {
     cmd: "/opt/galiais-codex/usr/lib/chatgpt/resources/node",
@@ -114,14 +114,25 @@ const CHANNELS = {
   } : {}),
 };
 
+const PROFILE_CHANNEL_RE = /^(codex|claude):([a-z0-9][a-z0-9_-]{1,31})$/;
+
+function isValidChannel(channel) {
+  return Object.hasOwn(CHANNELS, channel) || PROFILE_CHANNEL_RE.test(String(channel || ""));
+}
+
+function safeChannelFileKey(channel) {
+  return String(channel || "").replace(/[^a-zA-Z0-9._-]/g, "-");
+}
+
 function sockPathFor(channel) {
-  if (!Object.hasOwn(CHANNELS, channel)) throw new Error(`Unsupported mux channel: ${channel}`);
-  if (process.platform === "win32") return `\\\\.\\pipe\\galiais-mux-${process.pid === Number(process.env.GALIAIS_MUX_OWNER_PID) ? process.pid : (process.env.GALIAIS_MUX_PIPE_TAG || "default")}-${channel}`;
-  return path.join(MUX_DIR, `${channel}.sock`);
+  if (!isValidChannel(channel)) throw new Error(`Unsupported mux channel: ${channel}`);
+  const key = safeChannelFileKey(channel);
+  if (process.platform === "win32") return `\\\\.\\pipe\\galiais-mux-${process.pid === Number(process.env.GALIAIS_MUX_OWNER_PID) ? process.pid : (process.env.GALIAIS_MUX_PIPE_TAG || "default")}-${key}`;
+  return path.join(MUX_DIR, `${key}.sock`);
 }
 
 function metaPathFor(channel, ext) {
-  return path.join(MUX_DIR, `${channel}.${ext}`);
+  return path.join(MUX_DIR, `${safeChannelFileKey(channel)}.${ext}`);
 }
 
 function canConnect(sockPath) {
@@ -215,8 +226,29 @@ async function acquireStartupLock(lockPath) {
   }
 }
 
+async function resolveChannelSpec(channel) {
+  if (channel === "codex") return await resolveCodexChannelSpec();
+  if (Object.hasOwn(CHANNELS, channel)) return CHANNELS[channel];
+  const m = PROFILE_CHANNEL_RE.exec(String(channel || ""));
+  if (!m) throw new Error(`Unsupported mux channel: ${channel}`);
+  const [, baseEngine, profileId] = m;
+  const profilesRoot = process.env.SOLBRAID_PROFILES_ROOT || "/opt/solbraid-profiles";
+  const profileRoot = path.join(profilesRoot, profileId);
+  if (baseEngine === "codex") {
+    const baseSpec = await resolveCodexChannelSpec();
+    const codexHome = path.join(profileRoot, "codex");
+    const virtualHome = path.join(profileRoot, "home");
+    fs.mkdirSync(codexHome, {recursive: true, mode: 0o700});
+    fs.mkdirSync(virtualHome, {recursive: true, mode: 0o700});
+    return {...baseSpec, extraEnv: {CODEX_HOME: codexHome, HOME: virtualHome, SOLBRAID_PROFILE_ID: profileId, SOLBRAID_PROFILE_ROOT: profileRoot}};
+  }
+  const claudeConfigDir = path.join(profileRoot, "claude");
+  fs.mkdirSync(claudeConfigDir, {recursive: true, mode: 0o700});
+  return {...CHANNELS.claude, extraEnv: {CLAUDE_CONFIG_DIR: claudeConfigDir, SOLBRAID_PROFILE_ID: profileId, SOLBRAID_PROFILE_ROOT: profileRoot}};
+}
+
 async function runDaemon(channel) {
-  const spec = channel === "codex" ? await resolveCodexChannelSpec() : CHANNELS[channel];
+  const spec = await resolveChannelSpec(channel);
   const sockPath = sockPathFor(channel);
   const stderrFile = metaPathFor(channel, "stderr");
   const lockPath = metaPathFor(channel, "start.lock");
@@ -238,12 +270,12 @@ async function runDaemon(channel) {
   const cliPath = [...await cliPathDirectories(), process.env.PATH || ""].join(":");
   const netCfg = await readDownloadNetwork(HOME).catch(() => null);
   const netEnv = netCfg ? downloadEnvironment(netCfg, process.env) : {};
-  const childEnv = {...process.env, ...netEnv, PATH: cliPath, DISABLE_AUTOUPDATER: "1"};
+  const childEnv = {...process.env, ...netEnv, ...(spec.extraEnv || {}), PATH: cliPath, DISABLE_AUTOUPDATER: "1"};
   for (const [k, v] of Object.entries(childEnv)) {
     if (v === undefined) delete childEnv[k];
   }
 
-  const supportsClientState = channel === "agent-hub" || channel === "claude" || channel === "gateway" ||
+  const supportsClientState = channel === "agent-hub" || channel === "claude" || channel.startsWith("claude:") || channel === "gateway" ||
     (channel === "test" && process.env.GALIAIS_MUX_TEST_CLIENT_STATE === "1");
   let child = null;
   let childRl = null;

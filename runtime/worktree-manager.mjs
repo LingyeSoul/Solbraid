@@ -27,10 +27,12 @@ async function git(args, cwd, timeout = 30_000) {
       maxBuffer: 8 * 1024 * 1024,
       env: {...process.env, GIT_TERMINAL_PROMPT: "0"},
     });
-    return {ok: true, stdout: res.stdout || "", stderr: res.stderr || ""};
+    return {ok: true, timedOut: false, stdout: res.stdout || "", stderr: res.stderr || ""};
   } catch (err) {
+    const timedOut = Boolean(err?.killed || err?.signal === "SIGTERM" || /timed out/i.test(String(err?.message || "")));
     return {
       ok: false,
+      timedOut,
       stdout: err.stdout || "",
       stderr: err.stderr || err.message || String(err),
       code: err.code ?? 1,
@@ -124,6 +126,100 @@ async function ensureMergeTarget(repoRoot, baseBranch, baseCommit) {
   }
   const status = await checkedGit(["status", "--porcelain", "--untracked-files=all"], repoRoot, 10_000);
   if (status.trim()) throw new Error("主工作区有未提交的改动，请先保存或处理后合并");
+}
+
+/** 探测工作目录的 Git 状态，提前告知前端是否支持 Worktree 隔离以及主工作区是否干净。 */
+export async function probeWorkspaceGit({repoCwd} = {}) {
+  const target = repoCwd || path.join(HOME, "workspace");
+  let absCwd;
+  try {
+    absCwd = await fs.realpath(target);
+  } catch (err) {
+    const missing = err?.code === "ENOENT" || err?.code === "ENOTDIR";
+    return {
+      status: missing ? "not_repo" : "unknown",
+      isRepo: false,
+      hasHead: false,
+      canIsolate: false,
+      dirty: false,
+      dirtyCount: 0,
+      dirtyUnknown: false,
+      branch: "",
+      repoRoot: "",
+      reason: missing ? "目录不存在，将按非隔离模式执行" : "目录状态探测失败，派发时将重新校验",
+    };
+  }
+  const top = await git(["rev-parse", "--show-toplevel"], absCwd, 6_000);
+  if (top.timedOut) {
+    return {
+      status: "unknown",
+      isRepo: false,
+      hasHead: false,
+      canIsolate: false,
+      dirty: false,
+      dirtyCount: 0,
+      dirtyUnknown: true,
+      branch: "",
+      repoRoot: "",
+      reason: "Git 状态探测超时，已保留隔离设置并在派发时复核",
+    };
+  }
+  if (!top.ok || !top.stdout.trim()) {
+    const isNotRepo = /not a git repository/i.test(top.stderr || "");
+    return {
+      status: isNotRepo ? "not_repo" : "unknown",
+      isRepo: false,
+      hasHead: false,
+      canIsolate: false,
+      dirty: false,
+      dirtyCount: 0,
+      dirtyUnknown: !isNotRepo,
+      branch: "",
+      repoRoot: "",
+      reason: isNotRepo ? "非 Git 仓库，将直接在当前目录执行" : "Git 仓库状态暂不可用，派发时将重新校验",
+    };
+  }
+  const repoRoot = await fs.realpath(top.stdout.trim()).catch(() => top.stdout.trim());
+  const head = await git(["rev-parse", "HEAD"], repoRoot, 5_000);
+  if (head.timedOut) {
+    return {
+      status: "unknown",
+      isRepo: true,
+      hasHead: false,
+      canIsolate: false,
+      dirty: false,
+      dirtyCount: 0,
+      dirtyUnknown: true,
+      branch: "",
+      repoRoot,
+      reason: "Git 提交状态探测超时，已保留隔离设置并在派发时复核",
+    };
+  }
+  const hasHead = head.ok && Boolean(head.stdout.trim());
+  const branchRes = await git(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot, 5_000);
+  const branch = branchRes.ok ? branchRes.stdout.trim() : "";
+  const statusRes = await git(["status", "--porcelain", "--untracked-files=normal"], repoRoot, 5_000);
+  const dirtyUnknown = statusRes.timedOut || !statusRes.ok;
+  const dirtyLines = statusRes.ok ? statusRes.stdout.split(/\r?\n/).filter(l => l.trim().length > 0) : [];
+  const dirty = dirtyLines.length > 0;
+  return {
+    status: "ok",
+    isRepo: true,
+    hasHead,
+    canIsolate: hasHead,
+    dirty,
+    dirtyCount: dirtyLines.length,
+    dirtyUnknown,
+    branch,
+    repoRoot,
+    reason: !hasHead
+      ? "Git 仓库尚无初始提交，暂不支持 Worktree 隔离"
+      : dirtyUnknown
+        ? "主工作区改动状态探测超时，合并前会自动复核"
+        : dirty
+          ? `主工作区有 ${dirtyLines.length} 项未提交改动，合并工单前需先处理`
+          : "",
+  };
 }
 
 /** 隔离创建失败时停止工单，保留已有目录与分支。 */

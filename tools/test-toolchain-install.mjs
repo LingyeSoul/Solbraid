@@ -6,10 +6,10 @@ import http from 'node:http';
 import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {downloadText, downloadEnvironment, aptDownloadArgs, readDownloadNetwork, saveDownloadNetwork} from '../runtime/download-network.mjs';
+import {downloadText, downloadCandidateUrls, downloadEnvironment, aptDownloadArgs, readDownloadNetwork, saveDownloadNetwork} from '../runtime/download-network.mjs';
 import {fetchAvailableVersions, parseAndroidRepository} from '../runtime/toolchain-versions.mjs';
-import {installToolchain, useToolchainVersion, uninstallToolchain, listToolchains, cancelActiveOperations} from '../runtime/toolchain-hub.mjs';
-import {runCompile} from '../runtime/project-deps-hub.mjs';
+import {installToolchain, useToolchainVersion, uninstallToolchain, listToolchains, cancelActiveOperations, ensurePnpmBinaries} from '../runtime/toolchain-hub.mjs';
+import {runCompile, scanProjectDeps} from '../runtime/project-deps-hub.mjs';
 
 const exec = promisify(execFile);
 const home = await fs.mkdtemp(path.join(os.tmpdir(), 'solbraid-installer-test-'));
@@ -21,6 +21,11 @@ let holdDownload = false;
 const server = http.createServer((req, res) => {
   requests.push(req.url);
   const url = new URL(req.url, 'http://fixture');
+  if (url.pathname === '/fail-primary.tar.gz') {
+    res.writeHead(502);
+    res.end('bad gateway');
+    return;
+  }
   if (url.pathname === '/slow.tar.gz') {
     res.writeHead(200, {'content-length': archive.length});
     res.write(archive.subarray(0, 1));
@@ -141,7 +146,56 @@ try {
   assert.equal((await building).ok, false);
   await new Promise(resolve => setTimeout(resolve, 2100));
   await assert.rejects(fs.access(path.join(project, 'orphan')), {code: 'ENOENT'});
-  console.log('Toolchain installer: isolated config, proxy, cache, download, checksum, activation, rollback, cancellation, Android metadata and Gradle wrapper checks passed.');
+  // 验证 GitHub 镜像优先且自动保留直连回退，避免单镜像失效导致整个工具链不可装
+  assert.deepEqual(
+    downloadCandidateUrls('https://github.com/oven-sh/bun/releases/download/v1/bun.zip', {githubMirrorPrefix: 'https://gh.example'}, ['https://mirror.example/bun.zip']),
+    ['https://gh.example/https://github.com/oven-sh/bun/releases/download/v1/bun.zip', 'https://github.com/oven-sh/bun/releases/download/v1/bun.zip', 'https://mirror.example/bun.zip'],
+  );
+
+  // 验证主源 502 时自动回退到 fallbackUrls 并上报字节进度与镜像主机名
+  await fixtureVersion('1.2.5', {
+    url: 'http://upstream.invalid/fail-primary.tar.gz',
+    fallbackUrls: ['http://upstream.invalid/tool.tar.gz'],
+  });
+  const fallbackEvents = [];
+  const fbResult = await installToolchain({home, id: 'go', version: '1.2.5', baseEnv: env, onProgress: e => fallbackEvents.push(e)});
+  assert.equal(fbResult.ok, true);
+  assert.ok(fallbackEvents.some(e => e.phase === 'download' && e.downloadedBytes > 0), 'Must report real byte progress during download');
+  assert.ok(fallbackEvents.some(e => (e.logLine || '').includes('切换备用下载源')), 'Must log mirror fallback');
+  await uninstallToolchain({home, id: 'go', version: '1.2.5', baseEnv: env});
+
+  // 验证 Maven / Dart / .NET 依赖清单真实解析与真实退出码透传
+  await fs.writeFile(path.join(project, 'pubspec.yaml'), 'name: demo\ndependencies:\n  http: ^1.2.0\ndev_dependencies:\n  test: ^1.25.0\n');
+  await fs.writeFile(path.join(project, 'pom.xml'), '<project><dependencies><dependency><groupId>org.junit</groupId><artifactId>junit</artifactId><version>5.10.0</version><scope>test</scope></dependency></dependencies></project>');
+  await fs.writeFile(path.join(project, 'App.csproj'), '<Project><ItemGroup><PackageReference Include="Newtonsoft.Json" Version="13.0.3" /></ItemGroup></Project>');
+  const scanned = await scanProjectDeps({home, cwd: project});
+  assert.equal(scanned.ecosystems.find(e => e.ecosystem === 'dart').depCount, 2);
+  assert.equal(scanned.ecosystems.find(e => e.ecosystem === 'maven').depCount, 1);
+  assert.equal(scanned.ecosystems.find(e => e.ecosystem === 'dotnet').depCount, 1);
+  await fs.writeFile(path.join(project, 'gradlew'), '#!/bin/sh\nexit 17\n', {mode: 0o755});
+  const failedBuild = await runCompile({home, cwd: project, command: './gradlew', args: ['check']});
+  assert.equal(failedBuild.ok, false);
+  assert.equal(failedBuild.exitCode, 17, 'Compile failure must preserve real non-zero exit code');
+
+  // 验证 pnpm v12 原生 ELF 在 musl 兼容层与缺失 bin 入口场景下自动补齐可执行包装器，避免 spawn .../bin/pnpm ENOENT
+  const pnpmMuslRoot = path.join(home, 'pnpm-musl');
+  await fs.mkdir(path.join(pnpmMuslRoot, 'lib/node_modules/pnpm'), {recursive: true});
+  await fs.writeFile(path.join(pnpmMuslRoot, 'lib/node_modules/pnpm/pnpm'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01]));
+  await ensurePnpmBinaries(pnpmMuslRoot, {hasSystemGlibcLoader: false, hasCompatGlibcDir: true});
+  const muslWrapper = await fs.readFile(path.join(pnpmMuslRoot, 'bin/pnpm'), 'utf8');
+  assert.ok(muslWrapper.includes('/opt/galiais-glibc/lib'), 'Musl rootfs must wrap native glibc pnpm ELF with compat loader');
+
+  const pnpmPlaceholderRoot = path.join(home, 'pnpm-placeholder');
+  await fs.mkdir(path.join(pnpmPlaceholderRoot, 'lib/node_modules/pnpm/bin'), {recursive: true});
+  await fs.mkdir(path.join(pnpmPlaceholderRoot, 'bin'), {recursive: true});
+  await fs.writeFile(path.join(pnpmPlaceholderRoot, 'lib/node_modules/pnpm/pnpm'), '# shebang-less placeholder\nexit 0\n', {mode: 0o755});
+  await fs.writeFile(path.join(pnpmPlaceholderRoot, 'lib/node_modules/pnpm/bin/pnpm.mjs'), 'console.log("12.28.0");\n');
+  await fs.symlink('../lib/node_modules/pnpm/pnpm', path.join(pnpmPlaceholderRoot, 'bin/pnpm'));
+  await ensurePnpmBinaries(pnpmPlaceholderRoot, {hasSystemGlibcLoader: true, hasCompatGlibcDir: false});
+  const jsFallbackWrapper = await fs.readFile(path.join(pnpmPlaceholderRoot, 'bin/pnpm'), 'utf8');
+  assert.ok(jsFallbackWrapper.includes('exec node "$root/lib/node_modules/pnpm/bin/pnpm.mjs"'), 'Shebang-less placeholder must fall back to Node wrapper');
+
+  console.log('Toolchain installer: isolated config, proxy, cache, download, checksum, activation, rollback, cancellation, Android metadata, pnpm wrapper and Gradle wrapper checks passed.');
 } finally {
   cancelActiveOperations();
   server.closeAllConnections();

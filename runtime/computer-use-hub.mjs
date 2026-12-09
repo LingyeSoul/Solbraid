@@ -131,6 +131,11 @@ export function classifyPcActionPolicy(toolAction, params = {}) {
     case "browser":
       if (!act || ["tabs", "read", "screenshot"].includes(act)) return {tier: "observe", highRisk: false};
       return {tier: "operate", highRisk: false};
+    case "debug":
+      if (!act || ["os_info", "logs", "ports", "services", "containers", "network"].includes(act)) {
+        return {tier: "observe", highRisk: false};
+      }
+      return {tier: "admin", highRisk: true, reason: `电脑调试变更动作 (${act}) 需要管理员权限确认`};
     default:
       return {tier: "operate", highRisk: false};
   }
@@ -222,19 +227,20 @@ function waitTcpReady(host, port, timeoutMs = 8000) {
 
 const PC_HTTP_AGENT = new http.Agent({keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 16, maxFreeSockets: 8, noDelay: true});
 const PC_HTTPS_AGENT_STRICT = new https.Agent({keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 16, maxFreeSockets: 8, noDelay: true, rejectUnauthorized: true});
-const PC_HTTPS_AGENT_INSECURE = new https.Agent({keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 16, maxFreeSockets: 8, noDelay: true, rejectUnauthorized: false});
+const PC_HTTPS_AGENT_INSECURE = new https.Agent({keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 16, maxFreeSockets: 8, maxCachedSessions: 0, noDelay: true, rejectUnauthorized: false});
 const PC_PINNED_TLS_AGENTS = new Map();
 const MAX_STREAM_TRANSFER_BYTES = 256 * 1024 * 1024;
 const FILE_CHUNK_BYTES = 512 * 1024;
 
 export class PinnedTlsAgent extends https.Agent {
   constructor(pinnedFp, opts) {
-    super({...opts, rejectUnauthorized: false});
+    // 禁用 TLS 会话缓存：Node.js 复用 TLS 会话时 getPeerCertificate() 返回 {}，会导致后续连接指纹校验为空
+    super({...opts, rejectUnauthorized: false, maxCachedSessions: 0});
     this.pinnedFp = pinnedFp;
   }
 
   createConnection(options, callback) {
-    const sock = super.createConnection({...options, rejectUnauthorized: false});
+    const sock = super.createConnection({...options, rejectUnauthorized: false, session: undefined});
     let finished = false;
     const onError = err => {
       if (finished) return;
@@ -276,6 +282,7 @@ function getPinnedTlsAgent(pinnedFp, timeoutMs) {
     keepAliveMsecs: 30_000,
     maxSockets: 8,
     maxFreeSockets: 4,
+    maxCachedSessions: 0,
     noDelay: true,
     timeout: timeoutMs,
   });

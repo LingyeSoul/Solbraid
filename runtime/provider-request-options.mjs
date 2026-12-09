@@ -1,4 +1,5 @@
 import {applyGatewayEffort} from "./agent-model-options.mjs";
+import {applyExtraBody, enforceMaxImages, interpolateDeep} from "./provider-quirks.mjs";
 
 const protocols = ["openai_chat", "openai_responses", "anthropic_messages", "google_gemini"];
 const protectedFields = new Set(["model", "messages", "input", "contents", "system", "systemInstruction", "instructions", "tools", "stream", "stream_options", "__proto__", "constructor", "prototype"]);
@@ -25,7 +26,7 @@ export function validateRequestOptions(options = {}) {
     const v = parameters[key];
     if (v != null && (typeof v !== "number" || !Number.isFinite(v) || v < range[0] || v > range[1] || (integer.has(key) && !Number.isInteger(v)))) throw new Error(`参数 ${key} 超出允许范围`);
   }
-  const enums = {reasoningEffort: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], verbosity: ["low", "medium", "high"], responseFormat: ["text", "json"], toolChoice: ["auto", "none", "required"], serviceTier: ["auto", "default", "flex", "priority"]};
+  const enums = {reasoningEffort: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], verbosity: ["low", "medium", "high"], responseFormat: ["text", "json"], toolChoice: ["auto", "none", "required"], serviceTier: ["auto", "default", "flex", "priority", "ultrafast"]};
   for (const [key, values] of Object.entries(enums)) if (parameters[key] != null && !values.includes(parameters[key])) throw new Error(`无效的 ${key}`);
   for (const key of ["parallelToolCalls", "store", "includeThoughts"]) if (parameters[key] != null && typeof parameters[key] !== "boolean") throw new Error(`参数 ${key} 必须为布尔值`);
   if (parameters.stop != null && (!Array.isArray(parameters.stop) || parameters.stop.some(s => typeof s !== "string" || !s.length))) throw new Error("停止序列必须为非空字符串数组");
@@ -49,12 +50,16 @@ export function requestProtocol(url) {
 }
 
 /** Apply provider overrides after agent translation, to the actual upstream protocol. */
-export function prepareProviderRequest(provider, address, payload, headers = {}) {
+export function prepareProviderRequest(provider, address, payload, headers = {}, vars = {}) {
   const protocol = provider.protocol?.startsWith("plugin:") ? null : requestProtocol(address);
-  let body = payload && typeof payload === "object" && provider.extraBody ? {...provider.extraBody, ...payload} : payload;
+  const effectiveVars = {model: payload?.model || "", ...vars};
+  let body = payload && typeof payload === "object" && provider.extraBody
+    ? applyExtraBody(payload, provider.extraBody, effectiveVars)
+    : payload;
   if (protocol && !object(body)) throw new Error("模型请求体必须为 JSON 对象");
   if (protocol) body = {...body}; // Preserve legacy defaults and leave plugin payloads unchanged.
   if (!protocol) return {url: address, body, headers, protocol, requestedStream: false};
+  if (provider.maxImages > 0) body = enforceMaxImages(body, protocol, provider.maxImages);
   const options = validateRequestOptions(provider.requestOptions);
   const p = options.parameters;
   const gemini = protocol === "google_gemini", chat = protocol === "openai_chat", responses = protocol === "openai_responses", anthropic = protocol === "anthropic_messages";
@@ -80,12 +85,7 @@ export function prepareProviderRequest(provider, address, payload, headers = {})
   }
   if (p.stop != null && !responses) set(gemini ? "stopSequences" : anthropic ? "stop_sequences" : "stop", p.stop);
   if (p.reasoningEffort != null) {
-    if (responses) body.reasoning = {...body.reasoning, effort: p.reasoningEffort};
-    else if (chat) body.reasoning_effort = p.reasoningEffort;
-    else if (["low", "medium", "high", "xhigh", "max"].includes(p.reasoningEffort)) body = applyGatewayEffort(body, protocol, p.reasoningEffort, body.model || decodeURIComponent(url.pathname));
-    else if (anthropic && p.reasoningEffort === "none") { body.thinking = {type: "disabled"}; if (body.output_config) { body.output_config = {...body.output_config}; delete body.output_config.effort; } }
-    else if (gemini && p.reasoningEffort === "none") body.generationConfig.thinkingConfig = {thinkingBudget: 0};
-    else throw new Error(`协议 ${protocol} 不支持推理强度 ${p.reasoningEffort}`);
+    body = applyGatewayEffort(body, protocol, p.reasoningEffort, body.model || decodeURIComponent(url.pathname));
   }
   if (p.thinkingBudget != null) {
     if (anthropic) {
@@ -114,7 +114,7 @@ export function prepareProviderRequest(provider, address, payload, headers = {})
     if (anthropic && body.tool_choice?.type !== "none") body.tool_choice = {...(body.tool_choice || {type: "auto"}), disable_parallel_tool_use: !p.parallelToolCalls};
   }
   if (chat || responses) { if (p.store != null) body.store = p.store; if (p.serviceTier != null) body.service_tier = p.serviceTier; }
-  body = mergeRequestObjects(body, options.overrides[protocol]);
+  body = mergeRequestObjects(body, interpolateDeep(options.overrides[protocol], effectiveVars));
   if (chat) {
     const custom = options.overrides[protocol] || {};
     if (custom.max_tokens != null && custom.max_completion_tokens != null) throw new Error("不能同时设置 max_tokens 和 max_completion_tokens");

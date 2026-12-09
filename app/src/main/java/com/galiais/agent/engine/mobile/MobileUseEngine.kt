@@ -673,6 +673,38 @@ class MobileUseEngine(
         }
     }
 
+    /** 调试工具箱专用特权命令入口（优先复用 Root / Shizuku 通道；变更命令强制校验高权限开关与急停状态）。 */
+    internal suspend fun runDebugPrivilegedCommand(
+        command: String,
+        timeoutSec: Int = 12,
+        mutating: Boolean = false,
+    ): com.galiais.agent.engine.fs.RootFsDaemon.ExecOutput? = withContext(Dispatchers.IO) {
+        val status = refreshStatus()
+        if (mutating) {
+            check(!status.emergencyStopped) { "手机操控处于急停状态，已禁止写入操作" }
+            check(settings.state.value.mobileUse.enabled) { "请先在「设置 → 手机操控」中启用高权限后再执行变更操作" }
+        }
+        val backend = when {
+            status.rootAvailable -> MobileBackendKind.ROOT
+            status.shizukuAlive && status.shizukuGranted -> MobileBackendKind.SHIZUKU
+            else -> MobileBackendKind.NONE
+        }
+        if (backend == MobileBackendKind.NONE) return@withContext null
+        privilegedExec(backend, command, timeoutSec = timeoutSec, mutating = mutating)
+    }
+
+    /** 调试工具箱专用 UI 层级树抓拍入口（只读，兼容无障碍 / Shizuku / Root）。 */
+    internal suspend fun dumpUiTreeForDebug(maxNodes: Int = 140): Pair<String, List<UiTreeNode>> = withContext(Dispatchers.IO) {
+        val status = refreshStatus()
+        val backend = when {
+            status.accessibilityConnected -> MobileBackendKind.ACCESSIBILITY
+            status.rootAvailable -> MobileBackendKind.ROOT
+            status.shizukuAlive && status.shizukuGranted -> MobileBackendKind.SHIZUKU
+            else -> throw IllegalStateException("请先授权无障碍服务、Shizuku 或 Root 后再抓取界面层级树")
+        }
+        dumpNodesRaw(backend, maxNodes, allWindows = false)
+    }
+
     private suspend fun detectForegroundPackage(backend: MobileBackendKind): String {
         if (!operationForeground && privateDisplay != null) {
             val id = requireNotNull(privateDisplay).id
@@ -1480,7 +1512,27 @@ class MobileUseEngine(
         check(it.isFile) { "自更新组件缺失，请重新准备运行环境" }
     }
 
+    internal fun pruneStaleSelfBuildStagedApks(excludePath: String? = null, minAgeMs: Long = 0L): Int {
+        val stageDir = File(app.cacheDir, "self-build-apks")
+        val files = stageDir.listFiles()?.filter { it.isFile && it.name.endsWith(".apk") } ?: return 0
+        val protectedPaths = buildSet {
+            excludePath?.takeIf { it.isNotBlank() }?.let(::add)
+            pendingSelfBuildInstall.value?.stagedApkPath?.takeIf { it.isNotBlank() }?.let(::add)
+        }
+        val now = System.currentTimeMillis()
+        var removed = 0
+        for (file in files) {
+            if (file.absolutePath in protectedPaths) continue
+            if (minAgeMs > 0L && now - file.lastModified() < minAgeMs) continue
+            if (runCatching { file.delete() }.getOrDefault(false)) removed++
+        }
+        return removed
+    }
+
     suspend fun selfBuildHostStatus(): JSONObject = withContext(Dispatchers.IO) {
+        if (pendingSelfBuildInstall.value == null) {
+            pruneStaleSelfBuildStagedApks(minAgeMs = if (runtimeMode == RUNTIME_MODE_PROOT) 10 * 60_000L else 0L)
+        }
         if (runtimeMode == RUNTIME_MODE_PROOT) return@withContext JSONObject().put("hasBackup", false)
         val script = selfUpdateWatchdog()
         val result = fileManager.rootDaemon.exec(androidHostCommand(
@@ -1528,6 +1580,7 @@ class MobileUseEngine(
         val src = File(root, clean.removePrefix("/")).canonicalFile
         check(src.path.startsWith(root.path + File.separator) && src.isFile) { "未在本地运行环境中找到 APK 文件：$clean" }
         val stageDir = File(app.cacheDir, "self-build-apks").apply { mkdirs() }
+        pruneStaleSelfBuildStagedApks(minAgeMs = if (runtimeMode == RUNTIME_MODE_PROOT) 10 * 60_000L else 0L)
         val staged = File(stageDir, "solbraid-${UUID.randomUUID()}.apk")
         var handedOff = false
         try {
@@ -1642,9 +1695,9 @@ class MobileUseEngine(
                     val command = "SOLBRAID_APP_FILES=${shQuote(app.filesDir.absolutePath)} " +
                         "SOLBRAID_WATCHDOG_ENABLED=${cfg.watchdogEnabled} SOLBRAID_WATCHDOG_TIMEOUT=${cfg.watchdogTimeoutSec} " +
                         "/system/bin/sh ${shQuote(script.absolutePath)} --spawn ${shQuote(staged.absolutePath)}"
-                    handedOff = true
                     val result = fileManager.rootDaemon.exec(androidHostCommand(command), retryOnDisconnect = false)
                     check(result.exitCode == 0) { "启动自更新失败：${result.stdout.take(300)}" }
+                    handedOff = true
                     return@withLock JSONObject(result.stdout.trim())
                 }
                 val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", staged)

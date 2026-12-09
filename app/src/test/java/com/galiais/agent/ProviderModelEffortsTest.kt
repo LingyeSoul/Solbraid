@@ -4,6 +4,11 @@ import com.galiais.agent.engine.CustomProvider
 import com.galiais.agent.engine.ProviderAuthMode
 import com.galiais.agent.engine.ProviderProtocol
 import com.galiais.agent.engine.ModelOption
+import com.galiais.agent.engine.ServiceTierOption
+import com.galiais.agent.engine.mergeReasoningEfforts
+import com.galiais.agent.engine.mergeServiceTiers
+import com.galiais.agent.engine.normalizeModelOptionToken
+import com.galiais.agent.engine.serviceTierDisplayName
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -78,5 +83,49 @@ class ProviderModelEffortsTest {
         val custom = provider().copy(models = listOf(alias.id), modelMap = mapOf(alias.id to reported.id),
             modelEfforts = mapOf(reported.id to listOf("max")))
         assertEquals(listOf("max"), custom.configuredModels(listOf(reported)).single().efforts)
+    }
+
+    @Test fun customEffortsAndUltrafastServiceTiersSurviveSerializationAndMerge() {
+        val configured = provider().copy(
+            modelEfforts = mapOf("gpt-6.1-sol" to listOf("high", "deep_think", "turbo-1")),
+            modelServiceTiers = mapOf("gpt-6.1-sol" to listOf("priority", "ultrafast", "custom_fast")),
+        )
+        val restored = CustomProvider.fromJson(configured.toMetadataJson(), hasApiKey = false)
+        assertEquals(listOf("high", "deep_think", "turbo-1"), restored.reasoningEffortsFor("gpt-6.1-sol"))
+        val tiers = restored.serviceTiersFor("gpt-6.1-sol")
+        assertEquals(listOf("priority", "ultrafast", "custom_fast"), tiers.map { it.id })
+        assertEquals(listOf("Fast", "Ultrafast", "custom_fast"), tiers.map { it.name })
+
+        // 默认合并内置 Fast / Ultrafast / Flex 及用户自定义速度档位
+        val mergedTiers = mergeServiceTiers(
+            reported = listOf(ServiceTierOption("priority", "Fast")),
+            extraCustomIds = listOf("batch_v2", "ultrafast", "bad value!"),
+        )
+        assertEquals(listOf("priority", "ultrafast", "flex", "batch_v2"), mergedTiers.map { it.id })
+        assertEquals("Ultrafast", serviceTierDisplayName("ultrafast"))
+        assertEquals("Fast", serviceTierDisplayName("priority"))
+        assertEquals("Flex", serviceTierDisplayName("flex"))
+        assertEquals("batch_v2", serviceTierDisplayName("batch_v2"))
+
+        // Token 校验与去重
+        assertEquals("custom_1.0", normalizeModelOptionToken("  custom_1.0  "))
+        assertNull(normalizeModelOptionToken("bad/path"))
+        assertNull(normalizeModelOptionToken("has space"))
+        assertEquals(listOf("low", "high", "deep"), mergeReasoningEfforts(listOf("low", "high"), listOf("deep", "high", "bad/id")))
+    }
+
+    @Test fun nonOpenAiProtocolsDoNotAdvertiseOpenAiServiceTiersUnlessExplicitlyConfigured() {
+        val anthropic = provider(ProviderProtocol.ANTHROPIC_MESSAGES)
+        val gemini = provider(ProviderProtocol.GOOGLE_GEMINI)
+        assertTrue(anthropic.serviceTiersFor("claude-sonnet").isEmpty())
+        assertTrue(gemini.serviceTiersFor("gemini-3-pro").isEmpty())
+        assertFalse(anthropic.hasExplicitServiceTiers("claude-sonnet"))
+
+        val explicitAnthropic = anthropic.copy(modelServiceTiers = mapOf("claude-sonnet" to listOf("ultrafast")))
+        assertTrue(explicitAnthropic.hasExplicitServiceTiers("claude-sonnet"))
+        assertEquals(listOf("ultrafast"), explicitAnthropic.serviceTiersFor("claude-sonnet").map { it.id })
+
+        val openAi = provider(ProviderProtocol.OPENAI_RESPONSES)
+        assertEquals(listOf("priority", "ultrafast", "flex"), openAi.serviceTiersFor("gpt-6.2-astra").map { it.id })
     }
 }

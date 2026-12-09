@@ -45,15 +45,17 @@ internal fun DelegationConfigSheet(
     var providerId by rememberSaveable(request?.engine?.id, request?.requestId, parent?.summary?.key?.route) { mutableStateOf(initial.providerId) }
     var model by rememberSaveable(request?.engine?.id, request?.requestId, parent?.summary?.key?.route) { mutableStateOf(initial.model.orEmpty()) }
     var effort by rememberSaveable(request?.engine?.id, request?.requestId, parent?.summary?.key?.route) { mutableStateOf(initial.effort) }
+    var serviceTier by rememberSaveable(request?.engine?.id, request?.requestId, parent?.summary?.key?.route) { mutableStateOf(initial.serviceTier) }
     var saveForSession by rememberSaveable(request?.engine?.id, request?.requestId, parent?.summary?.key?.route) { mutableStateOf(false) }
     val resuming = request?.resumeSessionId != null
     val from = parent?.summary?.key?.engine ?: request?.engine ?: EngineKind.CODEX
     val cwd = request?.cwd ?: parent?.summary?.cwd ?: settings.defaultCwd
-    val draft = DelegationOverride(agentId, providerId, model.takeIf { it.isNotBlank() }, effort).normalized()
+    val draft = DelegationOverride(agentId, providerId, model.takeIf { it.isNotBlank() }, effort, serviceTier)
+        .normalized(settings.customReasoningEfforts, settings.customServiceTiers)
     val preview = snapshot?.edited(draft) ?: resolveDelegationLaunchConfig(
         from, parent, settings, cwd,
         explicitTarget = agentId?.let(EngineKind::of), explicitProviderId = providerId,
-        explicitModel = draft.model, explicitEffort = effort, applyUserDefaults = false,
+        explicitModel = draft.model, explicitEffort = effort, explicitServiceTier = serviceTier, applyUserDefaults = false,
     )
     val target = preview.target
     val hasTargetContext = parent != null || agentId != null
@@ -73,10 +75,24 @@ internal fun DelegationConfigSheet(
         finally { loading = false }
     }
     val capability = models.selectedModel(preview.model)
-    val efforts = capability?.reasoningEfforts() ?: REASONING_EFFORT_VALUES
+    val isCustomTargetProvider = !preview.providerId.isNullOrEmpty()
+    val efforts = if (isCustomTargetProvider) {
+        capability?.reasoningEfforts() ?: mergeReasoningEfforts(REASONING_EFFORT_VALUES, settings.customReasoningEfforts)
+    } else {
+        capability?.reasoningEfforts() ?: REASONING_EFFORT_VALUES
+    }
+    val serviceTiers = if (target.isCodexFamily) {
+        if (isCustomTargetProvider) {
+            capability?.serviceTiers ?: mergeServiceTiers(emptyList(), settings.customServiceTiers, includeBuiltinDefaults = true)
+        } else {
+            mergeServiceTiers(capability?.serviceTiers.orEmpty(), emptyList(), includeBuiltinDefaults = true)
+        }
+    } else emptyList()
     val providerError = if (hasTargetContext) validateDelegationProvider(settings, target, preview.providerId) else null
     val effortError = if (!loading && preview.effort != null && capability != null && preview.effort !in efforts)
         "实际推理强度 ${preview.effort} 不受所选模型支持，请重新选择" else null
+    val tierError = if (!loading && target.isCodexFamily && preview.serviceTier != null && capability != null && serviceTiers.none { it.id == preview.serviceTier })
+        "实际速度档位 ${preview.serviceTier} 不受所选模型支持，请重新选择" else null
     val modelError = if (model.trim().length > 120) "模型 ID 不能超过 120 个字符" else null
     val unavailable = hasTargetContext && available.none { it == target }
     val stillPending = request == null || pending.any { it.engine == request.engine && it.requestId == request.requestId }
@@ -85,23 +101,23 @@ internal fun DelegationConfigSheet(
         title = title, onDismiss = onDismiss,
         footer = {
             PrimaryPillButton(if (request == null) "保存配置" else "按此配置允许", onClick = { onSave(draft, saveForSession) },
-                enabled = stillPending && !unavailable && providerError == null && effortError == null && modelError == null,
+                enabled = stillPending && !unavailable && providerError == null && effortError == null && tierError == null && modelError == null,
                 modifier = Modifier.fillMaxWidth())
         },
     ) {
             Text(
-                if (resuming) "续跑保留子会话上下文，仅可调整模型与推理强度。"
+                if (resuming) "续跑保留子会话上下文，仅可调整模型、推理强度与速度档位。"
                 else "留空项继承父会话或目标默认配置，仅对新委派生效。",
                 style = MaterialTheme.typography.bodySmall, color = G.inkMuted,
             )
             SectionLabel("Agent")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!resuming) SelectableChip("继承父会话", agentId == null, onClick = {
-                    agentId = null; providerId = null; model = ""; effort = null
+                    agentId = null; providerId = null; model = ""; effort = null; serviceTier = null
                 }, role = Role.RadioButton)
                 available.forEach { engine ->
                     SelectableChip(engine.label, agentId == engine.id, onClick = {
-                        if (agentId != engine.id) { agentId = engine.id; providerId = null; model = ""; effort = null }
+                        if (agentId != engine.id) { agentId = engine.id; providerId = null; model = ""; effort = null; serviceTier = null }
                     }, enabled = !resuming || engine == request.target, role = Role.RadioButton)
                 }
             }
@@ -112,13 +128,13 @@ internal fun DelegationConfigSheet(
                     .filter { it.enabled && (!hasTargetContext || it.supportsDelegationAgent(target.id)) }.map { it.id to it.name }
                 choices.forEach { (id, label) ->
                     SelectableChip(label, providerId == id, onClick = {
-                        if (providerId != id) { providerId = id; model = ""; effort = null }
+                        if (providerId != id) { providerId = id; model = ""; effort = null; serviceTier = null }
                     }, enabled = !resuming || id == request.providerId, role = Role.RadioButton)
                 }
             }
             SectionLabel("模型")
             GaliaisTextField(
-                value = model, onValueChange = { model = it; effort = null },
+                value = model, onValueChange = { model = it; effort = null; serviceTier = null },
                 isError = modelError != null,
                 label = { Text("模型 ID（留空继承 / 目标默认）") }, singleLine = true,
                 shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
@@ -132,7 +148,7 @@ internal fun DelegationConfigSheet(
                 val matches = models.filter { model.isBlank() || it.id.contains(model, true) || it.label.contains(model, true) }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     matches.take(12).forEach { option ->
-                        SelectableChip(option.label, model == option.id, onClick = { model = option.id; effort = null }, role = Role.RadioButton)
+                        SelectableChip(option.label, model == option.id, onClick = { model = option.id; effort = null; serviceTier = null }, role = Role.RadioButton)
                     }
                 }
                 if (matches.size > 12) Text("输入模型名称筛选其余 ${matches.size - 12} 项。", color = G.inkMuted, style = MaterialTheme.typography.bodySmall)
@@ -144,16 +160,26 @@ internal fun DelegationConfigSheet(
                     SelectableChip(effortLabel(value), effort == value, onClick = { effort = value }, role = Role.RadioButton)
                 }
             }
+            if (target.isCodexFamily && serviceTiers.isNotEmpty()) {
+                SectionLabel("速度档位")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SelectableChip("继承 / 默认", serviceTier == null, onClick = { serviceTier = null }, role = Role.RadioButton)
+                    serviceTiers.forEach { tier ->
+                        SelectableChip(serviceTierLabel(tier.id, tier.name), serviceTier == tier.id, onClick = { serviceTier = tier.id }, role = Role.RadioButton)
+                    }
+                }
+            }
             if (hasTargetContext) {
                 val route = listOfNotNull(
                     preview.target.label,
                     preview.providerId?.let { if (it.isEmpty()) "官方服务商" else settings.provider(it)?.name ?: "服务商不可用" },
                     preview.model ?: "引擎默认模型",
                     preview.effort?.let(::effortLabel) ?: "模型默认强度",
+                    preview.serviceTier?.let(::serviceTierDisplayName),
                 ).joinToString(" · ")
                 Text("实际执行：$route", style = MaterialTheme.typography.bodySmall, color = G.ink)
             } else Text(formatDelegationRouteSummary(draft, settings), style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
-            listOfNotNull(providerError, effortError, modelError).forEach { Text(it, color = G.danger, style = MaterialTheme.typography.bodySmall) }
+            listOfNotNull(providerError, effortError, tierError, modelError).forEach { Text(it, color = G.danger, style = MaterialTheme.typography.bodySmall) }
             if (request != null) {
                 Text("工作目录：$cwd", style = MaterialTheme.typography.bodySmall, color = G.ink)
                 if (target == EngineKind.CLAUDE) Text(
@@ -174,12 +200,13 @@ fun DelegationApprovalSheet(app: GaliaisApplication, request: PendingRequest.Del
         return
     }
     DelegationConfigSheet(
-        app, "调整子代理并批准", DelegationOverride(request.target.id, request.providerId, request.model, request.effort),
+        app, "调整子代理并批准", DelegationOverride(request.target.id, request.providerId, request.model, request.effort, request.serviceTier),
         parent = snapshot.parent, request = request, snapshot = snapshot, onDismiss = onDismiss,
     ) { override, save ->
         app.conversations.resolve(request, Decision.AllowDelegation(
             target = override.agentId?.let(EngineKind::of),
             providerId = override.providerId, model = override.model, effort = override.effort,
+            serviceTier = override.serviceTier,
             saveAsSessionOverride = save,
         ))
         onDismiss()
@@ -288,7 +315,7 @@ fun DelegationsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item(key = "header", contentType = "header") {
                 Text("子代理", style = MaterialTheme.typography.titleLarge, color = G.ink)
-                Text("可进入运行中的子会话查看进度或处理审批。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                Text("当前会话自动委派的子代理，可进入查看进度或处理审批；如需用户主导拆解并隔离并行，请使用 Super-Agent 编排。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
             }
             if (parent?.summary?.parent == null) item(key = "route-config", contentType = "route-card") {
                 CrispCard {

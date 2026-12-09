@@ -11,13 +11,17 @@ import org.json.JSONObject
 const val DELEGATE_TO_CODEX = "delegate_to_codex"
 
 /** 官方 Claude Agent SDK（经 Linux 环境内 claude-host.mjs）适配器。 */
-class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
-    override val kind = EngineKind.CLAUDE
+class ClaudeEngine(
+    private val repo: ConversationRepository,
+    override val kind: EngineKind = EngineKind.CLAUDE,
+) : EngineAdapter {
     private val runtime get() = repo.runtime
     private val settings get() = repo.settings
     /** 已在 claude-host 中打开（有活动 SDK 查询）的会话。 */
     private val connected = mutableSetOf<String>()
     private val newSessions = mutableSetOf<String>()
+    /** 仅存在于本机内存、尚未向 claude-host 落盘过任何消息的全新懒初始化会话（首次发送可跳过 session/hasTranscript 探测）。 */
+    private val brandNewLocalSessions = mutableSetOf<String>()
     private val awaitingFirstResult = mutableSetOf<String>()
     private val modelCatalogs = mutableMapOf<String?, List<ModelOption>>()
     /** 每个会话当前流式输出的 API 消息 id，用于把 stream_event 与最终 assistant 消息对齐。 */
@@ -48,8 +52,27 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
     private val networkRetryCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val networkRetryJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val userInterruptedSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** 按会话记录每个 task_id 最新处理过的字典序 run_id，忽略恢复期迟到旧帧。 */
+    private val lastRunIdByTask = mutableMapOf<String, MutableMap<String, String>>()
+    /** 按会话记录已入账的累计 total_cost_usd，避免兜底路径将跨轮累计费用重复记账。 */
+    private val lastBilledCumulativeCostUsd = mutableMapOf<String, Double>()
+    /** 记录单 MCP 服务器权限覆写（conversationId/"*" -> serverName -> mode），重开面板不丢失选中态。 */
+    private val mcpPermissionOverrides = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, String?>>()
 
-    private fun key(sessionId: String) = ConversationKey(EngineKind.CLAUDE, sessionId)
+    fun mcpPermissionOverride(serverName: String, key: ConversationKey? = null): String? {
+        val k = key?.id ?: "*"
+        return mcpPermissionOverrides[k]?.get(serverName) ?: mcpPermissionOverrides["*"]?.get(serverName)
+    }
+
+    private fun isSessionApiKeyPayg(key: ConversationKey): Boolean {
+        val src = repo.state(key)?.claudeApiKeySource?.trim()?.lowercase()
+        if (!src.isNullOrBlank()) {
+            return src in setOf("anthropic_api_key", "apikeyhelper", "/login managed key")
+        }
+        return settings.state.value.hasClaudeKey && !settings.state.value.hasClaudeOauthToken
+    }
+
+    private fun key(sessionId: String) = ConversationKey(kind, sessionId)
     private suspend fun call(method: String, params: JSONObject? = null) = runtime.requestObject(kind, method, params)
 
     override suspend fun list(): List<ConversationSummary> = listSessions(includeArchived = false)
@@ -259,10 +282,18 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                             }
                         }
                         val messageId = body.optString("id", message.optString("uuid"))
+                        val isApiErr = isClaudeApiErrorMessage(message)
                         body.arr("content").objects().forEachIndexed { index, block ->
                             val id = "$messageId:$index"
                             when (block.optString("type")) {
-                                "text" -> upsertLocal(TimelineItem.AgentMessage(id, block.optString("text")))
+                                "text" -> {
+                                    val txt = block.optString("text")
+                                    if (isApiErr) {
+                                        if (txt.isNotBlank()) upsertLocal(TimelineItem.Notice(id, txt, error = true))
+                                    } else {
+                                        upsertLocal(TimelineItem.AgentMessage(id, txt))
+                                    }
+                                }
                                 "thinking" -> block.str("thinking")?.takeIf { it.isNotBlank() }?.let { thinkingText ->
                                     upsertLocal(TimelineItem.Reasoning(id = id, text = thinkingText, streaming = false))
                                 }
@@ -419,7 +450,12 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         require(settings.state.value.trustedProjects.any { normalizeDir(it) == normCwd }) { "尚未信任此项目，不能加载它的 Claude Code 配置" }
         val state = settings.state.value
         val resolvedMode = permissionMode ?: state.claudePermissionMode
-        val thinkingDisplay = if ((reasoningSummary ?: state.defaultReasoningSummaryFor(kind)) == "none") "omitted" else "summarized"
+        val effectiveSummary = reasoningSummary ?: state.defaultReasoningSummaryFor(kind)
+        val thinkingDisplay: String? = when (effectiveSummary) {
+            "none" -> "omitted"
+            "detailed" -> "summarized"
+            else -> null
+        }
         val extraDirsArr = JSONArray(additionalDirectories)
         // The custom provider's upstream may not search by itself; the host then searches and returns pages to the model.
         val webSearchConfig = if (providerId != null && state.webSearchEnabled && state.webSearchApi != "none") {
@@ -454,6 +490,9 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                 "promptCacheTtl" to state.claudePromptCacheTtl,
                 "commitAttribution" to state.claudeCommitAttribution,
                 "artifactsEnabled" to state.artifactsModeEnabled,
+                "fallbackModel" to state.claudeFallbackModel,
+                "maxBudgetUsd" to state.claudeMaxBudgetUsd,
+                "precomputeCompactionEnabled" to state.claudePrecomputeCompaction,
             )
         }
         val officialModel = model?.takeIf { it.isNotBlank() }
@@ -464,7 +503,10 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
             "webSearch" to webSearch,
             "ultracode" to ultracode, "promptSuggestions" to true, "additionalDirectories" to extraDirsArr,
             "promptCacheTtl" to state.claudePromptCacheTtl, "commitAttribution" to state.claudeCommitAttribution,
-            "artifactsEnabled" to state.artifactsModeEnabled)
+            "artifactsEnabled" to state.artifactsModeEnabled,
+            "fallbackModel" to state.claudeFallbackModel,
+            "maxBudgetUsd" to state.claudeMaxBudgetUsd,
+            "precomputeCompactionEnabled" to state.claudePrecomputeCompaction)
     }
 
     private fun applyInitMetadata(key: ConversationKey, init: JSONObject?) {
@@ -483,7 +525,24 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         val fastState = init.str("fast_mode_state")
         val fastReason = init.str("fast_mode_disabled_reason")
         val cliVer = init.str("claude_code_version")
-        if (style != null || styles.isNotEmpty() || accountSummary != null || fastState != null || fastReason != null || cliVer != null) {
+        val apiKeySource = init.str("apiKeySource")
+        val caps = init.optJSONArray("capabilities")?.strings()?.toSet().orEmpty()
+        val pluginErrs = init.optJSONArray("plugin_errors")?.let { arr ->
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val el = arr.opt(i)
+                    val s = when (el) {
+                        is String -> el.takeIf { it.isNotBlank() }
+                        is JSONObject -> listOfNotNull(el.str("plugin") ?: el.str("name"), el.str("error") ?: el.str("message") ?: el.str("reason")).joinToString(": ").takeIf { it.isNotBlank() }
+                        else -> null
+                    }
+                    if (s != null) add(s)
+                }
+            }
+        }.orEmpty()
+        if (style != null || styles.isNotEmpty() || accountSummary != null || fastState != null ||
+            fastReason != null || cliVer != null || apiKeySource != null || caps.isNotEmpty() || pluginErrs.isNotEmpty()
+        ) {
             repo.update(key) { st ->
                 st.copy(
                     outputStyle = style ?: st.outputStyle,
@@ -492,6 +551,9 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                     fastModeState = fastState ?: st.fastModeState,
                     fastModeDisabledReason = fastReason ?: st.fastModeDisabledReason,
                     claudeCodeVersion = cliVer ?: st.claudeCodeVersion,
+                    claudeApiKeySource = apiKeySource ?: st.claudeApiKeySource,
+                    claudeCapabilities = if (caps.isNotEmpty()) st.claudeCapabilities + caps else st.claudeCapabilities,
+                    claudePluginErrors = if (pluginErrs.isNotEmpty()) pluginErrs else st.claudePluginErrors,
                 )
             }
         }
@@ -512,6 +574,9 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         val options = sessionOptions(cwd, providerId, state.model, state.effort, state.permissionMode,
             state.reasoningSummary, state.fastMode, state.webSearch, state.additionalDirectories, state.ultracode)
         if (forTerminal && key.id in connected && !state.running) releaseIdle(key)
+        if (key.id in brandNewLocalSessions) {
+            return options.put("sessionId", key.id)
+        }
         // SDK 在首条消息前可能尚未创建记录，只有本进程刚创建的会话可沿用 ID 首次启动。
         if (key.id in newSessions) {
             val saved = call("session/hasTranscript", jsonOf("sessionId" to key.id, "cwd" to cwd))
@@ -561,7 +626,8 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
             else options.reasoningSummary ?: restoredOptions?.reasoningSummary ?: state.defaultReasoningSummaryFor(kind)
         // 普通创建/历史恢复沿用既有配置；仅对本次显式指定的强度做能力校验。
         if (options.effort != null) {
-            require(effort in modelsForProvider(providerId).selectedModel(model)?.reasoningEfforts().orEmpty()) {
+            val allowed = modelsForProvider(providerId).selectedModel(model)?.reasoningEfforts().orEmpty()
+            require(effort in allowed) {
                 "当前模型不支持所选推理强度"
             }
         }
@@ -672,6 +738,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                     "content" to NETWORK_CONTINUATION_PROMPT,
                 ))
                 newSessions -= key.id
+                brandNewLocalSessions -= key.id
                 if (started.optString("messageId").isNotBlank()) {
                     repo.update(key) { it.copy(running = true) }
                 }
@@ -684,7 +751,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                     scheduleNetworkRetry(key, msg, nextAttempt, reconnectSession = true)
                 } else {
                     networkRetryCounts.remove(key.id)
-                    val finalMsg = "${formatAgentNetworkReason(msg)}，已自动重试 $nextAttempt 次仍失败：${msg.take(200)}"
+                    val finalMsg = "${formatAgentNetworkReason(msg)}，已自动重试 $nextAttempt 次仍失败：$msg"
                     repo.upsertItem(key, TimelineItem.Notice("net-retry-fail-${newId()}", finalMsg, error = true))
                     repo.update(key) { it.copy(running = false, turnStartedAt = null, focusText = null) }
                     turnWaiters.remove(key.id)?.completeExceptionally(IllegalStateException(finalMsg))
@@ -698,7 +765,6 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
     override suspend fun send(key: ConversationKey, text: String, attachments: List<ImageAttachment>) = repo.withEngineOperation(kind.id) {
         userInterruptedSessions.remove(key.id)
         cancelNetworkRetry(key.id)
-        ensureOpen(key)
         val content: Any = if (attachments.isEmpty()) text else JSONArray().apply {
             for (att in attachments) {
                 put(jsonOf(
@@ -718,7 +784,6 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
     suspend fun sendWithDocument(key: ConversationKey, text: String, docName: String, mimeType: String, base64OrPlain: String, isPdf: Boolean) = repo.withEngineOperation(kind.id) {
         userInterruptedSessions.remove(key.id)
         cancelNetworkRetry(key.id)
-        ensureOpen(key)
         val source = if (isPdf) {
             jsonOf("type" to "base64", "media_type" to "application/pdf", "data" to base64OrPlain)
         } else {
@@ -738,24 +803,41 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
 
     private suspend fun startTurn(key: ConversationKey, outgoing: TimelineItem.UserMessage, content: Any, preview: String) {
         check(repo.state(key)?.running != true) { "该会话正在执行，请先停止后重试" }
-        // Publish the prompt and running state before the RPC: stream/result events can
-        // arrive before its response, and must remain authoritative after completion.
+        val previousSummary = repo.state(key)?.summary
+        val needsConnect = key.id !in connected
+        // 先行乐观上屏用户气泡与运行态，再建立或复接 Claude Code 子进程，彻底消除点击重发/重试后 3-6 秒界面无反应的卡顿感。
         repo.upsertItem(key, outgoing)
         repo.update(key) { state ->
             // 只有尚未产出首轮结果的新会话才用首条消息临时命名，首轮结束后再刷新为 CLI 生成的标题。
             val title = if (key.id in awaitingFirstResult && state.summary.title == "新会话") preview else state.summary.title
-            state.copy(running = true, turnStartedAt = System.currentTimeMillis(), focusText = null, summary = state.summary.copy(title = title, preview = state.summary.preview.ifBlank { preview }))
+            state.copy(
+                running = true,
+                turnStartedAt = System.currentTimeMillis(),
+                focusText = if (needsConnect) "正在连接 Claude Code…" else null,
+                summary = state.summary.copy(title = title, preview = state.summary.preview.ifBlank { preview }),
+            )
         }
         try {
+            ensureOpen(key)
+            if (needsConnect) {
+                repo.update(key) { st -> if (st.focusText == "正在连接 Claude Code…") st.copy(focusText = null) else st }
+            }
             val started = call("turn/start", jsonOf("sessionId" to key.id, "clientMessageId" to outgoing.id, "content" to content))
             newSessions -= key.id
+            brandNewLocalSessions -= key.id
             val messageId = started.str("messageId") ?: outgoing.id
             if (messageId != outgoing.id) repo.mutateItem(key, outgoing.id, { null }) {
                 if (it is TimelineItem.UserMessage) it.copy(id = messageId) else it
             }
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             repo.update(key) { state ->
-                state.copy(running = false, items = if (state.items.lastOrNull()?.id == outgoing.id) state.items.dropLast(1) else state.items)
+                state.copy(
+                    running = false,
+                    turnStartedAt = null,
+                    focusText = if (state.focusText == "正在连接 Claude Code…") null else state.focusText,
+                    summary = previousSummary ?: state.summary,
+                    items = if (state.items.lastOrNull()?.id == outgoing.id) state.items.dropLast(1) else state.items,
+                )
             }
             throw error
         }
@@ -792,8 +874,11 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         cancelNetworkRetry(key.id)
         runCatching { call("session/close", jsonOf("sessionId" to key.id)) }
         connected -= key.id
-        call("session/delete", jsonOf("sessionId" to key.id, "cwd" to repo.state(key)?.summary?.cwd))
+        if (key.id !in brandNewLocalSessions) {
+            call("session/delete", jsonOf("sessionId" to key.id, "cwd" to repo.state(key)?.summary?.cwd))
+        }
         newSessions -= key.id
+        brandNewLocalSessions -= key.id
         settings.setClaudeSessionProvider(key.id, null)
         awaitingFirstResult -= key.id
         sessionCumulativeTokens.remove(key.id)
@@ -803,37 +888,8 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         send(key, "/compact")
     }
 
-    /** 官方 Claude Agent SDK 原生会话分叉（sdk.forkSession），保留当前服务商/模型/目录。 */
-    override suspend fun fork(key: ConversationKey): ConversationKey {
-        val current = repo.state(key)
-        val cwd = current?.summary?.cwd
-        val res = call("session/fork", jsonOf("sessionId" to key.id, "cwd" to cwd))
-        val newKey = key(res.getString("sessionId"))
-        settings.setClaudeSessionProvider(newKey.id, current?.providerId)
-        repo.update(newKey) { state ->
-            state.copy(
-                summary = ConversationSummary(
-                    key = newKey,
-                    title = (current?.summary?.title?.takeIf { it.isNotBlank() }?.let { "$it（分支）" }) ?: "分支会话",
-                    preview = current?.summary?.preview ?: "",
-                    cwd = cwd,
-                    updatedAt = System.currentTimeMillis(),
-                    parent = key,
-                    parentKind = ConversationParentKind.FORK,
-                ),
-                loaded = false,
-                providerId = current?.providerId,
-                model = current?.model,
-                effort = current?.effort,
-                permissionMode = current?.permissionMode ?: settings.state.value.claudePermissionMode,
-                reasoningSummary = current?.reasoningSummary,
-                fastMode = current?.fastMode,
-                webSearch = current?.webSearch,
-            )
-        }
-        repo.persistOptions(newKey)
-        return newKey
-    }
+    /** 官方 Claude Agent SDK 原生会话分叉（sdk.forkSession），保留当前服务商/模型/目录/标题。 */
+    override suspend fun fork(key: ConversationKey): ConversationKey = forkUpTo(key)
 
     /** 实时切换 Claude Code 权限模式（5 档：default / acceptEdits / plan / auto / bypassPermissions）。 */
     suspend fun setPermissionMode(key: ConversationKey, mode: String) {
@@ -861,32 +917,69 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         )
     }
 
+    internal data class ClaudeRevertResult(
+        val key: ConversationKey,
+        val needsSinglePageRefill: Boolean = false,
+        val cleanupOldKey: (() -> Unit)? = null,
+    )
+
     /**
      * 将 Claude Code 会话历史回退到指定用户消息之前（用于编辑重发与轮次撤销）：
-     * - 若前面仍有历史轮次：使用官方 `sdk.forkSession(..., { upToMessageId })` 生成截断后的干净分支并回收旧会话；
-     * - 若回退的是第 1 轮：销毁旧会话并按原配置重建全新会话；
-     * - 若目标消息尚未落盘（例如上次发送失败）：原地清理本地时间线即可。
+     * - 若目标消息尚未落盘（例如上次发送失败或纯内存新会话）：原地清理本地时间线并保留热进程（<20ms）；
+     * - 若回退的是第 1 轮：异步清理旧 transcript 并惰性生成全新本地会话键（不阻塞等待 3-6s CLI 冷启动）；
+     * - 若前面仍有历史轮次：使用官方 `sdk.forkSession(..., { upToMessageId })` 生成截断后的干净分支，
+     *   按 `uuidMap` 重映射可见轮次 UUID、分页游标、原图与执行计划，并延后删除旧键避免路由替换闪白。
      */
-    suspend fun revertBeforeTurn(
+    internal suspend fun revertBeforeTurn(
         key: ConversationKey,
         userMessageId: String,
         userTurnIndex: Int,
+        userTurnIndexFromTail: Int = -1,
+        beforeText: String = "",
+        currentCursor: String? = null,
         retainedItems: List<TimelineItem>,
         retainedDurations: Map<String, Long>,
         rewindFiles: Boolean = false,
-    ): ConversationKey {
+        restoreMessage: TimelineItem.UserMessage? = null,
+        restoreAttachments: List<ImageAttachment> = emptyList(),
+    ): ClaudeRevertResult {
         val current = repo.state(key) ?: error("会话不存在")
         val cwd = current.summary.cwd ?: settings.state.value.defaultCwd
+        if (key.id in brandNewLocalSessions && !rewindFiles) {
+            repo.update(key) { st ->
+                st.copy(
+                    items = retainedItems,
+                    historyCursor = null,
+                    running = false,
+                    activeTurnId = null,
+                    turnStartedAt = null,
+                    turnDurations = retainedDurations,
+                    turnDiff = null,
+                    tokenUsage = null,
+                    plan = emptyList(),
+                    planExplanation = null,
+                    focusText = null,
+                    reverting = false,
+                    revertedMessage = restoreMessage,
+                    revertedAttachments = restoreAttachments,
+                )
+            }
+            if (retainedItems.isEmpty()) repo.invalidateSnapshot(key)
+            return ClaudeRevertResult(key)
+        }
         if (rewindFiles && key.id !in connected) {
             ensureOpen(key)
         }
-        connected -= key.id
         val res = call(
             "session/revertBefore",
             jsonOf(
                 "sessionId" to key.id,
                 "beforeMessageId" to userMessageId,
                 "userTurnIndex" to userTurnIndex,
+                "userTurnIndexFromTail" to userTurnIndexFromTail,
+                "beforeText" to beforeText,
+                "cursor" to currentCursor,
+                "allowLocalFallback" to true,
                 "cwd" to cwd,
                 "title" to current.summary.title.takeUnless { it in setOf("新会话", "未命名会话") },
                 "rewindFiles" to rewindFiles,
@@ -897,35 +990,38 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                 val newId = res.getString("sessionId")
                 val newKey = key(newId)
                 val remappedUserUuids = res.optJSONArray("userMessageUuids")?.strings().orEmpty()
-                val oldToNewUserId = mutableMapOf<String, String>()
-                var userIdx = 0
-                val remappedItems = retainedItems.map { item ->
-                    if (item is TimelineItem.UserMessage) {
-                        val mappedUuid = remappedUserUuids.getOrNull(userIdx++)
-                        if (!mappedUuid.isNullOrBlank()) {
-                            oldToNewUserId[item.id] = mappedUuid
-                            item.copy(id = mappedUuid)
-                        } else item
-                    } else item
+                val uuidMap = buildMap<String, String> {
+                    val obj = res.optJSONObject("uuidMap")
+                    if (obj != null) {
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val v = obj.str(k)
+                            if (!v.isNullOrBlank()) put(k, v)
+                        }
+                    }
                 }
-                val remappedDurations = buildMap {
-                    retainedDurations.forEach { (k, v) -> put(oldToNewUserId[k] ?: k, v) }
-                }
+                val remapped = remapClaudeRetainedTimeline(
+                    retainedItems = retainedItems,
+                    retainedDurations = retainedDurations,
+                    uuidMap = uuidMap,
+                    fallbackUserUuids = remappedUserUuids,
+                )
+                val remappedCursor = res.str("remappedCursor")
+                val needsRefill = remapped.items.isEmpty() && (res.optInt("retainedCount", 0) > 0 || currentCursor != null)
                 connected -= key.id
-                sessionCumulativeTokens.remove(key.id)
-                claudeTasks.remove(key.id)
-                latestPlanFile.remove(key.id)
+                repo.copyMappedConversationMetadata(key, newKey, remapped.oldToNewUserId)
                 settings.setClaudeSessionProvider(newKey.id, current.providerId)
-                settings.setClaudeSessionProvider(key.id, null)
-                settings.removeConversationOptions(key)
+                repo.replaceGroupMember(key, newKey)
                 repo.update(newKey) {
                     ConversationState(
                         summary = current.summary.copy(
                             key = newKey,
                             updatedAt = System.currentTimeMillis(),
                         ),
-                        items = remappedItems,
-                        loaded = remappedUserUuids.size == retainedItems.count { it is TimelineItem.UserMessage },
+                        items = remapped.items,
+                        historyCursor = if (remapped.items.isNotEmpty()) remappedCursor else null,
+                        loaded = true,
                         running = false,
                         activeTurnId = null,
                         providerId = current.providerId,
@@ -934,49 +1030,116 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                         permissionMode = current.permissionMode,
                         reasoningSummary = current.reasoningSummary,
                         fastMode = current.fastMode,
-                        turnDurations = remappedDurations,
+                        turnDurations = remapped.durations,
                         arenaGroupId = current.arenaGroupId,
+                        additionalDirectories = current.additionalDirectories,
+                        ultracode = current.ultracode,
+                        outputStyle = current.outputStyle,
+                        availableOutputStyles = current.availableOutputStyles,
+                        claudeAccountSummary = current.claudeAccountSummary,
+                        fastModeState = current.fastModeState,
+                        fastModeDisabledReason = current.fastModeDisabledReason,
+                        claudeCodeVersion = current.claudeCodeVersion,
+                        claudeApiKeySource = current.claudeApiKeySource,
+                        claudeCapabilities = current.claudeCapabilities,
+                        reverting = needsRefill,
+                        revertedMessage = restoreMessage,
+                        revertedAttachments = restoreAttachments,
                     )
                 }
                 repo.persistOptions(newKey)
-                repo.remove(key)
-                newKey
+                ClaudeRevertResult(
+                    key = newKey,
+                    needsSinglePageRefill = needsRefill,
+                    cleanupOldKey = {
+                        sessionCumulativeTokens.remove(key.id)
+                        claudeTasks.remove(key.id)
+                        latestPlanFile.remove(key.id)
+                        settings.setClaudeSessionProvider(key.id, null)
+                        settings.removeConversationOptions(key)
+                        repo.invalidateSnapshot(key)
+                        repo.remove(key)
+                    },
+                )
             }
             "reset" -> {
                 connected -= key.id
-                sessionCumulativeTokens.remove(key.id)
-                claudeTasks.remove(key.id)
-                latestPlanFile.remove(key.id)
-                settings.setClaudeSessionProvider(key.id, null)
-                settings.removeConversationOptions(key)
-                val newKey = createSession(
-                    cwd = cwd,
-                    options = CreateOptions(
-                        providerId = current.providerId ?: "",
+                // 惰性重建本地会话键：不再在回退瞬间同步拉起 Claude CLI 子进程（省去 2-6 秒冷启动阻塞），
+                // 等用户真正发送下一条消息时再由 ensureOpen 按当前全部配置启动。
+                val newKey = key(newId())
+                newSessions += newKey.id
+                brandNewLocalSessions += newKey.id
+                awaitingFirstResult += newKey.id
+                settings.setClaudeSessionProvider(newKey.id, current.providerId)
+                repo.replaceGroupMember(key, newKey)
+                repo.update(newKey) {
+                    ConversationState(
+                        summary = ConversationSummary(
+                            key = newKey,
+                            title = "新会话",
+                            preview = "",
+                            cwd = cwd,
+                            updatedAt = System.currentTimeMillis(),
+                            parent = current.summary.parent,
+                            parentKind = current.summary.parentKind,
+                        ),
+                        items = emptyList(),
+                        historyCursor = null,
+                        loaded = true,
+                        running = false,
+                        activeTurnId = null,
+                        providerId = current.providerId,
                         model = current.model,
-                        parent = current.summary.parent,
-                        parentKind = current.summary.parentKind,
-                        allowDelegation = settings.state.value.delegationEnabled && current.summary.parent == null,
-                    ),
-                    restoredOptions = ConversationOptions.from(current),
-                )
-                repo.update(newKey) { st ->
-                    st.copy(
                         effort = current.effort,
                         permissionMode = current.permissionMode,
                         reasoningSummary = current.reasoningSummary,
                         fastMode = current.fastMode,
                         arenaGroupId = current.arenaGroupId,
+                        additionalDirectories = current.additionalDirectories,
+                        ultracode = current.ultracode,
+                        outputStyle = current.outputStyle,
+                        availableOutputStyles = current.availableOutputStyles,
+                        claudeAccountSummary = current.claudeAccountSummary,
+                        fastModeState = current.fastModeState,
+                        fastModeDisabledReason = current.fastModeDisabledReason,
+                        claudeCodeVersion = current.claudeCodeVersion,
+                        claudeApiKeySource = current.claudeApiKeySource,
+                        claudeCapabilities = current.claudeCapabilities,
+                        reverting = false,
+                        revertedMessage = restoreMessage,
+                        revertedAttachments = restoreAttachments,
                     )
                 }
                 repo.persistOptions(newKey)
-                repo.remove(key)
-                newKey
+                ClaudeRevertResult(
+                    key = newKey,
+                    needsSinglePageRefill = false,
+                    cleanupOldKey = {
+                        sessionCumulativeTokens.remove(key.id)
+                        claudeTasks.remove(key.id)
+                        latestPlanFile.remove(key.id)
+                        newSessions -= key.id
+                        brandNewLocalSessions -= key.id
+                        awaitingFirstResult -= key.id
+                        settings.setClaudeSessionProvider(key.id, null)
+                        settings.removeConversationOptions(key)
+                        repo.invalidateSnapshot(key)
+                        repo.remove(key)
+                    },
+                )
             }
             else -> {
+                val nextCursor = if (retainedItems.isNotEmpty()) res.str("remappedCursor") ?: currentCursor else null
+                val needsRefill = retainedItems.isEmpty() && currentCursor != null
                 repo.update(key) { st ->
                     st.copy(
+                        summary = if (retainedItems.isEmpty() && !needsRefill) {
+                            st.summary.copy(title = "新会话", preview = "", updatedAt = System.currentTimeMillis())
+                        } else {
+                            st.summary.copy(updatedAt = System.currentTimeMillis())
+                        },
                         items = retainedItems,
+                        historyCursor = nextCursor,
                         running = false,
                         activeTurnId = null,
                         turnStartedAt = null,
@@ -984,9 +1147,14 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                         turnDiff = null,
                         plan = emptyList(),
                         planExplanation = null,
+                        focusText = null,
+                        reverting = needsRefill,
+                        revertedMessage = restoreMessage,
+                        revertedAttachments = restoreAttachments,
                     )
                 }
-                key
+                if (retainedItems.isEmpty() && !needsRefill) repo.invalidateSnapshot(key)
+                ClaudeRevertResult(key = key, needsSinglePageRefill = needsRefill)
             }
         }
     }
@@ -1027,7 +1195,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         }.getOrElse { err ->
             val st = key?.let { repo.state(it) }
             return EngineUsageReport(
-                engine = EngineKind.CLAUDE,
+                engine = kind,
                 sessionTokens = st?.tokenUsage?.sessionTotalTokens ?: st?.tokenUsage?.totalTokens,
                 note = err.message ?: "请先发送一条消息以连接 Claude Code 会话后再查询实时配额",
             )
@@ -1052,7 +1220,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         val plan = usage.str("subscription_type") ?: acct?.str("subscriptionType") ?: acct?.str("apiProvider")
         val account = listOfNotNull(acct?.str("email"), acct?.str("organization")).joinToString(" · ").takeIf { it.isNotBlank() }
         return EngineUsageReport(
-            engine = EngineKind.CLAUDE,
+            engine = kind,
             planLabel = plan,
             accountLabel = account,
             rateLimitsAvailable = usage.optBoolean("rate_limits_available", windows.isNotEmpty()),
@@ -1139,7 +1307,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
             Triple(t.optString("serverName"), t.optString("name"), t.optLong("tokens", 0L))
         }
         return ContextUsageBreakdown(
-            engine = EngineKind.CLAUDE,
+            engine = kind,
             model = res.str("model") ?: repo.state(key)?.model,
             totalTokens = total,
             maxTokens = max,
@@ -1159,7 +1327,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         val sdkVer = res.str("sdkVersion")
         val out = listOf(res.optString("stdout"), res.optString("stderr")).filter { it.isNotBlank() }.joinToString("\n")
         return EngineDiagnosticsReport(
-            engine = EngineKind.CLAUDE,
+            engine = kind,
             ok = ok,
             version = listOfNotNull(cliVer?.let { "CLI $it" }, sdkVer?.let { "SDK $it" }).joinToString(" · "),
             summary = if (ok) "Claude Code 体检通过" else "Claude Code 体检发现待关注项",
@@ -1172,13 +1340,15 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         )
     }
 
-    /** 支持指定任意历史消息节点分叉（`sdk.forkSession(..., {upToMessageId})`）。 */
+    /** 支持指定任意历史消息节点分叉（`sdk.forkSession(..., {upToMessageId, title})`）。 */
     suspend fun forkUpTo(key: ConversationKey, upToMessageId: String? = null, title: String? = null): ConversationKey {
         val current = repo.state(key)
         val cwd = current?.summary?.cwd
-        val params = jsonOf("sessionId" to key.id, "cwd" to cwd)
+        val baseTitle = current?.summary?.title?.removeSuffix("（分支）")?.trim().orEmpty()
+        val resolvedTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (baseTitle.isNotEmpty() && baseTitle != "新会话") "$baseTitle（分支）".take(120) else "分支会话"
+        val params = jsonOf("sessionId" to key.id, "cwd" to cwd, "title" to resolvedTitle)
         if (!upToMessageId.isNullOrBlank()) params.put("upToMessageId", upToMessageId)
-        if (!title.isNullOrBlank()) params.put("title", title)
         val res = call("session/fork", params)
         val newKey = key(res.getString("sessionId"))
         settings.setClaudeSessionProvider(newKey.id, current?.providerId)
@@ -1186,7 +1356,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
             state.copy(
                 summary = ConversationSummary(
                     key = newKey,
-                    title = title ?: (current?.summary?.title?.takeIf { it.isNotBlank() }?.let { "$it（分支）" }) ?: "分支会话",
+                    title = resolvedTitle,
                     preview = current?.summary?.preview ?: "",
                     cwd = cwd,
                     updatedAt = System.currentTimeMillis(),
@@ -1278,7 +1448,9 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
 
     /** 会话内热重载插件（含 Prompt Cache 影响检测）、技能与输出风格。 */
     suspend fun reloadPlugins(key: ConversationKey? = null, holdOnCacheImpact: Boolean = true): PluginReloadResult {
-        val params = jsonOf("holdOnCacheImpact" to holdOnCacheImpact, "refuseIfBusy" to true)
+        val caps = key?.let { repo.state(it)?.claudeCapabilities }.orEmpty()
+        val refuseIfBusy = caps.isEmpty() || "reload_plugins_refuse_if_busy_v1" in caps
+        val params = jsonOf("holdOnCacheImpact" to holdOnCacheImpact, "refuseIfBusy" to refuseIfBusy)
         if (key != null && key.id in connected) params.put("sessionId", key.id)
         val res = call("session/reloadPlugins", params)
         val impact = res.optJSONObject("cache_impact")
@@ -1311,7 +1483,29 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
     suspend fun setMcpPermissionOverride(serverName: String, mode: String?, key: ConversationKey? = null): String? {
         val params = jsonOf("serverName" to serverName, "mode" to (mode ?: JSONObject.NULL))
         if (key != null && key.id in connected) params.put("sessionId", key.id)
-        return call("mcp/setPermissionOverride", params).str("warning")
+        val warn = call("mcp/setPermissionOverride", params).str("warning")
+        val bucket = mcpPermissionOverrides.getOrPut(key?.id ?: "*") { java.util.concurrent.ConcurrentHashMap() }
+        if (mode == null) bucket.remove(serverName) else bucket[serverName] = mode
+        return warn
+    }
+
+    suspend fun listPermissionRules(key: ConversationKey? = null): List<String> {
+        val params = if (key != null && key.id in connected) jsonOf("sessionId" to key.id) else jsonOf()
+        val res = runCatching { call("session/listPermissionRules", params) }.getOrNull() ?: return emptyList()
+        return res.arr("rules").let { arr ->
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val el = arr.opt(i)
+                    when (el) {
+                        is String -> if (el.isNotBlank()) add(el)
+                        is JSONObject -> {
+                            val parts = listOfNotNull(el.str("behavior"), el.str("rule") ?: el.str("toolName"), el.str("source")).joinToString(" · ")
+                            if (parts.isNotBlank()) add(parts)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     suspend fun setOutputStyle(key: ConversationKey, style: String) {
@@ -1383,7 +1577,13 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         if (key.id !in connected) return emptyList()
         return call("command/list", jsonOf("sessionId" to key.id)).arr("commands").objects().mapNotNull { cmd ->
             val name = cmd.str("name")?.removePrefix("/") ?: return@mapNotNull null
-            SlashCommand(name = name, description = cmd.str("description") ?: "")
+            SlashCommand(
+                name = name,
+                description = cmd.str("description") ?: "",
+                argumentHint = cmd.str("argumentHint") ?: "",
+                aliases = cmd.optJSONArray("aliases")?.strings().orEmpty(),
+                builtin = cmd.optBoolean("builtin", false),
+            )
         }
     }
 
@@ -1400,9 +1600,11 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         preferredSessionId: String? = null,
     ): List<ModelOption> {
         val provider = providerId?.let { settings.state.value.provider(it)?.takeIf { p -> p.enabled } ?: return emptyList() }
+        val customEfforts = settings.state.value.customReasoningEfforts
+        val customTiers = settings.state.value.customServiceTiers
         if (provider != null) {
             val cached = modelCatalogs[providerId].orEmpty()
-            return provider.models.map { provider.modelOption(it, cached) }
+            return provider.models.map { provider.modelOption(it, cached, customEfforts, customTiers) }
         }
         val session = preferredSessionId?.takeIf { it in connected && repo.state(key(it))?.providerId == null }
             ?: connected.firstOrNull { repo.state(key(it))?.providerId == null }
@@ -1469,8 +1671,17 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
 
     override suspend fun setModel(key: ConversationKey, model: String?) {
         check(repo.state(key)?.running != true) { "请先结束当前任务再切换模型" }
-        // 重连统一应用模型及其选项，避免多次实时更新只成功一部分（即使本地 connected 未同步也幂等关闭）。
-        check(releaseIdle(key)) { "请先结束当前任务再切换模型" }
+        val isCustom = repo.state(key)?.providerId != null
+        var switchedLive = false
+        if (!isCustom && key.id in connected) {
+            switchedLive = runCatching {
+                call("session/setModel", JSONObject().put("sessionId", key.id).put("model", model ?: JSONObject.NULL))
+                true
+            }.getOrDefault(false)
+        }
+        if (!switchedLive) {
+            check(releaseIdle(key)) { "请先结束当前任务再切换模型" }
+        }
         val nextWin = inferModelContextWindow(model)
         repo.update(key) {
             it.copy(
@@ -1484,11 +1695,33 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
     }
 
     override suspend fun setEffort(key: ConversationKey, effort: String?) {
-        require(effort == null || effort in models(key).selectedModel(repo.state(key)?.model)?.reasoningEfforts().orEmpty()) { "当前模型不支持所选推理强度" }
-        val previous = repo.state(key)?.effort
+        val current = repo.state(key)
+        val allowed = models(key).selectedModel(current?.model)?.reasoningEfforts().orEmpty()
+        require(effort == null || effort in allowed) { "当前模型不支持所选推理强度" }
+        val previous = current?.effort
+        val claudeNative = setOf("low", "medium", "high", "xhigh", "max")
+        val needsGatewayUrlChange = current?.providerId != null &&
+            ((effort != null && effort !in claudeNative) || (previous != null && previous !in claudeNative))
         repo.update(key) { it.copy(effort = effort) }
         try {
-            if (key.id in connected) call("session/setEffort", JSONObject().put("sessionId", key.id).put("effort", effort ?: JSONObject.NULL))
+            if (key.id in connected) {
+                if (needsGatewayUrlChange) {
+                    if (current?.running == true) {
+                        repo.notify("自定义推理强度已保存，将在下一轮生效")
+                    } else {
+                        releaseIdle(key)
+                    }
+                } else {
+                    val res = call("session/setEffort", JSONObject().put("sessionId", key.id).put("effort", effort ?: JSONObject.NULL))
+                    if (res.optBoolean("reopenRequired", false)) {
+                        if (current?.running == true) repo.notify("自定义推理强度已保存，将在下一轮生效")
+                        else releaseIdle(key)
+                    }
+                }
+            }
+        } catch (cancel: CancellationException) {
+            repo.update(key) { it.copy(effort = previous) }
+            throw cancel
         } catch (e: Exception) {
             repo.update(key) { it.copy(effort = previous) }
             throw e
@@ -1496,9 +1729,13 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
     }
 
     suspend fun setReasoningSummary(key: ConversationKey, summary: String) {
-        require(summary in setOf("auto", "none")) { "Claude Code 仅支持显示或隐藏推理摘要" }
-        if (key.id in connected) call("session/setThinkingDisplay", jsonOf("sessionId" to key.id,
-            "display" to if (summary == "none") "omitted" else "summarized"))
+        require(summary in setOf("auto", "detailed", "none")) { "Claude Code 仅支持默认、显示或隐藏推理摘要" }
+        val display: Any = when (summary) {
+            "none" -> "omitted"
+            "detailed" -> "summarized"
+            else -> JSONObject.NULL
+        }
+        if (key.id in connected) call("session/setThinkingDisplay", JSONObject().put("sessionId", key.id).put("display", display))
         repo.update(key) { it.copy(reasoningSummary = summary) }
     }
 
@@ -1524,8 +1761,8 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                 if (live) commandStartedAt.putIfAbsent(id, System.currentTimeMillis())
                 TimelineItem.CommandRun(id, input.optString("command"), null, "", null, ItemStatus.RUNNING)
             }
-            "Edit", "MultiEdit", "Write" -> TimelineItem.FileEdit(id, fileDiffs(block.optString("name"), input), ItemStatus.RUNNING)
-            "show_widget", "visualize", "render_artifact", "create_artifact" ->
+            "Edit", "MultiEdit", "Write", "NotebookEdit" -> TimelineItem.FileEdit(id, fileDiffs(block.optString("name"), input), ItemStatus.RUNNING)
+            "show_widget", "visualize", "render_artifact", "create_artifact", "Artifact" ->
                 TimelineItem.ToolCall(id, block.optString("name"), input.toString(), null, ItemStatus.RUNNING)
             else -> TimelineItem.ToolCall(id, block.optString("name"), input.pretty(), null, ItemStatus.RUNNING)
         }
@@ -1533,11 +1770,12 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
 
     /** 从 Claude 编辑类工具的输入生成 diff 预览。 */
     private fun fileDiffs(tool: String, input: JSONObject): List<FileDiff> {
-        val path = input.optString("file_path")
+        val path = input.optString("file_path").ifBlank { input.optString("notebook_path") }
         return when (tool) {
             "Write" -> listOf(FileDiff(path, "add", unifiedDiff(path, "", input.optString("content"))))
             "Edit" -> listOf(FileDiff(path, "update", unifiedDiff(path, input.optString("old_string"), input.optString("new_string"))))
             "MultiEdit" -> input.arr("edits").objects().map { FileDiff(path, "update", unifiedDiff(path, it.optString("old_string"), it.optString("new_string"))) }
+            "NotebookEdit" -> listOf(FileDiff(path, input.str("edit_mode") ?: "update", unifiedDiff(path, "", input.optString("new_source"))))
             else -> emptyList()
         }
     }
@@ -1558,22 +1796,44 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         when (message.optString("type")) {
             "system" -> when (message.optString("subtype")) {
                 "init" -> {
+                    applyInitMetadata(key, message)
                     message.str("model")?.let { model -> repo.update(key) { it.copy(model = model) } }
                     message.str("permissionMode")?.takeIf { it in CLAUDE_PERMISSION_MODES }?.let { pm ->
                         repo.update(key) { it.copy(permissionMode = pm) }
+                    }
+                    message.str("effort")?.takeIf { it.isNotBlank() }?.let { eff ->
+                        repo.update(key) { if (it.effort == null) it.copy(effort = eff) else it }
                     }
                     message.arr("mcp_servers").objects().firstOrNull { it.optString("name") == "galiais" }?.let { server ->
                         android.util.Log.i("GALIAIS", "Claude 委派 MCP 状态：" + server.optString("status"))
                         if (live && server.optString("status") != "connected")
                             repo.upsertItem(key, TimelineItem.Notice("mcp-galiais-${key.id}", "跨 Agent 委派工具未能启动（${server.optString("status")}）", error = true))
                     }
+                    if (live) {
+                        val errs = repo.state(key)?.claudePluginErrors.orEmpty()
+                        if (errs.isNotEmpty()) {
+                            repo.upsertItem(key, TimelineItem.Notice("claude-plugin-errs-${key.id}", "部分 Claude 插件加载异常：${errs.take(3).joinToString("；")}", error = true))
+                        }
+                    }
                 }
                 "status" -> {
                     message.str("permissionMode")?.takeIf { it in CLAUDE_PERMISSION_MODES }?.let { pm ->
                         repo.update(key) { it.copy(permissionMode = pm) }
                     }
-                    if (live && message.str("status") == "compacting") {
-                        repo.upsertItem(key, TimelineItem.Notice("compacting-${key.id}", "正在自动压缩上下文…"))
+                    if (live) {
+                        when (message.str("status")) {
+                            "compacting" -> {
+                                repo.update(key) { it.copy(focusText = "正在自动压缩上下文…") }
+                                repo.upsertItem(key, TimelineItem.Notice("compacting-${key.id}", "正在自动压缩上下文…"))
+                            }
+                            "requesting" -> repo.update(key) { it.copy(focusText = "等待模型响应…") }
+                        }
+                        if (message.has("compact_result") && !message.isNull("compact_result")) {
+                            formatClaudeCompactResultNotice(message)?.let { (text, isErr) ->
+                                val cid = message.str("uuid") ?: newId()
+                                repo.upsertItem(key, TimelineItem.Notice("compact-$cid", text, error = isErr))
+                            }
+                        }
                     }
                 }
                 "permission_denied" -> if (live) {
@@ -1635,22 +1895,6 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                         st.copy(backgroundTasks = (finished.filterNot { it.id in liveIds } + liveTasks).takeLast(20))
                     }
                 }
-                "conversation_reset" -> {
-                    streaming.remove(key.id)
-                    uncommittedStreamMsgIds.remove(key.id)
-                    streamToolIdsByBlock.remove(key.id)
-                    claudeUuidToItemIds.remove(key.id)
-                    claudeTasks.remove(key.id)
-                    if (live) {
-                        val trigger = when (message.str("trigger")) {
-                            "clear" -> "（/clear）"
-                            "plan_mode_exit" -> "（退出计划模式并清空上下文）"
-                            "fresh_session" -> "（进入全新实现会话）"
-                            else -> ""
-                        }
-                        repo.upsertItem(key, TimelineItem.Notice("reset-" + message.optString("uuid", newId()), "对话上下文已重置$trigger"))
-                    }
-                }
                 "api_retry" -> if (live) {
                     evictUncommittedStreamItems(key, focusText = formatClaudeApiRetryFocus(message))
                 }
@@ -1676,49 +1920,81 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                 "model_refusal_no_fallback" -> if (live) {
                     evictUncommittedStreamItems(key, focusText = null)
                     val reqId = message.str("request_id") ?: message.str("uuid") ?: newId()
-                    val reason = message.str("reason")?.take(160)?.let { "：$it" } ?: ""
-                    repo.upsertItem(key, TimelineItem.Notice("refusal-nofb-$reqId", "模型触发安全拒绝且无可用回退模型$reason", error = true))
+                    repo.upsertItem(key, TimelineItem.Notice("refusal-nofb-$reqId", formatClaudeRefusalNoFallbackNotice(message), error = true))
                 }
-                "compact_result" -> if (live) {
-                    formatClaudeCompactResultNotice(message)?.let { (text, isErr) ->
-                        val cid = message.str("uuid") ?: newId()
-                        repo.upsertItem(key, TimelineItem.Notice("compact-$cid", text, error = isErr))
+                "local_command_output" -> {
+                    val outText = (message.str("content") ?: message.str("output") ?: message.str("text"))?.trim().orEmpty()
+                    if (outText.isNotBlank()) {
+                        val cid = message.str("uuid") ?: "cmd-out-${newId()}"
+                        repo.upsertItem(key, TimelineItem.Notice(cid, outText.take(3000)))
                     }
                 }
-                "cache_break", "prompt_cache_break" -> if (live) {
-                    formatClaudeCacheBreakReason(message.str("reason") ?: message.str("cause"))?.let { diag ->
-                        repo.update(key) { it.copy(focusText = diag) }
+                "commands_changed" -> if (live) {
+                    // 动态命令表变更；下次打开 `/` 面板时拉取最新命令
+                }
+                "thinking_tokens" -> if (live) {
+                    val n = message.optLong("thinking_tokens", message.optLong("tokens", 0L))
+                    if (n > 0L) repo.update(key) { it.copy(focusText = "深度思考中（${n} tokens）…") }
+                }
+                "notification" -> if (live) {
+                    val body = listOfNotNull(message.str("title"), message.str("message") ?: message.str("body")).joinToString("：").trim()
+                    if (body.isNotBlank()) repo.upsertItem(key, TimelineItem.Notice("notif-${message.str("uuid") ?: newId()}", body.take(240)))
+                }
+                "memory_recall" -> if (live) {
+                    val files = message.optJSONArray("files")?.strings().orEmpty()
+                    if (files.isNotEmpty()) {
+                        val names = files.take(3).joinToString("、") { it.substringAfterLast('/') }
+                        repo.update(key) { it.copy(focusText = "已召回记忆：$names") }
                     }
                 }
-                "set_in_progress_tool_use_ids" -> if (live) {
-                    val op = message.optJSONObject("op")
-                    if (op?.str("action") == "remove") {
-                        val removeIds = op.optJSONArray("ids")?.strings().orEmpty().toSet()
-                        if (removeIds.isNotEmpty()) {
-                            repo.findItem(key, "")
-                            repo.update(key) { st ->
-                                val next = st.items.filterNot { item ->
-                                    item.id in removeIds && when (item) {
-                                        is TimelineItem.ToolCall -> item.status == ItemStatus.RUNNING
-                                        is TimelineItem.CommandRun -> item.status == ItemStatus.RUNNING
-                                        is TimelineItem.FileEdit -> item.status == ItemStatus.RUNNING
-                                        else -> false
-                                    }
-                                }
-                                if (next.size == st.items.size) st else st.copy(items = next)
-                            }
-                        }
+                "session_writes_lost" -> if (live) {
+                    val err = message.str("error") ?: message.str("reason") ?: "磁盘写入失败（可能空间不足）"
+                    repo.upsertItem(key, TimelineItem.Notice("writes-lost-${key.id}", "警告：Claude 会话记录落盘失败（$err）", error = true))
+                }
+                "worker_shutting_down" -> if (live) {
+                    val reason = message.str("reason")?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: ""
+                    repo.upsertItem(key, TimelineItem.Notice("worker-shutdown-${newId()}", "Claude 运行工作进程正在关闭$reason"))
+                }
+                "hook_started" -> if (live) {
+                    val hName = message.str("hook_name") ?: message.str("hook_event") ?: "Hook"
+                    repo.update(key) { it.copy(focusText = "执行 Hook：$hName…") }
+                }
+                "hook_response" -> if (live) {
+                    val outcome = message.str("outcome")?.lowercase().orEmpty()
+                    val hName = message.str("hook_name") ?: message.str("hook_event") ?: "Hook"
+                    val err = (message.str("stderr") ?: message.str("output") ?: "").trim().take(160)
+                    if (outcome in setOf("error", "failed", "blocked") || message.optInt("exit_code", 0) != 0) {
+                        repo.upsertItem(key, TimelineItem.Notice("claude-hook-${message.str("hook_id") ?: newId()}", "Claude Hook「$hName」异常" + if (err.isNotBlank()) "：$err" else "", error = true))
                     }
                 }
-                "task_started", "task_progress", "task_notification" -> {
+                "task_started", "task_updated", "task_progress", "task_notification" -> {
                     if (message.optBoolean("ambient", false)) return
-                    val baseTaskId = message.str("task_id") ?: message.str("taskId") ?: message.str("id") ?: return
+                    val taskId = message.str("task_id") ?: message.str("taskId") ?: message.str("id") ?: return
                     val runId = message.str("run_id")?.takeIf { it.isNotBlank() }
-                    val taskId = if (runId != null && !baseTaskId.contains(runId)) "$baseTaskId:$runId" else baseTaskId
-                    val desc = message.str("description") ?: message.str("summary") ?: message.str("title") ?: message.str("task_type") ?: "后台任务"
-                    val cmd = message.str("command") ?: message.str("last_tool_name") ?: message.str("tool_name") ?: ""
-                    val nextStatus = when (message.optString("subtype")) {
+                    if (runId != null) {
+                        val map = lastRunIdByTask.getOrPut(key.id) { mutableMapOf() }
+                        val prevRun = map[taskId]
+                        if (prevRun != null && runId < prevRun) return
+                        map[taskId] = runId
+                    }
+                    val patch = message.optJSONObject("patch")
+                    val subtype = message.optString("subtype")
+                    val desc = patch?.str("description")
+                        ?: message.str("description")
+                        ?: message.str("summary")
+                        ?: message.str("title")
+                        ?: message.str("task_type")
+                        ?: repo.state(key)?.backgroundTasks?.firstOrNull { it.id == taskId }?.label
+                        ?: "后台任务"
+                    val cmd = message.str("command")
+                        ?: message.str("last_tool_name")
+                        ?: message.str("tool_name")
+                        ?: repo.state(key)?.backgroundTasks?.firstOrNull { it.id == taskId }?.command
+                        ?: ""
+                    val nextStatus = when (subtype) {
                         "task_started" -> "running"
+                        "task_updated" -> patch?.str("status") ?: message.str("status")
+                            ?: repo.state(key)?.backgroundTasks?.firstOrNull { it.id == taskId }?.status ?: "running"
                         "task_progress" -> message.str("status") ?: "running"
                         else -> message.str("status") ?: "completed"
                     }
@@ -1736,16 +2012,68 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                         } else prevList + entry
                         st.copy(backgroundTasks = updated.takeLast(20))
                     }
-                    if (live && message.optString("subtype") == "task_notification" && !message.optBoolean("skip_transcript", false)) {
+                    if (live && subtype == "task_notification" && !message.optBoolean("skip_transcript", false)) {
                         val summaryLine = message.str("summary")?.take(140) ?: desc
-                        val durSuffix = message.optLong("duration_ms", -1L).takeIf { it >= 1000L }?.let { "（${it / 1000}s）" } ?: ""
-                        repo.upsertItem(key, TimelineItem.Notice("task-$taskId", "后台任务已${if (nextStatus == "failed") "失败" else "完成"}$durSuffix：$summaryLine", error = nextStatus == "failed"))
+                        val durMs = message.optJSONObject("usage")?.optLong("duration_ms", -1L)?.takeIf { it >= 1000L }
+                            ?: message.optLong("duration_ms", -1L).takeIf { it >= 1000L }
+                        val durSuffix = durMs?.let { "（${it / 1000}s）" } ?: ""
+                        val restartSuffix = if (message.str("reason") == "worker_restart") "（工作进程重启）" else ""
+                        val statusWord = when (nextStatus.lowercase()) {
+                            "failed", "error" -> "失败"
+                            "stopped", "cancelled", "canceled" -> "已停止"
+                            else -> "完成"
+                        }
+                        val isErr = nextStatus.lowercase() in setOf("failed", "error")
+                        val noticeTitle = if (statusWord == "已停止") "后台任务$statusWord$restartSuffix$durSuffix" else "后台任务已$statusWord$restartSuffix$durSuffix"
+                        repo.upsertItem(key, TimelineItem.Notice("task-$taskId", "$noticeTitle：$summaryLine", error = isErr))
                     }
                 }
             }
+            "conversation_reset" -> {
+                streaming.remove(key.id)
+                uncommittedStreamMsgIds.remove(key.id)
+                streamToolIdsByBlock.remove(key.id)
+                claudeUuidToItemIds.remove(key.id)
+                claudeTasks.remove(key.id)
+                lastRunIdByTask.remove(key.id)
+                sessionCumulativeTokens.remove(key.id)
+                lastBilledCumulativeCostUsd.remove(key.id)
+                if (live) {
+                    val trigger = when (message.str("trigger")) {
+                        "clear" -> "（/clear）"
+                        "plan_mode_exit" -> "（退出计划模式并清空上下文）"
+                        "fresh_session" -> "（进入全新实现会话）"
+                        "onboarding" -> "（引导初始化）"
+                        else -> ""
+                    }
+                    val newConvId = message.str("new_conversation_id")?.takeIf { it.isNotBlank() }
+                    repo.update(key) { st ->
+                        st.copy(
+                            items = listOf(TimelineItem.Notice("reset-" + (message.str("uuid") ?: newId()), "对话上下文已重置$trigger")),
+                            tokenUsage = null,
+                            plan = emptyList(),
+                            planExplanation = null,
+                            focusText = null,
+                            remoteSessionId = newConvId ?: st.remoteSessionId,
+                            summary = if (message.str("trigger") == "clear") st.summary.copy(title = "新会话", preview = "") else st.summary,
+                        )
+                    }
+                }
+            }
+            "tool_progress" -> if (live) {
+                val tName = message.str("tool_name") ?: "工具"
+                val elapsed = message.optDouble("elapsed_time_seconds", Double.NaN).takeIf { !it.isNaN() && it >= 1.0 }
+                    ?.let { "（${it.toInt()}s）" } ?: ""
+                repo.update(key) { it.copy(focusText = "执行 $tName$elapsed…") }
+            }
+            "tool_use_summary" -> if (live) {
+                val sum = message.str("summary")?.takeIf { it.isNotBlank() }
+                if (sum != null) repo.update(key) { it.copy(focusText = sum.take(100)) }
+            }
             "rate_limit_event" -> if (live) {
                 formatClaudeRateLimitEventNotice(message)?.let { (text, isErr) ->
-                    val rid = message.str("uuid") ?: message.optJSONObject("rate_limit_info")?.str("rate_limit_type") ?: "rl"
+                    val info = message.optJSONObject("rate_limit_info")
+                    val rid = message.str("uuid") ?: info?.str("rateLimitType") ?: info?.str("rate_limit_type") ?: "rl"
                     repo.upsertItem(key, TimelineItem.Notice("claude-rl-$rid", text, error = isErr))
                     if (isErr) repo.update(key) { it.copy(focusText = text) }
                 }
@@ -1770,6 +2098,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                 val messageId = body.optString("id", message.optString("uuid"))
                 val msgUuid = message.str("uuid")
                 val isAborted = message.optBoolean("aborted", false)
+                val isApiErr = isClaudeApiErrorMessage(message)
                 if (messageId.isNotBlank() && !isAborted) {
                     val committedSet = committedAssistantMsgIds.getOrPut(key.id) { mutableSetOf() }
                     if (committedSet.size > 128) committedSet.clear()
@@ -1777,11 +2106,32 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                     uncommittedStreamMsgIds[key.id]?.remove(messageId)
                     streamToolIdsByBlock[key.id]?.remove(messageId)
                 }
+                if (isApiErr) {
+                    // Claude SDK 的 API 报错会先以合成 assistant 文本发出、紧接着再发 result(is_error=true)；
+                    // 实时阶段不在正文重复渲染普通助手气泡，统一交由 result 渲染唯一完整的红色错误提示卡片。
+                    if (live) {
+                        if (messageId.isNotBlank()) {
+                            val prefix = "$messageId:"
+                            repo.update(key) { st ->
+                                val filtered = st.items.filterNot { it is TimelineItem.AgentMessage && it.id.startsWith(prefix) }
+                                if (filtered.size == st.items.size) st else st.copy(items = filtered)
+                            }
+                        }
+                    } else {
+                        body.arr("content").objects().forEachIndexed { index, block ->
+                            if (block.optString("type") == "text") {
+                                val txt = block.optString("text")
+                                if (txt.isNotBlank()) repo.upsertItem(key, TimelineItem.Notice("$messageId:$index", txt, error = true))
+                            }
+                        }
+                    }
+                    return
+                }
                 body.arr("content").objects().forEachIndexed { index, block ->
                     val id = "$messageId:$index"
                     when (block.optString("type")) {
                         "text" -> {
-                            repo.upsertItem(key, TimelineItem.AgentMessage(id, block.optString("text")))
+                            repo.upsertItem(key, TimelineItem.AgentMessage(id, block.optString("text"), aborted = isAborted))
                             if (live) recordClaudeUuidItem(key.id, msgUuid, id)
                         }
                         "thinking" -> block.str("thinking")?.takeIf { it.isNotBlank() }?.let { thinkingText ->
@@ -1817,10 +2167,12 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                                             text = planMd,
                                             title = extractPlanTitle(planMd, planPath),
                                             filePath = planPath,
-                                            status = ItemStatus.COMPLETED,
+                                            status = if (live) ItemStatus.RUNNING else ItemStatus.COMPLETED,
+                                            requestFeedback = live,
+                                            artifactType = "implementation_plan",
                                         ))
                                     }
-                                    repo.update(key) { it.copy(permissionMode = settings.state.value.claudePermissionMode) }
+                                    // 不在此处提前改回 permissionMode，待用户批准 ExitPlanMode 审批卡或 CLI 发 system/status 后再切换
                                 }
                                 tName in setOf("Write", "Edit") && tInput != null -> {
                                     val path = tInput.str("file_path") ?: tInput.str("path")
@@ -1929,12 +2281,17 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                 // 这里只提取 modelUsage 中的权威 contextWindow 与累计会话消耗，并在轮次结束时刷新官方 getContextUsage。
                 val modelUsageObj = message.optJSONObject("modelUsage")
                 var reportedWindow: Long? = null
+                var authoritativeModelTotal = 0L
                 if (modelUsageObj != null) {
                     val keys = modelUsageObj.keys()
                     while (keys.hasNext()) {
                         val entry = modelUsageObj.optJSONObject(keys.next()) ?: continue
                         val cw = entry.optLong("contextWindow", 0L)
                         if (cw > 0L) reportedWindow = if (reportedWindow == null) cw else maxOf(reportedWindow, cw)
+                        authoritativeModelTotal += entry.optLong("inputTokens", 0L) +
+                            entry.optLong("cacheReadInputTokens", 0L) +
+                            entry.optLong("cacheCreationInputTokens", 0L) +
+                            entry.optLong("outputTokens", 0L)
                     }
                 }
                 val turnIn = resUsage?.let {
@@ -1942,8 +2299,12 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                 } ?: 0L
                 val turnOut = resUsage?.optLong("output_tokens") ?: 0L
                 val turnSum = turnIn + turnOut
-                if (live && turnSum > 0L) {
-                    sessionCumulativeTokens[key.id] = (sessionCumulativeTokens[key.id] ?: 0L) + turnSum
+                if (live) {
+                    if (authoritativeModelTotal > 0L) {
+                        sessionCumulativeTokens[key.id] = maxOf(sessionCumulativeTokens[key.id] ?: 0L, authoritativeModelTotal)
+                    } else if (turnSum > 0L) {
+                        sessionCumulativeTokens[key.id] = (sessionCumulativeTokens[key.id] ?: 0L) + turnSum
+                    }
                 }
                 if (reportedWindow != null || turnSum > 0L) {
                     repo.update(key) { st ->
@@ -1980,16 +2341,21 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                     val avgTurnTtft = if (ttftCnt > 0) ((turnTtftSum.remove(key.id) ?: 0L) / ttftCnt) else { turnTtftSum.remove(key.id); 0L }
                     val genMs = (turnGenMsSum.remove(key.id) ?: 0L).coerceAtMost(claudeDur)
                     msgStartedAt.remove(key.id); msgFirstTokenAt.remove(key.id); msgLastTokenAt.remove(key.id)
-                    val isApiKeyPayg = settings.state.value.hasClaudeKey && !settings.state.value.hasClaudeOauthToken
+                    val isApiKeyPayg = isSessionApiKeyPayg(key)
+                    val cumCost = message.optDouble("total_cost_usd", -1.0).takeIf { it >= 0.0 }
+                    val prevCumCost = lastBilledCumulativeCostUsd[key.id] ?: 0.0
+                    val deltaCostUsd = if (cumCost != null) {
+                        lastBilledCumulativeCostUsd[key.id] = maxOf(prevCumCost, cumCost)
+                        (cumCost - prevCumCost).coerceAtLeast(0.0).takeIf { it > 0.0 && isApiKeyPayg }
+                    } else null
                     // 本轮已按 assistant 逐条记账时，成功回合不再重复写入整轮总和；仅当本轮未记过任何请求或失败/中断时兜底入账
                     if (billedThisTurn == 0) {
                         val inTok = if (resUsage != null) {
                             resUsage.optLong("input_tokens") + resUsage.optLong("cache_read_input_tokens") + resUsage.optLong("cache_creation_input_tokens")
                         } else (prevUsage?.inputTokens ?: 0L)
                         val outTok = resUsage?.optLong("output_tokens") ?: (prevUsage?.outputTokens ?: 0L)
-                        val reportedCost = message.optDouble("total_cost_usd", -1.0).takeIf { it >= 0.0 && isApiKeyPayg }
                         repo.hub.recordDirectUsage(
-                            agent = "claude",
+                            agent = kind.id,
                             model = st?.model ?: "claude",
                             inputTokens = inTok,
                             outputTokens = outTok,
@@ -2004,7 +2370,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                             contextUsed = prevUsage?.totalTokens ?: 0L,
                             contextWindow = reportedWindow ?: prevUsage?.contextWindow,
                             billingKind = if (isApiKeyPayg) "payg" else "plan",
-                            costUsd = reportedCost,
+                            costUsd = deltaCostUsd,
                             status = when {
                                 isInterrupted -> 499
                                 failed -> 500
@@ -2016,7 +2382,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                         )
                     } else if (failed || isInterrupted) {
                         repo.hub.recordDirectUsage(
-                            agent = "claude",
+                            agent = kind.id,
                             model = st?.model ?: "claude",
                             inputTokens = 0L,
                             outputTokens = 0L,
@@ -2042,24 +2408,24 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                         isRetryableAgentNetworkError(detail) &&
                         currentRetryCount < MAX_AGENT_NETWORK_RETRIES
                     if (shouldAutoRetry) {
-                        val trimmedDetail = detail.trim()
-                        val lastAgent = repo.state(key)?.items?.lastOrNull() as? TimelineItem.AgentMessage
-                        if (lastAgent != null && lastAgent.text.trim() == trimmedDetail) {
-                            repo.update(key) { st -> st.copy(items = st.items.filterNot { it.id == lastAgent.id }) }
+                        repo.update(key) { st ->
+                            val cleaned = stripDuplicateErrorAgentMessages(st.items, detail)
+                            if (cleaned === st.items) st else st.copy(items = cleaned)
                         }
                         scheduleNetworkRetry(key, detail, currentRetryCount, reconnectSession = false)
                         return
                     }
-                    // SDK 常把错误同时作为一条助手文字发出；已显示过就不重复（但结构化启动失败需保留明确引导）。
-                    val shown = startupFailure == null && repo.state(key)?.items?.lastOrNull { it is TimelineItem.AgentMessage }?.let { (it as TimelineItem.AgentMessage).text.trim() == detail.trim() } == true
+                    // SDK 常把错误同时作为一条助手文字发出：移除当前轮次中与报错重复的普通助手文本，只保留底部唯一且完整的红色错误提示卡片。
+                    repo.update(key) { st ->
+                        val cleaned = stripDuplicateErrorAgentMessages(st.items, detail)
+                        if (cleaned === st.items) st else st.copy(items = cleaned)
+                    }
                     val noticeMsg = when {
                         startupFailure != null -> formatClaudeStartupFailure(startupFailure, detail, message.optJSONObject("invalid_config_file"))
-                        currentRetryCount > 0 -> "${formatAgentNetworkReason(detail)}，已自动重试 $currentRetryCount 次仍失败：${detail.take(200)}"
+                        currentRetryCount > 0 -> "${formatAgentNetworkReason(detail)}，已自动重试 $currentRetryCount 次仍失败：$detail"
                         else -> "Claude Code 本轮失败：$detail"
                     }
-                    if (!shown || currentRetryCount > 0) {
-                        repo.upsertItem(key, TimelineItem.Notice("result-" + message.optString("uuid", newId()), noticeMsg, error = true))
-                    }
+                    repo.upsertItem(key, TimelineItem.Notice("result-" + message.optString("uuid", newId()), noticeMsg, error = true))
                 }
                 if (live) {
                     networkRetryCounts.remove(key.id)
@@ -2142,10 +2508,10 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         val durMs = timing?.first ?: fallbackDur
         val ttftMs = timing?.second ?: 0L
         val genMs = timing?.third ?: 0L
-        val isApiKeyPayg = settings.state.value.hasClaudeKey && !settings.state.value.hasClaudeOauthToken
+        val isApiKeyPayg = isSessionApiKeyPayg(key)
         val modelName = body.str("model")?.takeIf { it.isNotBlank() } ?: st?.model ?: "claude"
         repo.hub.recordDirectUsage(
-            agent = "claude",
+            agent = kind.id,
             model = modelName,
             inputTokens = totalIn,
             outputTokens = output,
@@ -2405,6 +2771,10 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                                 optionPreviews = opts.map { it.optString("markdown").ifBlank { it.optString("preview") } },
                             )
                         }
+                        val supportsUnanswered = sessionKey?.let {
+                            val caps = repo.state(it)?.claudeCapabilities.orEmpty()
+                            caps.isEmpty() || "ask_user_question_unanswered_v1" in caps
+                        } ?: true
                         PendingRequest.UserInput(
                             engine = kind,
                             requestId = id,
@@ -2413,6 +2783,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                             isClaudeAskUserQuestion = true,
                             rawClaudeInput = input,
                             protocol = "claude_ask",
+                            allowPartialSkip = supportsUnanswered,
                         )
                     } else {
                         val suggestions = params.optJSONArray("suggestions")?.takeIf { it.length() > 0 }?.toString()
@@ -2435,6 +2806,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                                 artifactType = "implementation_plan",
                             ))
                         }
+                        val mcpSrv = params.optJSONObject("mcpServer")
                         PendingRequest.ToolApproval(
                             engine = kind,
                             requestId = id,
@@ -2454,6 +2826,9 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                             planMarkdown = planMd,
                             planFilePath = planPath,
                             allowedPrompts = allowedPrompts,
+                            mcpServerName = mcpSrv?.str("name"),
+                            mcpServerSource = mcpSrv?.str("source"),
+                            matchedAskRule = params.str("matchedAskRule"),
                         )
                     }
                 }
@@ -2474,15 +2849,21 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                 "dialog" -> {
                     dialogRequests += id.toString()
                     val body = params.optJSONObject("request") ?: JSONObject()
+                    val payload = body.optJSONObject("payload") ?: body
+                    val dialogKind = body.str("dialogKind") ?: body.str("dialog_kind") ?: "dialog"
+                    val dialogMsg = listOfNotNull(
+                        payload.str("title") ?: body.str("title"),
+                        payload.str("message") ?: payload.str("explanation") ?: payload.str("description") ?: body.str("message"),
+                    ).joinToString("\n").ifBlank { payload.pretty(1000) }
                     PendingRequest.Elicitation(
                         engine = kind,
                         requestId = id,
                         conversation = sessionKey,
-                        message = body.str("title") ?: body.str("message") ?: body.pretty(1000),
-                        raw = body,
-                        schemaFields = parseElicitationSchema(body),
-                        url = body.str("url"),
-                        serverName = body.str("serverName") ?: "Claude Code",
+                        message = dialogMsg,
+                        raw = payload,
+                        schemaFields = parseElicitationSchema(payload),
+                        url = payload.str("url") ?: body.str("url"),
+                        serverName = payload.str("serverName") ?: body.str("serverName") ?: "Claude Code ($dialogKind)",
                         mode = "form",
                     )
                 }
@@ -2502,6 +2883,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                             description = params.str("description"),
                             model = params.str("model"),
                             effort = params.str("effort"),
+                            serviceTier = params.str("serviceTier") ?: params.str("service_tier"),
                             resumeSessionId = params.str("resumeSessionId"),
                         )
                     }
@@ -2535,7 +2917,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
                 networkRetryCounts.remove(key.id)
                 userInterruptedSessions.remove(key.id)
                 val noticeMsg = if (currentRetryCount > 0) {
-                    "${formatAgentNetworkReason(rawReason)}，已自动重试 $currentRetryCount 次仍失败：${rawReason.take(200)}"
+                    "${formatAgentNetworkReason(rawReason)}，已自动重试 $currentRetryCount 次仍失败：$rawReason"
                 } else rawReason
                 repo.upsertItem(key, TimelineItem.Notice("closed-" + newId(), noticeMsg, error = event.method == "claude/sessionError" || currentRetryCount > 0))
                 repo.update(key) { it.copy(running = false, turnStartedAt = null, focusText = null) }
@@ -2552,10 +2934,41 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
             is PendingRequest.UserInput -> if (request.isClaudeAskUserQuestion && decision is Decision.Answers) {
                 val updated = JSONObject(request.rawClaudeInput?.toString() ?: "{}")
                 val answersObj = JSONObject()
-                decision.values.forEach { (qKey, vals) ->
-                    if (vals.isNotEmpty()) answersObj.put(qKey, vals.joinToString(", "))
+                val annotationsObj = updated.optJSONObject("annotations") ?: JSONObject()
+                request.questions.forEach { q ->
+                    val vals = decision.values[q.id].orEmpty().filter { it.isNotBlank() }
+                    if (vals.isNotEmpty()) {
+                        answersObj.put(q.id, vals.joinToString(", "))
+                    } else if (request.allowPartialSkip) {
+                        annotationsObj.put(q.id, jsonOf("unanswered" to "skipped"))
+                    }
                 }
                 updated.put("answers", answersObj)
+                if (annotationsObj.length() > 0) updated.put("annotations", annotationsObj)
+                jsonOf("behavior" to "allow", "updatedInput" to updated, "decisionClassification" to "user_temporary")
+            } else if (request.isClaudeAskUserQuestion && decision is Decision.SkipQuestions) {
+                val updated = JSONObject(request.rawClaudeInput?.toString() ?: "{}")
+                val answersObj = JSONObject()
+                val annotationsObj = updated.optJSONObject("annotations") ?: JSONObject()
+                request.questions.forEach { q ->
+                    val vals = decision.values[q.id].orEmpty().filter { it.isNotBlank() }
+                    if (vals.isNotEmpty() && q.id !in decision.skippedQuestions) {
+                        answersObj.put(q.id, vals.joinToString(", "))
+                    } else {
+                        annotationsObj.put(q.id, jsonOf("unanswered" to decision.reason.ifBlank { "skipped" }))
+                    }
+                }
+                updated.put("answers", answersObj)
+                if (annotationsObj.length() > 0) updated.put("annotations", annotationsObj)
+                jsonOf("behavior" to "allow", "updatedInput" to updated, "decisionClassification" to "user_temporary")
+            } else if (request.isClaudeAskUserQuestion && request.allowPartialSkip && decision is Decision.Deny && !decision.interrupt) {
+                val updated = JSONObject(request.rawClaudeInput?.toString() ?: "{}")
+                val annotationsObj = updated.optJSONObject("annotations") ?: JSONObject()
+                request.questions.forEach { q ->
+                    annotationsObj.put(q.id, jsonOf("unanswered" to "skipped"))
+                }
+                updated.put("answers", JSONObject())
+                updated.put("annotations", annotationsObj)
                 jsonOf("behavior" to "allow", "updatedInput" to updated, "decisionClassification" to "user_temporary")
             } else {
                 jsonOf("behavior" to "deny", "message" to reason, "interrupt" to (deny?.interrupt == true))
@@ -2618,6 +3031,7 @@ class ClaudeEngine(private val repo: ConversationRepository) : EngineAdapter {
         userInterruptedSessions.clear()
         awaitingFirstResult.clear()
         newSessions.clear()
+        brandNewLocalSessions.clear()
         connected.clear(); modelCatalogs.clear(); streaming.clear(); dialogRequests.clear(); commandStartedAt.clear(); sessionCumulativeTokens.clear()
         msgStartedAt.clear(); msgFirstTokenAt.clear(); msgLastTokenAt.clear(); msgTimingById.clear(); turnBilledMsgIds.clear()
         turnTtftSum.clear(); turnTtftCount.clear(); turnGenMsSum.clear()
@@ -2705,4 +3119,82 @@ internal fun collectClaudeRetractedMessageUuids(messages: List<JSONObject>): Set
         }
     }
     return retracted
+}
+
+/** 识别 Claude Code SDK 发出的合成 API 错误助手消息（避免与紧随其后的 result 错误卡片重复展示为两块）。 */
+internal fun isClaudeApiErrorMessage(message: JSONObject): Boolean {
+    if (message.optBoolean("isApiErrorMessage", false)) return true
+    val errField = message.str("error")?.trim().orEmpty()
+    if (errField.isNotEmpty() && !errField.equals("null", ignoreCase = true) && !errField.equals("false", ignoreCase = true)) {
+        return true
+    }
+    val body = message.optJSONObject("message") ?: return false
+    if (body.str("model") == "<synthetic>") {
+        val text = body.arr("content").objects()
+            .filter { it.optString("type") == "text" }
+            .joinToString("\n") { it.optString("text") }
+            .trim()
+        if (text.startsWith("API Error:", ignoreCase = true)) return true
+    }
+    return false
+}
+
+/** 移除当前轮次（最后一条用户消息之后）中与本轮失败 detail 重复的普通助手文本气泡，保留正常中途输出。 */
+internal fun stripDuplicateErrorAgentMessages(
+    items: List<TimelineItem>,
+    errorDetail: String,
+): List<TimelineItem> {
+    val trimmedDetail = errorDetail.trim()
+    if (items.isEmpty() || trimmedDetail.isEmpty()) return items
+    val lastUserIdx = items.indexOfLast { it is TimelineItem.UserMessage }
+    val startIdx = lastUserIdx + 1
+    if (startIdx >= items.size) return items
+    var changed = false
+    val out = ArrayList<TimelineItem>(items.size)
+    for (idx in items.indices) {
+        val item = items[idx]
+        val shouldDrop = idx >= startIdx && item is TimelineItem.AgentMessage && run {
+            val t = item.text.trim()
+            t.isNotEmpty() && (
+                t == trimmedDetail ||
+                    (t.startsWith("API Error:", ignoreCase = true) &&
+                        (trimmedDetail.contains(t) || t.contains(trimmedDetail)))
+                )
+        }
+        if (shouldDrop) changed = true else out += item
+    }
+    return if (changed) out else items
+}
+
+internal data class RemappedClaudeTimeline(
+    val items: List<TimelineItem>,
+    val durations: Map<String, Long>,
+    val oldToNewUserId: Map<String, String>,
+)
+
+/** 将 Claude `forkSession` 重映射后的新 UUID 精确回填到当前可见时间线、轮次耗时与附件映射表（支持分页尾窗对齐）。 */
+internal fun remapClaudeRetainedTimeline(
+    retainedItems: List<TimelineItem>,
+    retainedDurations: Map<String, Long>,
+    uuidMap: Map<String, String>,
+    fallbackUserUuids: List<String>,
+): RemappedClaudeTimeline {
+    val oldToNew = LinkedHashMap<String, String>()
+    val retainedUserCount = retainedItems.count { it is TimelineItem.UserMessage }
+    val suffixOffset = (fallbackUserUuids.size - retainedUserCount).coerceAtLeast(0)
+    var userIdx = 0
+    val remappedItems = retainedItems.map { item ->
+        if (item is TimelineItem.UserMessage) {
+            val idx = userIdx++
+            val mapped = uuidMap[item.id] ?: fallbackUserUuids.getOrNull(suffixOffset + idx)
+            if (!mapped.isNullOrBlank()) {
+                oldToNew[item.id] = mapped
+                if (mapped != item.id) item.copy(id = mapped) else item
+            } else item
+        } else item
+    }
+    val remappedDurations = buildMap {
+        retainedDurations.forEach { (k, v) -> put(oldToNew[k] ?: k, v) }
+    }
+    return RemappedClaudeTimeline(remappedItems, remappedDurations, oldToNew)
 }

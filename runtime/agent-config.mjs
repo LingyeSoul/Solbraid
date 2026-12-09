@@ -7,19 +7,40 @@ import {resolveSafeHomePath} from "./safe-file-io.mjs";
 // smol-toml 1.4.2, vendored from npm; license shipped alongside the parser.
 const SPECS = {
   codex: {
-    global: [".codex/config.toml", ".codex/AGENTS.md", ".codex/rules/default.rules", ".codex/hooks.json"],
-    project: [".codex/config.toml", "AGENTS.md", "AGENTS.override.md"],
+    global: [".codex/config.toml", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/rules/default.rules", ".codex/hooks.json"],
+    project: [".codex/config.toml", ".codex/hooks.json", "AGENTS.md", "AGENTS.override.md"],
     dirs: [".codex/agents", ".codex/rules", ".codex/prompts", ".codex/skills", ".agents/skills"],
   },
   claude: {
-    global: [".claude/settings.json", ".claude/CLAUDE.md", ".claude.json"],
+    global: [".claude/settings.json", ".claude/CLAUDE.md", ".claude/keybindings.json", ".claude.json"],
     project: [".claude/settings.json", ".claude/settings.local.json", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"],
-    dirs: [".claude/agents", ".claude/rules", ".claude/commands", ".claude/hooks", ".claude/skills"],
+    dirs: [".claude/agents", ".claude/rules", ".claude/commands", ".claude/hooks", ".claude/skills", ".claude/output-styles", ".claude/plugins"],
   },
   antigravity: {
-    global: [".gemini/antigravity-cli/settings.json", ".gemini/config/mcp_config.json", ".gemini/settings.json", ".gemini/GEMINI.md"],
-    project: [".gemini/settings.json", "GEMINI.md", ".agents/rules/GEMINI.md"],
-    dirs: [".gemini/antigravity-cli/agents", ".gemini/agents", ".gemini/commands", ".agents/rules", ".agents/workflows", ".gemini/skills", ".agents/skills"],
+    global: [
+      ".gemini/antigravity-cli/settings.json",
+      ".gemini/config/config.json",
+      ".gemini/config/mcp_config.json",
+      ".gemini/config/hooks.json",
+      ".gemini/config/GEMINI.md",
+      ".gemini/config/skills.json",
+      ".gemini/config/plugins.json",
+      ".gemini/config/rules.json",
+      ".gemini/settings.json",
+    ],
+    project: [".gemini/settings.json", ".agents/hooks.json", "GEMINI.md", "AGENTS.md", ".agents/rules/GEMINI.md"],
+    dirs: [
+      ".gemini/config/skills",
+      ".gemini/config/plugins",
+      ".gemini/antigravity-cli/agents",
+      ".gemini/agents",
+      ".gemini/commands",
+      ".agents/rules",
+      ".agents/workflows",
+      ".agents/plugins",
+      ".gemini/skills",
+      ".agents/skills",
+    ],
   },
 };
 const MAX_BYTES = 1024 * 1024;
@@ -61,7 +82,8 @@ export function createAgentConfigStore(home) {
     const relative = String(params.file || "").replace(/\\/g, "/");
     if (path.isAbsolute(relative) || relative.split("/").some(p => !p || p === "." || p === "..")) throw new Error("配置路径无效");
     if (!spec[scope].includes(relative) && !spec.dirs.some(dir => relative.startsWith(dir + "/"))) throw new Error("请选择此 Agent 的配置文件、规则、命令或子代理目录");
-    if (!/\.(json|toml|md|rules|yaml|yml)$/i.test(relative)) throw new Error("不支持的配置文件类型");
+    const isHookScript = (relative.startsWith(".claude/hooks/") || relative.startsWith(".codex/hooks/") || relative.startsWith(".agents/hooks/")) && /\.(sh|mjs|js|cjs|py)$/i.test(relative);
+    if (!isHookScript && !/\.(json|toml|md|rules|yaml|yml)$/i.test(relative)) throw new Error("不支持的配置文件类型");
     const file = await resolveSafeHomePath(path.join(base, relative), {allowedRoot: base, allowMissing: true});
     // Do not let a symlink change which configuration the user is editing.
     if (file !== path.join(await fs.realpath(base), relative)) throw new Error("配置文件是符号链接，请直接编辑其实际路径");
@@ -79,10 +101,36 @@ export function createAgentConfigStore(home) {
       return {content: "", revision: "missing", exists: false};
     }
   }
-  function describe(content, format) {
+  function describe(content, format, agentId = "", relative = "") {
     if (format === "text") return {fields: [], validation: "文本文件"};
-    try { return {fields: fieldsOf(parse(content, format), [], [], format), validation: "格式有效"}; }
-    catch (error) { return {fields: [], validationError: error.message}; }
+    try {
+      const parsed = parse(content, format);
+      const warnings = [];
+      if (agentId === "codex" && relative.endsWith("config.toml")) {
+        const providers = parsed?.model_providers;
+        if (providers && typeof providers === "object") {
+          for (const [name, cfg] of Object.entries(providers)) {
+            if (cfg && typeof cfg === "object" && String(cfg.wire_api || "").toLowerCase() === "chat") {
+              warnings.push(`model_providers.${name}.wire_api = "chat" 在 Codex 0.174+ 已移除，请改为 "responses"`);
+            }
+          }
+        }
+        if (typeof parsed?.wire_api === "string" && parsed.wire_api.toLowerCase() === "chat") {
+          warnings.push(`wire_api = "chat" 在 Codex 0.174+ 已移除，请改为 "responses"`);
+        }
+        if (Object.hasOwn(parsed, "personality")) {
+          warnings.push("personality 已在 Codex 0.174+ 废弃");
+        }
+        if (Object.hasOwn(parsed, "multi_agent_mode")) {
+          warnings.push("multi_agent_mode 已废弃，请改用推理强度 ultra");
+        }
+      }
+      return {
+        fields: fieldsOf(parsed, [], [], format),
+        validation: warnings.length ? `格式有效（警告：${warnings.join("；")}）` : "格式有效",
+        ...(warnings.length ? {warnings} : {}),
+      };
+    } catch (error) { return {fields: [], validationError: error.message}; }
   }
   function check(content, format) {
     if (typeof content !== "string" || Buffer.byteLength(content) > MAX_BYTES || content.includes("\0")) throw new Error("配置内容必须为 1 MB 以内的文本");
@@ -102,7 +150,7 @@ export function createAgentConfigStore(home) {
     const state = await snapshot(t.file);
     if (!state.exists && t.format === "json") state.content = "{}\n";
     const hasBackup = await fs.access(backupPath(t.file)).then(() => true, () => false);
-    return {...t, ...state, ...describe(state.content, t.format), hasBackup};
+    return {...t, ...state, ...describe(state.content, t.format, params.agentId, t.relative), hasBackup};
   }
   return {
     async list(params) {
@@ -118,7 +166,7 @@ export function createAgentConfigStore(home) {
           if (entry.isSymbolicLink()) continue;
           const relative = `${dir}/${entry.name}`;
           if (entry.isDirectory()) await walk(relative, depth + 1);
-          else if (/\.(json|toml|md|rules|yaml|yml)$/i.test(entry.name)) names.add(relative);
+          else if (/\.(json|toml|md|rules|yaml|yml)$/i.test(entry.name) || (dir.endsWith("/hooks") && /\.(sh|mjs|js|cjs|py)$/i.test(entry.name))) names.add(relative);
           if (names.size >= 300) break;
         }
       }
@@ -133,7 +181,7 @@ export function createAgentConfigStore(home) {
     async validate(params) {
       const t = await target(params);
       check(params.content, t.format);
-      return {ok: true, ...describe(params.content, t.format)};
+      return {ok: true, ...describe(params.content, t.format, params.agentId, t.relative)};
     },
     async editField(params) {
       const t = await target(params);
@@ -155,7 +203,7 @@ export function createAgentConfigStore(home) {
         : t.format === "toml" ? toml.parse(`value = ${params.value}`).value : JSON.parse(params.value);
       const content = t.format === "toml" ? toml.stringify(obj) : JSON.stringify(obj, null, 2) + "\n";
       check(content, t.format);
-      return {content, ...describe(content, t.format)};
+      return {content, ...describe(content, t.format, params.agentId, t.relative)};
     },
     async write(params, restore = false) {
       const t = await target(params);
@@ -176,4 +224,144 @@ export function createAgentConfigStore(home) {
       try { return await work; } finally { if (locks.get(t.file) === work) locks.delete(t.file); }
     },
   };
+}
+
+function canonicalizeJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalizeJson).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalizeJson(value[k])}`).join(",")}}`;
+}
+
+export function agyGrantFingerprint(item) {
+  return createHash("sha256").update(canonicalizeJson(item)).digest("hex").slice(0, 24);
+}
+
+async function readAgyConfigStrict(cfgPath) {
+  let raw;
+  try {
+    raw = await fs.readFile(cfgPath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return {exists: false, raw: "", revision: "missing", cfg: {}};
+    }
+    throw new Error(`读取 Antigravity 配置文件失败：${err?.message || String(err)}`);
+  }
+  if (!raw.trim()) {
+    throw new Error("Antigravity 配置文件为空或已损坏，已中止操作以防止覆盖配置");
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Antigravity 配置文件 JSON 解析失败，已中止操作以防止覆盖配置：${err?.message || String(err)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Antigravity 配置文件根节点不是有效 JSON 对象，已中止操作");
+  }
+  return {exists: true, raw, revision: digest(raw), cfg: parsed};
+}
+
+function formatAgyGrantsPayload(cfgPath, cfg, revision) {
+  const permissions = (cfg?.permissions && typeof cfg.permissions === "object" && !Array.isArray(cfg.permissions))
+    ? cfg.permissions
+    : {};
+  const grantsV2 = Array.isArray(cfg?.grants_v2)
+    ? cfg.grants_v2
+    : (Array.isArray(cfg?.grantsV2) ? cfg.grantsV2 : []);
+  const grantFingerprints = grantsV2.map(item => agyGrantFingerprint(item));
+  return {
+    path: cfgPath,
+    revision,
+    permissions,
+    grantsV2,
+    grantFingerprints,
+  };
+}
+
+async function writeAgyConfigAtomic(cfgPath, content) {
+  await fs.mkdir(path.dirname(cfgPath), {recursive: true, mode: 0o700});
+  const tmp = `${cfgPath}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    await fs.writeFile(tmp, content, {mode: 0o600, flag: "wx"});
+    await fs.rename(tmp, cfgPath);
+  } finally {
+    await fs.rm(tmp, {force: true}).catch(() => {});
+  }
+}
+
+export async function listAgyGrants(cfgPath) {
+  const state = await readAgyConfigStrict(cfgPath);
+  return formatAgyGrantsPayload(cfgPath, state.cfg, state.revision);
+}
+
+export async function revokeAgyGrant(cfgPath, params = {}) {
+  const previous = locks.get(cfgPath) || Promise.resolve();
+  const work = previous.catch(() => {}).then(async () => {
+    const state = await readAgyConfigStrict(cfgPath);
+    const expectedRevision = typeof params.expectedRevision === "string" ? params.expectedRevision.trim() : "";
+    if (expectedRevision && expectedRevision !== state.revision) {
+      throw new Error("权限配置已被其他操作修改，请刷新后重试");
+    }
+    if (!state.exists) {
+      if (params.clearAll === true) {
+        return {ok: true, changed: false, ...formatAgyGrantsPayload(cfgPath, {}, "missing")};
+      }
+      throw new Error("未找到可撤销的持久化权限配置");
+    }
+    const cfg = state.cfg;
+    let changed = false;
+    if (params.clearAll === true) {
+      if (Object.hasOwn(cfg, "permissions") || Object.hasOwn(cfg, "grants_v2") || Object.hasOwn(cfg, "grantsV2")) {
+        delete cfg.permissions;
+        delete cfg.grants_v2;
+        delete cfg.grantsV2;
+        changed = true;
+      }
+    } else if (typeof params.bucket === "string" && typeof params.rule === "string") {
+      const bucket = params.bucket.trim();
+      const rule = params.rule.trim();
+      if (!bucket || !rule) throw new Error("缺少权限分类或规则内容");
+      if (!cfg.permissions || typeof cfg.permissions !== "object" || !Array.isArray(cfg.permissions[bucket])) {
+        throw new Error("未找到指定的持久化权限分类");
+      }
+      const before = cfg.permissions[bucket].length;
+      cfg.permissions[bucket] = cfg.permissions[bucket].filter(item => String(item) !== rule);
+      if (cfg.permissions[bucket].length === before) {
+        throw new Error("未找到指定的持久化权限规则，可能已被撤销");
+      }
+      changed = true;
+    } else if (typeof params.fingerprint === "string" && params.fingerprint.trim()) {
+      const targetFp = params.fingerprint.trim();
+      const key = Array.isArray(cfg.grants_v2) ? "grants_v2" : (Array.isArray(cfg.grantsV2) ? "grantsV2" : null);
+      if (!key) throw new Error("当前不存在可撤销的 V2 授权规则");
+      const idx = cfg[key].findIndex(item => agyGrantFingerprint(item) === targetFp);
+      if (idx < 0) throw new Error("未找到指定的持久化授权规则，可能已被撤销");
+      cfg[key].splice(idx, 1);
+      changed = true;
+    } else if (typeof params.index === "number" && Number.isInteger(params.index)) {
+      const key = Array.isArray(cfg.grants_v2) ? "grants_v2" : (Array.isArray(cfg.grantsV2) ? "grantsV2" : null);
+      if (!key) throw new Error("当前不存在可撤销的 V2 授权规则");
+      if (params.index < 0 || params.index >= cfg[key].length) {
+        throw new Error("持久化授权规则索引越界，请刷新后重试");
+      }
+      cfg[key].splice(params.index, 1);
+      changed = true;
+    } else {
+      throw new Error("缺少有效的权限撤销目标");
+    }
+    if (!changed) {
+      return {ok: true, changed: false, ...formatAgyGrantsPayload(cfgPath, cfg, state.revision)};
+    }
+    const nextContent = JSON.stringify(cfg, null, 2) + "\n";
+    await writeAgyConfigAtomic(cfgPath, nextContent);
+    const nextRevision = digest(nextContent);
+    return {ok: true, changed: true, ...formatAgyGrantsPayload(cfgPath, cfg, nextRevision)};
+  });
+  locks.set(cfgPath, work);
+  try {
+    return await work;
+  } finally {
+    if (locks.get(cfgPath) === work) locks.delete(cfgPath);
+  }
 }

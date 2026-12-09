@@ -31,11 +31,27 @@ fi
 acquire_update_lock() {
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
         owner=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-        case "$owner" in ''|*[!0-9]*) echo 'ERROR: 自更新锁未就绪，请稍后重试' >&2; return 1 ;; esac
-        if kill -0 "$owner" 2>/dev/null; then echo 'ERROR: 已有安装或回滚正在进行' >&2; return 1; fi
-        rm -f "$LOCK_DIR/pid"
-        rmdir "$LOCK_DIR" || return 1
-        mkdir "$LOCK_DIR" || return 1
+        case "$owner" in
+            ''|*[!0-9]*)
+                now_s=$(now_sec)
+                lock_mtime=$(stat -c '%Y' "$LOCK_DIR" 2>/dev/null || printf '0')
+                case "$lock_mtime" in ''|*[!0-9]*) lock_mtime=0 ;; esac
+                if [ "$lock_mtime" -gt 0 ] && [ $((now_s - lock_mtime)) -ge 15 ]; then
+                    rm -f "$LOCK_DIR/pid" 2>/dev/null || true
+                    rmdir "$LOCK_DIR" 2>/dev/null || return 1
+                    mkdir "$LOCK_DIR" || return 1
+                else
+                    echo 'ERROR: 自更新锁未就绪，请稍后重试' >&2
+                    return 1
+                fi
+                ;;
+            *)
+                if kill -0 "$owner" 2>/dev/null; then echo 'ERROR: 已有安装或回滚正在进行' >&2; return 1; fi
+                rm -f "$LOCK_DIR/pid"
+                rmdir "$LOCK_DIR" || return 1
+                mkdir "$LOCK_DIR" || return 1
+                ;;
+        esac
     fi
     printf '%s\n' "$$" > "$LOCK_DIR/pid"
 }
@@ -118,6 +134,24 @@ read_heartbeat_ts() {
     printf '%s' "${val:-0}"
 }
 
+cleanup_staged_src() {
+    case "${1:-}" in
+        */cache/self-build-apks/*.apk)
+            rm -f "$1" 2>/dev/null || true
+            ;;
+    esac
+}
+
+read_json_file_or_empty() {
+    if [ -f "$1" ]; then
+        raw=$(cat "$1" 2>/dev/null || true)
+        case "$raw" in
+            '{'*'}'*) printf '%s' "$raw"; return ;;
+        esac
+    fi
+    printf '{}'
+}
+
 do_rollback() {
     reason="$1"
     log_line "WATCHDOG TRIGGERED ROLLBACK: $reason"
@@ -125,7 +159,11 @@ do_rollback() {
     if [ -f "$BACKUP_APK" ]; then
         if pm_install_stream "$BACKUP_APK" -r -d -t >>"$LOG_FILE" 2>&1; then
             am start -n "$ACTIVITY" >>"$LOG_FILE" 2>&1 || true
-            write_status "rolled_back" "false" "true" "新版本启动异常（$reason），已自动回滚至上一稳定版本"
+            if [ "$reason" = "用户手动触发回滚" ]; then
+                write_status "rolled_back" "true" "true" "已手动回滚至上一稳定版本"
+            else
+                write_status "rolled_back" "false" "true" "新版本启动异常（$reason），已自动回滚至上一稳定版本"
+            fi
             log_line "Rollback succeeded and previous APK relaunched"
             exit 2
         else
@@ -159,6 +197,7 @@ do_apply() {
     cp -f "$src_apk" "$CANDIDATE_APK.tmp"
     chmod 600 "$CANDIDATE_APK.tmp" 2>/dev/null || true
     mv -f "$CANDIDATE_APK.tmp" "$CANDIDATE_APK"
+    cleanup_staged_src "$src_apk"
 
     marker_sec=$(now_sec)
     marker_ts="${marker_sec}000"
@@ -184,14 +223,21 @@ do_apply() {
         hb_sec=$(ms_to_sec "$hb_ts")
         app_pid=$(pidof "$PKG" 2>/dev/null || true)
         if [ -n "$app_pid" ] && [ "$hb_sec" -ge "$marker_sec" ]; then
-            log_line "Healthy heartbeat verified! pid=$app_pid hb_ts=$hb_ts marker_ts=$marker_ts elapsed=${elapsed}s"
-            write_status "healthy" "true" "false" "新版本启动健康检查通过（pid=$app_pid，耗时 ${elapsed}s）"
-            # 异步触发 ART speed-profile 预编译（对内置 baseline.prof 的非 debuggable 包立竿见影，零阻塞首帧）
-            (
-                sleep 2
-                cmd package compile -m speed-profile "$PKG" >>"$LOG_FILE" 2>&1 || true
-            ) </dev/null >/dev/null 2>&1 &
-            exit 0
+            sleep 2
+            post_pid=$(pidof "$PKG" 2>/dev/null || true)
+            if [ -n "$post_pid" ]; then
+                log_line "Healthy heartbeat verified! pid=$post_pid hb_ts=$hb_ts marker_ts=$marker_ts elapsed=${elapsed}s"
+                write_status "healthy" "true" "false" "新版本启动健康检查通过（pid=$post_pid，耗时 ${elapsed}s）"
+                # 异步触发 ART speed-profile 预编译（对内置 baseline.prof 的非 debuggable 包立竿见影，零阻塞首帧）
+                (
+                    sleep 2
+                    cmd package compile -m speed-profile "$PKG" >>"$LOG_FILE" 2>&1 || true
+                ) </dev/null >/dev/null 2>&1 &
+                exit 0
+            fi
+            log_line "Process exited shortly after first heartbeat (old pid=$app_pid), continuing health wait"
+            elapsed=$((elapsed + 2))
+            continue
         fi
         sleep 1
         elapsed=$((elapsed + 1))
@@ -218,6 +264,7 @@ do_install_direct() {
     cp -f "$src_apk" "$CANDIDATE_APK.tmp"
     chmod 600 "$CANDIDATE_APK.tmp" 2>/dev/null || true
     mv -f "$CANDIDATE_APK.tmp" "$CANDIDATE_APK"
+    cleanup_staged_src "$src_apk"
     write_status "installing" "false" "false" "正在直接安装新版本 APK（未启用自动回滚看门狗）"
     install_out=$(pm_install_stream "$CANDIDATE_APK" -r -t 2>&1) || {
         rm -f "$CANDIDATE_APK" 2>/dev/null || true
@@ -293,10 +340,8 @@ case "$cmd" in
         do_rollback "用户手动触发回滚"
         ;;
     --status)
-        st="{}"
-        hb="{}"
-        [ -f "$STATUS_FILE" ] && st=$(cat "$STATUS_FILE" 2>/dev/null || printf '{}')
-        [ -f "$HEARTBEAT_FILE" ] && hb=$(cat "$HEARTBEAT_FILE" 2>/dev/null || printf '{}')
+        st=$(read_json_file_or_empty "$STATUS_FILE")
+        hb=$(read_json_file_or_empty "$HEARTBEAT_FILE")
         has_bak="false"
         [ -f "$BACKUP_APK" ] && has_bak="true"
         printf '{"status":%s,"heartbeat":%s,"hasBackup":%s,"backupApk":"%s","logFile":"%s"}\n' "$st" "$hb" "$has_bak" "$BACKUP_APK" "$LOG_FILE"

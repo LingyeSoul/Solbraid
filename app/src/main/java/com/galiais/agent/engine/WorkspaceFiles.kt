@@ -26,7 +26,14 @@ sealed interface FilePreview {
 }
 
 @Immutable
-data class GitCommit(val hash: String, val subject: String, val author: String, val relTime: String)
+data class GitCommit(
+    val hash: String,
+    val subject: String,
+    val author: String,
+    val relTime: String,
+    val parents: List<String> = emptyList(),
+    val refs: List<String> = emptyList(),
+)
 
 data class GitOverview(val isRepo: Boolean, val statusText: String, val diffs: List<FileDiff>)
 
@@ -233,12 +240,23 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
     }
 
     suspend fun gitLog(cwd: String, limit: Int = 25): List<GitCommit> {
-        val res = exec(listOf("git", "log", "-n", limit.toString(), "--format=%h%x1f%s%x1f%an%x1f%ar"), cwd, timeoutMs = 12_000)
+        val res = exec(listOf("git", "log", "-n", limit.toString(), "--format=%h%x1f%s%x1f%an%x1f%ar%x1f%p%x1f%D"), cwd, timeoutMs = 12_000)
         if (res.exitCode != 0 || res.stdout.isBlank()) return emptyList()
         return res.stdout.lineSequence().mapNotNull { line ->
             val parts = line.split('\u001F')
             if (parts.size < 4) null
-            else GitCommit(hash = parts[0].trim(), subject = parts[1].trim(), author = parts[2].trim(), relTime = parts[3].trim())
+            else {
+                val parents = parts.getOrNull(4)?.trim()?.split(' ')?.filter { it.isNotBlank() }.orEmpty()
+                val refs = parts.getOrNull(5)?.trim()?.split(',')?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
+                GitCommit(
+                    hash = parts[0].trim(),
+                    subject = parts[1].trim(),
+                    author = parts[2].trim(),
+                    relTime = parts[3].trim(),
+                    parents = parents,
+                    refs = refs,
+                )
+            }
         }.toList()
     }
 

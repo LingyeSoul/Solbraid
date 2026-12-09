@@ -177,9 +177,11 @@ export function inferContextWindowForModel(model = "", agent = "") {
   if (m.includes("[1m]") || m.includes("1m-context")) return 1_000_000;
   if (m.startsWith("gemini") || m.includes("gemini-")) return 1_048_576;
   if (m.startsWith("gpt-4.1")) return 1_047_576;
-  if (m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.includes("codex")) return 272_000;
+  if (m.startsWith("gpt-6.2-sol") || m.startsWith("gpt-6.1-sol") || m.startsWith("gpt-6.1-terra")) return 500_000;
+  if (m.startsWith("gpt-daybreak-red")) return 372_000;
+  if (m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.includes("codex") || m.startsWith("gpt-daybreak")) return 272_000;
   if (m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) return 200_000;
-  if (m.startsWith("claude") || m.includes("claude-") || m === "sonnet" || m === "opus" || m === "haiku") return 200_000;
+  if (m.startsWith("claude") || m.includes("claude-") || m === "sonnet" || m === "opus" || m === "haiku" || m === "fable") return 200_000;
   if (m.includes("qwen3") || m.includes("qwen-3")) return 262_144;
   if (m.includes("kimi") || m.includes("moonshot") || m.includes("grok-4") || m.includes("grok-3") || m.includes("doubao")) return 256_000;
   if (m.includes("glm-5") || m.includes("minimax")) return 200_000;
@@ -606,6 +608,7 @@ export async function readCodexSessionTelemetry(tidOrOpts = {}, maybeOpts = {}) 
   let prevTotalIn = 0;
   let prevTotalOut = 0;
   let prevTotalCache = 0;
+  let prevTotalCacheWrite = 0;
   let prevTotalReason = 0;
 
   for (const line of raw.split(/\r?\n/)) {
@@ -631,15 +634,18 @@ export async function readCodexSessionTelemetry(tidOrOpts = {}, maybeOpts = {}) 
         const totIn = Math.max(0, Number(total.input_tokens ?? total.inputTokens ?? 0));
         const totOut = Math.max(0, Number(total.output_tokens ?? total.outputTokens ?? 0));
         const totCache = Math.max(0, Number(total.cached_input_tokens ?? total.cachedInputTokens ?? 0));
+        const totCacheWrite = Math.max(0, Number(total.cache_write_input_tokens ?? total.cacheWriteInputTokens ?? 0));
         const totReason = Math.max(0, Number(total.reasoning_output_tokens ?? total.reasoningOutputTokens ?? 0));
         if (totIn > prevTotalIn || totOut > prevTotalOut) {
           const dIn = Math.max(0, totIn - prevTotalIn);
           const dOut = Math.max(0, totOut - prevTotalOut);
           const dCache = Math.min(dIn, Math.max(0, totCache - prevTotalCache));
+          const dCacheWrite = Math.min(dIn, Math.max(0, totCacheWrite - prevTotalCacheWrite));
           const dReason = Math.min(dOut, Math.max(0, totReason - prevTotalReason));
           prevTotalIn = totIn;
           prevTotalOut = totOut;
           prevTotalCache = totCache;
+          prevTotalCacheWrite = totCacheWrite;
           prevTotalReason = totReason;
           const ctxSnapshot = last || total;
           const ctxIn = Math.max(0, Number(ctxSnapshot.input_tokens ?? ctxSnapshot.inputTokens ?? dIn));
@@ -652,7 +658,7 @@ export async function readCodexSessionTelemetry(tidOrOpts = {}, maybeOpts = {}) 
             model: detectedModel,
             in: dIn,
             cacheRead: dCache,
-            cacheWrite: 0,
+            cacheWrite: dCacheWrite,
             out: dOut,
             reasoning: dReason,
             contextUsed: Math.max(0, Number(ctxSnapshot.total_tokens ?? ctxSnapshot.totalTokens ?? (ctxIn + ctxOut))),

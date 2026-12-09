@@ -477,7 +477,7 @@ export class ClaudeRemoteTransport {
 
   _connectSsh({resumeSessionId, model, permissionMode}) {
     const bin = this.endpoint.remoteBinary || "claude";
-    const cliParts = [shellSingleQuote(bin), "--output-format", "stream-json", "--input-format", "stream-json", "--verbose"];
+    const cliParts = [shellSingleQuote(bin), "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--include-partial-messages", "--verbose"];
     if (resumeSessionId) cliParts.push("--resume", shellSingleQuote(resumeSessionId));
     if (model) cliParts.push("--model", shellSingleQuote(model));
     if (permissionMode) cliParts.push("--permission-mode", shellSingleQuote(permissionMode));

@@ -85,8 +85,31 @@ export function downloadEnvironment(config, original = process.env) {
 }
 
 export function githubDownloadUrl(url, config) {
-  return config.githubMirrorPrefix && url.startsWith("https://github.com/")
+  return config?.githubMirrorPrefix && url.startsWith("https://github.com/")
     ? `${config.githubMirrorPrefix}/${url}` : url;
+}
+
+/** 生成去重后的候选下载 URL 列表：若配置了 GitHub 镜像则优先走镜像，失败自动回退直连与备用镜像。 */
+export function downloadCandidateUrls(url, config = {}, fallbackUrls = []) {
+  const out = [];
+  const push = u => {
+    const clean = String(u || "").trim();
+    if (clean && !out.includes(clean)) out.push(clean);
+  };
+  const primary = String(url || "").trim();
+  if (primary) {
+    const mirrored = githubDownloadUrl(primary, config);
+    push(mirrored);
+    if (mirrored !== primary) push(primary);
+  }
+  for (const fb of Array.isArray(fallbackUrls) ? fallbackUrls : []) {
+    const raw = String(fb || "").trim();
+    if (!raw) continue;
+    const mirrored = githubDownloadUrl(raw, config);
+    push(mirrored);
+    if (mirrored !== raw) push(raw);
+  }
+  return out;
 }
 
 export function redactNetworkText(value) {
@@ -100,12 +123,14 @@ export function redactNetworkText(value) {
 /** Use the same transport for indexes, checksums and archives, including SOCKS and IPv4.
  * -q prevents a developer's ~/.curlrc from changing another user's install behavior.
  */
-export function downloadCurlArgs(config = {}, {timeoutMs = 600_000} = {}) {
-  return ["-q", "--fail", "--location", "--silent", "--show-error",
+export function downloadCurlArgs(config = {}, {timeoutMs = 600_000, silent = true, resume = false, headerFile = ""} = {}) {
+  return ["-q", "--fail", "--location", ...(silent ? ["--silent"] : []), "--show-error",
     "--proto", "=http,https", "--proto-redir", "=http,https",
     "--connect-timeout", "15", "--max-time", String(Math.ceil(timeoutMs / 1000)),
-    "--speed-limit", "1024", "--speed-time", "60",
+    "--speed-limit", "1024", "--speed-time", "45",
     "--retry", "2", "--retry-delay", "1", "--retry-max-time", String(Math.ceil(timeoutMs / 1000)),
+    ...(resume ? ["--continue-at", "-"] : []),
+    ...(headerFile ? ["--dump-header", headerFile] : []),
     ...(config.preferIpv4 ? ["--ipv4"] : [])];
 }
 
@@ -115,16 +140,23 @@ export function aptDownloadArgs(config = {}) {
     ...(proxy ? ["-o", `Acquire::http::Proxy=${proxy}`, "-o", `Acquire::https::Proxy=${proxy}`] : [])];
 }
 
-export async function downloadText(url, {config = {}, env = process.env, signal, timeoutMs = 20_000} = {}) {
+export async function downloadText(url, {config = {}, env = process.env, signal, timeoutMs = 20_000, fallbackUrls = []} = {}) {
   signal?.throwIfAborted();
-  try {
-    const {stdout} = await execFileAsync("curl", [
-      ...downloadCurlArgs(config, {timeoutMs}), "--max-filesize", "33554432",
-      "--user-agent", "Solbraid-Toolchain-Studio/3.0", "--url", githubDownloadUrl(url, config),
-    ], {env: {...env, ...downloadEnvironment(config, env)}, signal, timeout: timeoutMs + 1500, maxBuffer: 32 * 1024 * 1024});
-    return stdout;
-  } catch (error) {
+  const candidates = downloadCandidateUrls(url, config, fallbackUrls);
+  let lastError = null;
+  for (const candidate of candidates) {
     signal?.throwIfAborted();
-    throw new Error(redactNetworkText(error.code === "ENOENT" ? "缺少下载工具 curl，请修复本地运行环境" : error.stderr || error.message));
+    try {
+      const {stdout} = await execFileAsync("curl", [
+        ...downloadCurlArgs(config, {timeoutMs}), "--max-filesize", "33554432",
+        "--user-agent", "Solbraid-Toolchain-Studio/3.0", "--url", candidate,
+      ], {env: {...env, ...downloadEnvironment(config, env)}, signal, timeout: timeoutMs + 1500, maxBuffer: 32 * 1024 * 1024});
+      return stdout;
+    } catch (error) {
+      signal?.throwIfAborted();
+      lastError = error;
+      if (error.code === "ENOENT") break;
+    }
   }
+  throw new Error(redactNetworkText(lastError?.code === "ENOENT" ? "缺少下载工具 curl，请修复本地运行环境" : lastError?.stderr || lastError?.message || "下载失败"));
 }

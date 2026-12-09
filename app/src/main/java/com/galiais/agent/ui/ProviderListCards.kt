@@ -30,13 +30,16 @@ internal fun CustomProviderListCard(
     isAgy: Boolean,
     activePluginProtocols: Set<String>,
     runtimeReady: Boolean,
-    busyAction: String?, // null | "fetch" | "ping"
+    busyAction: String?, // null | "fetch" | "ping" | "balance"
     status: ProviderTestResult?,
     health: ProviderHealthSnapshot?,
+    balance: ProviderBalanceSnapshot? = null,
     onEdit: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onFetchModels: () -> Unit,
     onPing: () -> Unit,
+    onRefreshBalance: () -> Unit = {},
+    onCopyShareLink: () -> Unit = {},
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onDuplicate: () -> Unit,
@@ -112,6 +115,20 @@ internal fun CustomProviderListCard(
                                 modifier = Modifier.clip(D.chipShape).background(bg).padding(horizontal = 5.dp, vertical = 1.dp),
                             )
                         }
+                        balance?.takeIf { it.ok && it.display.isNotBlank() }?.let { bal ->
+                            Text(
+                                bal.display,
+                                fontFamily = Mono,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = G.accent,
+                                modifier = Modifier
+                                    .clip(D.chipShape)
+                                    .background(G.accentContainer)
+                                    .clickable(enabled = runtimeReady && !busy, role = Role.Button, onClick = onRefreshBalance)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                            )
+                        }
                     }
                     Text(
                         hostLabel,
@@ -133,7 +150,11 @@ internal fun CustomProviderListCard(
                             if (runtimeReady && !busy) {
                                 GaliaisMenuRow(title = "拉取远端模型", onClick = { menuOpen = false; onFetchModels() })
                                 GaliaisMenuRow(title = "实测推理 Ping", onClick = { menuOpen = false; onPing() })
+                                if (provider.balanceConfig.mode != "off") {
+                                    GaliaisMenuRow(title = "刷新余额", onClick = { menuOpen = false; onRefreshBalance() })
+                                }
                             }
+                            GaliaisMenuRow(title = "复制安全分享链接", onClick = { menuOpen = false; onCopyShareLink() })
                             if (totalCount > 1 && index > 0) {
                                 GaliaisMenuRow(title = "上移", onClick = { menuOpen = false; onMoveUp() })
                             }
@@ -181,6 +202,17 @@ internal fun CustomProviderListCard(
                 }
                 if (provider.modelMap.isNotEmpty()) {
                     Text("· 映射 ${provider.modelMap.size}", style = MaterialTheme.typography.labelSmall, color = G.claude, maxLines = 1, softWrap = false)
+                }
+                if (provider.proxyUrl.equals("direct", true)) {
+                    Text("· 直连", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, softWrap = false)
+                } else if (provider.proxyUrl.isNotBlank()) {
+                    Text("· 独立代理", style = MaterialTheme.typography.labelSmall, color = G.accent, maxLines = 1, softWrap = false)
+                }
+                if (provider.insecureTls) {
+                    Text("· 自签TLS", style = MaterialTheme.typography.labelSmall, color = G.warning, maxLines = 1, softWrap = false)
+                }
+                if (provider.forceHttp1) {
+                    Text("· H1", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, softWrap = false)
                 }
             }
 

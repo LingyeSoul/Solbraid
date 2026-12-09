@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.SELF_BUILD_HEAP_OPTIONS
 import com.galiais.agent.engine.SelfBuildConfig
+import com.galiais.agent.engine.cleanStr
 import com.galiais.agent.engine.jsonOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -372,11 +373,11 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     }
                 } else if (st != null) {
                     val checks = listOf(
-                        Triple("CPU 架构", st.optString("arch").isNotBlank(), st.optString("arch", "unknown")),
-                        Triple("JDK 17", st.optBoolean("javaOk"), st.optString("javaHome").ifBlank { "未检测到" }),
-                        Triple("Android SDK 36", st.optBoolean("platform36Ok"), st.optString("androidHome").ifBlank { "未配置" }),
-                        Triple("原生 ARM64 aapt2", st.optBoolean("aapt2Ok"), st.optString("aapt2Bin").ifBlank { "未检测到" }),
-                        Triple("源码仓库", st.optBoolean("repoOk"), st.optString("repoDir").ifBlank { "未检测到" }),
+                        Triple("CPU 架构", !st.cleanStr("arch").isNullOrBlank(), st.cleanStr("arch") ?: "unknown"),
+                        Triple("JDK 17+", st.optBoolean("javaOk"), st.cleanStr("javaHome") ?: "未检测到"),
+                        Triple("Android SDK 36", st.optBoolean("platform36Ok"), st.cleanStr("androidHome") ?: "未配置"),
+                        Triple("原生 ARM64 aapt2", st.optBoolean("aapt2Ok"), st.cleanStr("aapt2Bin") ?: "未检测到"),
+                        Triple("源码仓库", st.optBoolean("repoOk"), st.cleanStr("repoDir") ?: "未检测到"),
                         Triple("签名配置", st.optBoolean("keystoreOk"), if (st.optBoolean("keystoreOk")) "已配置，安装前校验证书" else "请配置原签名密钥"),
                         Triple("内置原生组件", st.optBoolean("nativeOfflineHydratable"), if (st.optBoolean("nativeOfflineHydratable")) "/opt/galiais-native 可用" else "不可用"),
                     )
@@ -397,13 +398,19 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                 }
                             }
                             val wdObj = st.optJSONObject("watchdogStatus")
-                            val wdDetail = wdObj?.optString("detail").orEmpty()
+                            val wdDetail = wdObj?.cleanStr("detail").orEmpty()
+                            val wdPhase = wdObj?.cleanStr("phase").orEmpty()
                             if (wdDetail.isNotBlank()) {
                                 Hairline()
                                 Text(
-                                    "最近看门狗记录：${wdObj?.optString("phase")} · $wdDetail",
+                                    listOfNotNull("最近看门狗记录", wdPhase.takeIf { it.isNotBlank() }, wdDetail).joinToString(" · "),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (wdObj?.optBoolean("ok") == true) G.success else G.inkMuted,
+                                    color = when {
+                                        wdObj?.optBoolean("rolledBack") == true -> G.warning
+                                        wdObj?.optBoolean("ok") == true -> G.success
+                                        wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" -> G.danger
+                                        else -> G.inkMuted
+                                    },
                                 )
                             }
                         }

@@ -5,6 +5,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyColumn
+import android.content.ClipData
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -39,6 +40,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +51,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,7 +73,11 @@ import com.galiais.agent.engine.SlashCommand
 import com.galiais.agent.engine.TokenUsage
 import com.galiais.agent.engine.WorkspaceFiles
 import com.galiais.agent.engine.effectiveCodexCollaborationMode
+import com.galiais.agent.engine.mergeReasoningEfforts
+import com.galiais.agent.engine.mergeServiceTiers
+import com.galiais.agent.engine.normalizeModelOptionToken
 import com.galiais.agent.engine.reasoningEfforts
+import com.galiais.agent.engine.serviceTierDisplayName
 import com.galiais.agent.newId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -177,6 +185,7 @@ fun SessionInfoSheet(
     onRename: () -> Unit,
     onCompact: () -> Unit,
     onFork: (() -> Unit)?,
+    onCopyCrossEnv: (() -> Unit)? = null,
     onArchive: (() -> Unit)? = null,
     onReview: () -> Unit,
     onExportCopy: () -> Unit,
@@ -184,19 +193,25 @@ fun SessionInfoSheet(
     onOpenDirectory: (() -> Unit)?,
     onDelete: () -> Unit,
     onViewDiffs: (() -> Unit)? = null,
+    diffsSubtitle: String? = null,
     onViewArtifacts: (() -> Unit)? = null,
+    artifactsSubtitle: String? = null,
     onSearchMessages: (() -> Unit)? = null,
     onDelegations: (() -> Unit)? = null,
     delegationSubtitle: String? = null,
+    onOrchestrate: (() -> Unit)? = null,
     pluginActions: List<com.galiais.agent.engine.HostPluginUiSlot> = emptyList(),
     onPluginAction: (com.galiais.agent.engine.HostPluginUiSlot) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     var claudeMcp by remember(key) { mutableStateOf<List<McpServerSummary>>(emptyList()) }
+    val sheetScope = rememberCoroutineScope()
+    val clipboard = LocalClipboard.current
     LaunchedEffect(key) {
-        if (key.engine == EngineKind.CLAUDE) {
-            app.conversations.claude.refreshContextUsage(key)
-            claudeMcp = try { app.conversations.claude.mcpServers(key) } catch (_: Exception) { emptyList() }
+        if (key.engine.isClaudeFamily) {
+            val claude = app.conversations.claudeFor(key.engine)
+            claude.refreshContextUsage(key)
+            claudeMcp = try { claude.mcpServers(key) } catch (_: Exception) { emptyList() }
         }
     }
 
@@ -222,29 +237,55 @@ fun SessionInfoSheet(
                 )
             }
 
-            if (onSearchMessages != null || onViewDiffs != null || onViewArtifacts != null || onDelegations != null || pluginActions.isNotEmpty()) {
-                CrispCard(padding = PaddingValues(0.dp)) {
-                    onDelegations?.let { show ->
-                        SheetActionRow(
-                            GaliaisIcons.Bot,
-                            "子代理与委派配置",
-                            delegationSubtitle ?: "进入子会话、查看历史、调整 Agent 与模型",
-                            onClick = { onDismiss(); show() },
-                        )
-                    }
-                    onSearchMessages?.let { search ->
-                        SheetActionRow(GaliaisIcons.Search, "会话内搜索消息", "查找已加载消息与执行记录", onClick = { onDismiss(); search() })
-                    }
-                    onViewDiffs?.let { show ->
-                        SheetActionRow(GaliaisIcons.FileDiff, "查看全部改动", onClick = { onDismiss(); show() })
-                    }
-                    onViewArtifacts?.let { show ->
-                        SheetActionRow(GaliaisIcons.Layers, "查看会话产物", onClick = { onDismiss(); show() })
-                    }
-                    pluginActions.forEach { slot ->
-                        SheetActionRow(GaliaisIcons.Plug, slot.label.ifBlank { slot.badge.ifBlank { slot.id } },
-                            onClick = { onDismiss(); onPluginAction(slot) })
-                    }
+            CrispCard(padding = PaddingValues(0.dp)) {
+                SheetActionRow(
+                    GaliaisIcons.Link,
+                    "复制会话链接",
+                    key.shortSessionLink,
+                    onClick = {
+                        sheetScope.launch {
+                            clipboard.setClipEntry(ClipData.newPlainText("session-link", key.shortSessionLink).toClipEntry())
+                            app.conversations.notify("已复制会话短链：${key.shortSessionLink}")
+                            onDismiss()
+                        }
+                    },
+                )
+                onCopyCrossEnv?.let { copy ->
+                    SheetActionRow(
+                        GaliaisIcons.Copy,
+                        "复制会话到其他环境",
+                        "复制到其他克隆分身、引擎或发行版",
+                        onClick = { onDismiss(); copy() },
+                    )
+                }
+                onDelegations?.let { show ->
+                    SheetActionRow(
+                        GaliaisIcons.Bot,
+                        "子代理与委派配置",
+                        delegationSubtitle ?: "进入子会话、查看历史、调整 Agent 与模型",
+                        onClick = { onDismiss(); show() },
+                    )
+                }
+                onOrchestrate?.let { launchBoard ->
+                    SheetActionRow(
+                        GaliaisIcons.GitBranch,
+                        "Super-Agent 多工单编排",
+                        "在当前目录拆解目标、独立分支并行开发与交叉审查",
+                        onClick = { onDismiss(); launchBoard() },
+                    )
+                }
+                onSearchMessages?.let { search ->
+                    SheetActionRow(GaliaisIcons.Search, "会话内搜索消息", "查找已加载消息与执行记录", onClick = { onDismiss(); search() })
+                }
+                onViewDiffs?.let { show ->
+                    SheetActionRow(GaliaisIcons.FileDiff, "查看全部改动", diffsSubtitle, onClick = { onDismiss(); show() })
+                }
+                onViewArtifacts?.let { show ->
+                    SheetActionRow(GaliaisIcons.Layers, "查看会话产物", artifactsSubtitle, onClick = { onDismiss(); show() })
+                }
+                pluginActions.forEach { slot ->
+                    SheetActionRow(GaliaisIcons.Plug, slot.label.ifBlank { slot.badge.ifBlank { slot.id } },
+                        onClick = { onDismiss(); onPluginAction(slot) })
                 }
             }
 
@@ -258,7 +299,7 @@ fun SessionInfoSheet(
                             provider != null && !provider.enabled -> "${provider.name}（已停用）"
                             provider != null -> "${provider.name}（${provider.displayTypeBadge()}）"
                             state?.providerId != null -> "已删除的服务商（请重选）"
-                            else -> when (key.engine.id) {
+                            else -> when (key.engine.baseEngineId) {
                                 "codex" -> "OpenAI 官方"
                                 "claude" -> "Anthropic 官方"
                                 "antigravity" -> "Google 官方"
@@ -268,40 +309,47 @@ fun SessionInfoSheet(
                     )
                     state?.model?.let { MetaRow("模型", it) }
                     state?.effort?.let { MetaRow("推理强度", effortLabel(it)) }
-                    if (key.engine == EngineKind.CLAUDE) {
+                    if (key.engine.isClaudeFamily) {
                         MetaRow("权限模式", claudePermissionModeLabel(state?.permissionMode))
                         state?.claudeAccountSummary?.takeIf { it.isNotBlank() }?.let { MetaRow("账号", it) }
+                        state?.claudeApiKeySource?.takeIf { it.isNotBlank() }?.let { MetaRow("凭据来源", it) }
                         state?.outputStyle?.takeIf { it.isNotBlank() }?.let { MetaRow("输出风格", it) }
                         state?.claudeCodeVersion?.takeIf { it.isNotBlank() }?.let { MetaRow("Claude 版本", it) }
-                        state?.fastModeDisabledReason?.takeIf { it.isNotBlank() }?.let { MetaRow("Fast Mode", "不可用：$it") }
+                        state?.fastModeState?.takeIf { it.isNotBlank() && it != "off" }?.let { MetaRow("快速模式", it) }
+                        state?.fastModeDisabledReason?.takeIf { it.isNotBlank() }?.let { MetaRow("快速模式", "不可用：$it") }
                         state?.summary?.tag?.takeIf { it.isNotBlank() }?.let { MetaRow("会话标签", it) }
                         state?.summary?.gitBranch?.takeIf { it.isNotBlank() }?.let { MetaRow("Git 分支", it) }
-                    } else if (key.engine == EngineKind.CODEX) {
+                        if (!state?.claudePluginErrors.isNullOrEmpty()) {
+                            MetaRow("插件异常", state!!.claudePluginErrors.take(3).joinToString("；"))
+                        }
+                    } else if (key.engine.isCodexFamily) {
                         MetaRow("审批策略", codexPermissionModeLabel(state?.approvalPolicy ?: app.settings.state.value.approvalPolicy, state?.approvalsReviewer ?: app.settings.state.value.approvalsReviewer))
                         state?.collaborationMode?.takeIf { it.isNotBlank() }?.let { MetaRow("协作模式", it) }
-                    } else if (key.engine.id == "antigravity") {
+                    } else if (key.engine.isAntigravityFamily) {
                         MetaRow("执行模式", antigravityPermissionModeLabel(state?.permissionMode))
                     }
                     if (state != null && state.additionalDirectories.isNotEmpty()) {
                         MetaRow("附加目录", state.additionalDirectories.joinToString(", "))
                     }
-                    if (key.engine == EngineKind.CODEX || key.engine == EngineKind.CLAUDE) {
+                    if (key.engine.isCodexFamily || key.engine.isClaudeFamily) {
                         val summary = state?.reasoningSummary ?: app.settings.state.value.defaultReasoningSummaryFor(key.engine)
-                        MetaRow("推理摘要", if (key.engine == EngineKind.CLAUDE) { if (summary == "none") "隐藏" else "显示" } else reasoningSummaryLabel(summary))
+                        MetaRow("推理摘要", if (key.engine.isClaudeFamily) when (summary) { "none" -> "隐藏"; "detailed" -> "显示"; else -> "默认" } else reasoningSummaryLabel(summary))
                     }
                     state?.summary?.cwd?.let { MetaRow("工作目录", it) }
+                    MetaRow("会话 ID", key.shortId)
                     MetaRow("时间线条目", "${state?.items?.size ?: 0} 条")
                 }
             }
 
-            if (key.engine == EngineKind.CLAUDE && claudeMcp.isNotEmpty()) {
+            if (key.engine.isClaudeFamily && claudeMcp.isNotEmpty()) {
                 val mcpScope = rememberCoroutineScope()
+                val claude = app.conversations.claudeFor(key.engine)
                 CrispCard(padding = PaddingValues(14.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("会话 MCP 服务器 (${claudeMcp.size})", style = MaterialTheme.typography.titleSmall, color = G.ink)
                         claudeMcp.forEach { srv ->
                             val ok = srv.status.equals("connected", ignoreCase = true)
-                            var overrideMode by remember(srv.name) { mutableStateOf<String?>(null) }
+                            var overrideMode by remember(srv.name, key) { mutableStateOf(claude.mcpPermissionOverride(srv.name, key)) }
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(srv.name, style = MaterialTheme.typography.bodySmall, color = G.ink, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -320,7 +368,7 @@ fun SessionInfoSheet(
                                             bg = if (active) G.claude else G.surfaceSubtle,
                                             onClick = {
                                                 mcpScope.launch {
-                                                    runCatching { app.conversations.claude.setMcpPermissionOverride(srv.name, mode, key) }
+                                                    runCatching { claude.setMcpPermissionOverride(srv.name, mode, key) }
                                                         .onSuccess { warn ->
                                                             overrideMode = mode
                                                             warn?.takeIf { it.isNotBlank() }?.let(app.conversations::notify)
@@ -384,6 +432,7 @@ fun SessionInfoSheet(
 fun claudePermissionModeLabel(mode: String?): String = when (mode) {
     "acceptEdits" -> "自动允许编辑"
     "plan" -> "计划模式"
+    "dontAsk" -> "仅自动放行"
     "auto" -> "AI 自动审校"
     "bypassPermissions" -> "完全访问"
     else -> "默认询问"
@@ -399,6 +448,7 @@ fun antigravityPermissionModeLabel(mode: String?): String = when (mode) {
 
 fun codexPermissionModeLabel(policy: String?, reviewer: String?): String = when {
     policy == "never" -> "完全访问"
+    reviewer == "guardian_subagent" -> "Guardian 子代理"
     reviewer == "auto_review" -> "AI 自动审校"
     policy == "untrusted" -> "严格审批"
     else -> "按需审批"
@@ -407,7 +457,9 @@ fun codexPermissionModeLabel(policy: String?, reviewer: String?): String = when 
 fun compactComposerPermLabel(label: String): String = when (label) {
     "默认询问" -> "默认"
     "自动允许编辑" -> "自动编辑"
+    "仅自动放行" -> "自动放行"
     "AI 自动审校" -> "AI 审校"
+    "Guardian 子代理" -> "Guardian"
     "计划模式" -> "计划"
     "按需审批" -> "按需"
     "严格审批" -> "严格"
@@ -434,10 +486,85 @@ fun effortLabel(value: String?): String = when (value) {
     else -> value
 }
 
-fun reasoningSummaryOptions(engine: EngineKind): List<Pair<String, String>> = when (engine) {
-    EngineKind.CODEX -> listOf("auto" to "自动", "concise" to "简明", "detailed" to "详细", "none" to "关闭")
-    EngineKind.CLAUDE -> listOf("auto" to "显示", "none" to "隐藏")
+fun serviceTierLabel(value: String?, fallbackName: String? = null): String =
+    serviceTierDisplayName(value, fallbackName)
+
+fun reasoningSummaryOptions(engine: EngineKind): List<Pair<String, String>> = when {
+    engine.isCodexFamily -> listOf("auto" to "自动", "concise" to "简明", "detailed" to "详细", "none" to "关闭")
+    engine.isClaudeFamily -> listOf("auto" to "默认", "detailed" to "显示", "none" to "隐藏")
     else -> emptyList()
+}
+
+/** 自定义推理强度 / 速度档位增删弹窗，支持一键添加、直接应用与删除已添加项。 */
+@Composable
+internal fun CustomModelOptionDialog(
+    title: String,
+    placeholder: String,
+    hint: String,
+    customItems: List<String>,
+    onAdd: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var draft by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    val normalized = normalizeModelOptionToken(draft)
+    GaliaisAlertDialog(
+        title = title,
+        onDismissRequest = onDismiss,
+        confirmText = "添加",
+        confirmEnabled = normalized != null,
+        dismissText = "关闭",
+        onConfirm = {
+            val token = normalizeModelOptionToken(draft)
+            if (token == null) {
+                errorText = "仅支持字母、数字及 . _ -（最多 48 字符）"
+            } else {
+                runCatching { onAdd(token) }
+                    .onSuccess {
+                        draft = ""
+                        errorText = null
+                    }
+                    .onFailure { errorText = it.message ?: "添加失败" }
+            }
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(hint, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+            GaliaisTextField(
+                value = draft,
+                onValueChange = {
+                    draft = it
+                    errorText = if (it.isNotBlank() && normalizeModelOptionToken(it) == null) "仅支持字母、数字及 . _ -" else null
+                },
+                label = { Text("档位标识") },
+                placeholder = { Text(placeholder) },
+                isError = errorText != null,
+                singleLine = true,
+                shape = D.fieldShape,
+                colors = galiaisTextFieldColors(),
+                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            errorText?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = G.danger) }
+            if (customItems.isNotEmpty()) {
+                Hairline()
+                Text("已添加自定义项", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    customItems.forEach { item ->
+                        TagPill(
+                            text = "$item ×",
+                            fg = G.ink,
+                            bg = G.surfaceSubtle,
+                            border = G.border,
+                            onClick = { onDelete(item) },
+                        )
+                    }
+                }
+                Text("点击已添加标签即可删除，内置默认档位不受影响。", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
+            }
+        }
+    }
 }
 
 @Composable
@@ -446,7 +573,7 @@ fun AgentOptionChips(
     options: List<Pair<String?, String>>,
     selected: String?,
     onSelect: (String?) -> Unit,
-) = AgentOptionChips(title, options, selected, enabled = true, compact = false, onSelect = onSelect)
+) = AgentOptionChips(title, options, selected, enabled = true, compact = false, onManageCustom = null, onSelect = onSelect)
 
 @Composable
 fun AgentOptionChips(
@@ -455,16 +582,32 @@ fun AgentOptionChips(
     selected: String?,
     enabled: Boolean,
     compact: Boolean = false,
+    onManageCustom: (() -> Unit)? = null,
     onSelect: (String?) -> Unit,
 ) {
     val useSegmented = compact && options.size in 2..5 && options.all { it.second.length <= 4 }
     Column(verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 6.dp)) {
-        Text(
-            title,
-            style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = if (compact) G.inkMuted else G.ink,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                title,
+                style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = if (compact) G.inkMuted else G.ink,
+                modifier = Modifier.weight(1f),
+            )
+            if (onManageCustom != null) {
+                TagPill(
+                    text = "+ 自定义",
+                    fg = G.accent,
+                    bg = G.accentContainer,
+                    onClick = if (enabled) onManageCustom else null,
+                )
+            }
+        }
         if (useSegmented) {
             SegmentedPillBar(
                 options = options,
@@ -485,21 +628,41 @@ fun AgentOptionChips(
 
 @Composable
 fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, state: ConversationState?, model: ModelOption?, compact: Boolean = false) {
-    val settings = app.settings.state.value
+    val settings by app.settings.state.collectAsState()
     val repo = app.conversations
-    val builtin = key.engine == EngineKind.CODEX || key.engine == EngineKind.CLAUDE
-    val isAgy = key.engine.id == "antigravity"
+    val builtin = key.engine.isCodexFamily || key.engine.isClaudeFamily
+    val isAgy = key.engine.isAntigravityFamily
     val customProvider = settings.provider(state?.providerId)
     val acpConfigs = if (!builtin) repo.hub.configOptionsOf(key) else emptyList()
     val thoughtOpt = acpConfigs.firstOrNull { it.id == "thought_level" || it.category == "thought_level" }
-    val efforts = when {
+    val modelId = state?.model ?: model?.id ?: customProvider?.models?.firstOrNull().orEmpty()
+    val baseEfforts = when {
         customProvider != null -> customProvider.modelOption(
-            state?.model ?: model?.id ?: customProvider.models.firstOrNull().orEmpty(), listOfNotNull(model),
+            modelId,
+            listOfNotNull(model),
+            extraCustomEfforts = settings.customReasoningEfforts,
+            extraCustomTiers = settings.customServiceTiers,
         ).reasoningEfforts()
         builtin -> model?.reasoningEfforts().orEmpty()
         isAgy -> model?.efforts.orEmpty().ifEmpty { thoughtOpt?.options?.map { it.value }.orEmpty() }
         else -> emptyList()
     }
+    val efforts = if (state?.effort != null && state.effort !in baseEfforts) baseEfforts + state.effort else baseEfforts
+    val baseTiers = if (key.engine.isCodexFamily) {
+        if (customProvider != null) {
+            customProvider.serviceTiersFor(modelId, model?.serviceTiers, settings.customServiceTiers)
+        } else {
+            mergeServiceTiers(model?.serviceTiers.orEmpty(), emptyList(), includeBuiltinDefaults = true)
+        }
+    } else emptyList()
+    val tiers = if (key.engine.isCodexFamily && state?.serviceTier != null && baseTiers.none { it.id == state.serviceTier }) {
+        baseTiers + com.galiais.agent.engine.ServiceTierOption(state.serviceTier, serviceTierLabel(state.serviceTier))
+    } else baseTiers
+    val allowCustomEffortManage = customProvider != null
+    val allowCustomTierManage = key.engine.isCodexFamily && customProvider != null
+
+    var showCustomEffortDialog by remember(key) { mutableStateOf(false) }
+    var showCustomTierDialog by remember(key) { mutableStateOf(false) }
     var expandedOptions by remember(key) { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
         if (efforts.isNotEmpty() || (customProvider != null && state?.effort != null)) {
@@ -511,10 +674,23 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                 if (customProvider != null) state?.effort else state?.effort ?: thoughtOpt?.currentValue,
                 enabled = true,
                 compact = compact,
+                onManageCustom = if (allowCustomEffortManage) ({ showCustomEffortDialog = true }) else null,
             ) { effort ->
                 if (!isAgy || effort != null || customProvider != null) {
                     repo.setEffort(key, effort)
                 }
+            }
+        }
+        if (key.engine.isCodexFamily && tiers.isNotEmpty()) {
+            AgentOptionChips(
+                "速度档位",
+                listOf(null to "默认") + tiers.map { it.id to serviceTierLabel(it.id, it.name) },
+                state?.serviceTier,
+                enabled = true,
+                compact = compact,
+                onManageCustom = if (allowCustomTierManage) ({ showCustomTierDialog = true }) else null,
+            ) {
+                repo.setServiceTier(key, it)
             }
         }
         if (compact && (builtin || acpConfigs.any { it.id !in setOf("model", "mode", "thought_level") })) {
@@ -527,7 +703,55 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                 AnimatedChevron(expandedOptions, size = 13.dp)
             }
         }
-        if (compact && !expandedOptions) return@Column
+        if (compact && !expandedOptions) {
+            if (showCustomEffortDialog) {
+                CustomModelOptionDialog(
+                    title = "自定义推理强度",
+                    placeholder = "例如：deep、turbo、xhigh",
+                    hint = "添加后会与模型默认档位一同显示，并随请求下发到引擎与网关。",
+                    customItems = settings.customReasoningEfforts,
+                    onAdd = { raw ->
+                        val added = app.settings.addCustomReasoningEffort(raw)
+                        if (customProvider != null && modelId.isNotBlank() && customProvider.hasExplicitEfforts(modelId)) {
+                            val nextEfforts = (customProvider.reasoningEffortsFor(modelId) + added).distinct()
+                            app.settings.saveProvider(customProvider.copy(modelEfforts = customProvider.modelEfforts + (modelId to nextEfforts)))
+                        }
+                        repo.setEffort(key, added)
+                        app.conversations.notify("已添加并切换推理强度：$added")
+                    },
+                    onDelete = { value ->
+                        if (state?.effort?.equals(value, ignoreCase = true) == true) repo.setEffort(key, null)
+                        app.conversations.removeCustomReasoningEffort(value)
+                        app.conversations.notify("已删除自定义推理强度：$value")
+                    },
+                    onDismiss = { showCustomEffortDialog = false },
+                )
+            }
+            if (showCustomTierDialog) {
+                CustomModelOptionDialog(
+                    title = "自定义速度档位",
+                    placeholder = "例如：ultrafast、turbo、batch",
+                    hint = "已内置 Fast、Ultrafast、Flex；可继续添加服务商支持的自定义 service_tier 值。",
+                    customItems = settings.customServiceTiers,
+                    onAdd = { raw ->
+                        val added = app.settings.addCustomServiceTier(raw)
+                        if (customProvider != null && modelId.isNotBlank() && customProvider.hasExplicitServiceTiers(modelId)) {
+                            val nextTiers = (customProvider.serviceTiersFor(modelId).map { it.id } + added).distinct()
+                            app.settings.saveProvider(customProvider.copy(modelServiceTiers = customProvider.modelServiceTiers + (modelId to nextTiers)))
+                        }
+                        repo.setServiceTier(key, added)
+                        app.conversations.notify("已添加并切换速度档位：${serviceTierLabel(added)}")
+                    },
+                    onDelete = { value ->
+                        if (state?.serviceTier?.equals(value, ignoreCase = true) == true) repo.setServiceTier(key, null)
+                        app.conversations.removeCustomServiceTier(value)
+                        app.conversations.notify("已删除自定义速度档位：$value")
+                    },
+                    onDismiss = { showCustomTierDialog = false },
+                )
+            }
+            return@Column
+        }
         if (builtin) {
             AgentOptionChips(
                 "推理摘要",
@@ -539,10 +763,10 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                 if (it != null) repo.setReasoningSummary(key, it)
             }
         }
-        if (key.engine == EngineKind.CODEX) {
+        if (key.engine.isCodexFamily) {
             var dynamicModes by remember(key) { mutableStateOf<List<Pair<String?, String>>>(listOf("default" to "执行", "plan" to "计划")) }
             LaunchedEffect(key) {
-                val fetched = runCatching { repo.codex.collaborationModes() }.getOrDefault(emptyList())
+                val fetched = runCatching { repo.codexFor(key.engine).collaborationModes() }.getOrDefault(emptyList())
                 if (fetched.isNotEmpty()) {
                     val mapped = fetched.map { item ->
                         val label = when (item.id.lowercase()) {
@@ -555,17 +779,6 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                     dynamicModes = mapped
                 }
             }
-            if (model?.serviceTiers?.isNotEmpty() == true) {
-                AgentOptionChips(
-                    "服务档位",
-                    listOf(null to "默认") + model.serviceTiers.map { it.id to it.name },
-                    state?.serviceTier,
-                    enabled = true,
-                    compact = compact,
-                ) {
-                    repo.setServiceTier(key, it)
-                }
-            }
             AgentOptionChips(
                 "协作模式",
                 dynamicModes,
@@ -576,14 +789,16 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                 if (it != null) repo.setCollaborationMode(key, it)
             }
             AgentOptionChips(
-                "网页搜索",
-                listOf(null to "默认", "disabled" to "关闭", "cached" to "缓存", "live" to "实时"),
+                "联网搜索",
+                listOf(null to "默认", "disabled" to "关闭", "cached" to "缓存", "indexed" to "索引", "live" to "实时"),
                 state?.webSearch ?: settings.codexWebSearch,
                 enabled = true,
                 compact = compact,
-            ) { repo.setWebSearch(key, it) }
-        } else if (key.engine == EngineKind.CLAUDE) {
-            Column(verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
+            ) {
+                repo.setWebSearch(key, it)
+            }
+        } else if (key.engine.isClaudeFamily) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (model?.supportsFastMode == true) {
                     AgentOptionChips(
                         "快速模式",
@@ -632,6 +847,52 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                 }
             }
         }
+    }
+    if (showCustomEffortDialog) {
+        CustomModelOptionDialog(
+            title = "自定义推理强度",
+            placeholder = "例如：deep、turbo、xhigh",
+            hint = "添加后会与模型默认档位一同显示，并随请求下发到引擎与网关。",
+            customItems = settings.customReasoningEfforts,
+            onAdd = { raw ->
+                val added = app.settings.addCustomReasoningEffort(raw)
+                if (customProvider != null && modelId.isNotBlank() && customProvider.hasExplicitEfforts(modelId)) {
+                    val nextEfforts = (customProvider.reasoningEffortsFor(modelId) + added).distinct()
+                    app.settings.saveProvider(customProvider.copy(modelEfforts = customProvider.modelEfforts + (modelId to nextEfforts)))
+                }
+                repo.setEffort(key, added)
+                app.conversations.notify("已添加并切换推理强度：$added")
+            },
+            onDelete = { value ->
+                if (state?.effort?.equals(value, ignoreCase = true) == true) repo.setEffort(key, null)
+                app.conversations.removeCustomReasoningEffort(value)
+                app.conversations.notify("已删除自定义推理强度：$value")
+            },
+            onDismiss = { showCustomEffortDialog = false },
+        )
+    }
+    if (showCustomTierDialog) {
+        CustomModelOptionDialog(
+            title = "自定义速度档位",
+            placeholder = "例如：ultrafast、turbo、batch",
+            hint = "已内置 Fast、Ultrafast、Flex；可继续添加服务商支持的自定义 service_tier 值。",
+            customItems = settings.customServiceTiers,
+            onAdd = { raw ->
+                val added = app.settings.addCustomServiceTier(raw)
+                if (customProvider != null && modelId.isNotBlank() && customProvider.hasExplicitServiceTiers(modelId)) {
+                    val nextTiers = (customProvider.serviceTiersFor(modelId).map { it.id } + added).distinct()
+                    app.settings.saveProvider(customProvider.copy(modelServiceTiers = customProvider.modelServiceTiers + (modelId to nextTiers)))
+                }
+                repo.setServiceTier(key, added)
+                app.conversations.notify("已添加并切换速度档位：${serviceTierLabel(added)}")
+            },
+            onDelete = { value ->
+                if (state?.serviceTier?.equals(value, ignoreCase = true) == true) repo.setServiceTier(key, null)
+                app.conversations.removeCustomServiceTier(value)
+                app.conversations.notify("已删除自定义速度档位：$value")
+            },
+            onDismiss = { showCustomTierDialog = false },
+        )
     }
 }
 
@@ -818,18 +1079,41 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     add(SlashCommand("context", "查看上下文窗口拆解与占比", localAction = "context"))
     add(SlashCommand("compact", "压缩上下文，释放窗口空间", localAction = "compact"))
     if (caps.fork) add(SlashCommand("fork", "从当前上下文创建分支会话", localAction = "fork"))
-    if (engine == EngineKind.CODEX) {
+    if (engine.isCodexFamily) {
         add(SlashCommand("queue", "管理消息队列与后续指令", localAction = "queue"))
         add(SlashCommand("tasks", "管理后台终端进程", localAction = "tasks"))
+        add(SlashCommand("agents", "查看子代理线程", localAction = "agents"))
         add(SlashCommand("memory", "管理长期记忆与任务目标", localAction = "memory"))
+        add(SlashCommand("fast", "切换快速推理服务档位", localAction = "fast"))
+        add(SlashCommand("goal", "管理长期目标与里程碑", localAction = "memory"))
     }
-    if (engine == EngineKind.CLAUDE) {
-        add(SlashCommand("tasks", "管理后台任务与转入后台 (Ctrl+B)", localAction = "tasks"))
+    if (engine.isClaudeFamily) {
+        add(SlashCommand("tasks", "管理后台任务与转入后台", localAction = "tasks"))
         add(SlashCommand("agents", "查看子代理执行记录", localAction = "agents"))
         add(SlashCommand("reload", "热重载插件与技能、切换输出风格", localAction = "reload"))
+        add(SlashCommand("fast", "切换快速模式", localAction = "fast"))
+        add(SlashCommand("rewind", "回退会话或恢复文件检查点", localAction = "rewind"))
+        add(SlashCommand("btw", "发起独立旁路提问，不污染主上下文"))
+        add(SlashCommand("clear", "清空并开启新对话", localAction = "clear"))
+        add(SlashCommand("cost", "查看当前会话 Token 与费用", localAction = "usage"))
+        add(SlashCommand("status", "查看会话状态与环境诊断", localAction = "doctor"))
     }
-    if (engine == EngineKind.CLAUDE || engine.id == "antigravity" || engine == EngineKind.CODEX) {
-        add(SlashCommand("plan", "切换计划 / 协作模式", localAction = "plan"))
+    if (engine.isAntigravityFamily) {
+        add(SlashCommand("tasks", "查看子代理与任务进展", localAction = "agents"))
+        add(SlashCommand("agents", "查看子代理会话与日志", localAction = "agents"))
+        add(SlashCommand("credits", "查看配额与 G1 Credits 余额", localAction = "usage"))
+        add(SlashCommand("rewind", "回退到指定用户消息之前", localAction = "rewind"))
+        add(SlashCommand("artifact", "查看当前会话产物文档", localAction = "artifact"))
+        add(SlashCommand("btw", "发起临时旁路提问"))
+        add(SlashCommand("goal", "启动持续推进直到目标完成的模式"))
+        add(SlashCommand("boost", "深度分析、多视角推演与严格验证"))
+        add(SlashCommand("teamwork", "启用多代理协同分工"))
+        add(SlashCommand("grill-me", "通过问答对齐方案与关键决策"))
+        add(SlashCommand("learn", "将本次经验持久化为规则或技能"))
+        add(SlashCommand("swarm", "启用共享看板的多代理集群"))
+    }
+    if (engine.isClaudeFamily || engine.isAntigravityFamily || engine.isCodexFamily) {
+        add(SlashCommand("plan", "切换计划与协作模式", localAction = "plan"))
         add(SlashCommand("add-dir", "附加额外工作区目录", localAction = "add-dir"))
         add(SlashCommand("doctor", "运行环境与协议诊断", localAction = "doctor"))
         add(SlashCommand("tui", "在原生 CLI 中打开会话", localAction = "tui"))
@@ -837,7 +1121,7 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     if (caps.archive) {
         add(SlashCommand("archive", "归档当前会话", localAction = "archive"))
     }
-    add(SlashCommand("review", "审查未提交的代码改动", localAction = "review"))
+    add(SlashCommand("review", "审查代码改动", localAction = "review"))
     add(SlashCommand("diff", "查看本轮文件改动总览", localAction = "diff"))
     add(SlashCommand("preview", "预览本地 Web 服务", localAction = "preview"))
     add(SlashCommand("export", "复制会话 Markdown", localAction = "export"))
@@ -876,12 +1160,17 @@ fun SlashCommandSheet(
     val builtIn = remember(engine) { builtInSlashCommands(engine) }
     val extra = remember(dynamicCommands, builtIn) {
         val seen = builtIn.map { it.name }.toSet()
-        dynamicCommands.filter { it.name !in seen }
+        dynamicCommands.filter { it.name !in seen || it.argumentHint.isNotBlank() }
     }
     var filter by remember { mutableStateOf("") }
     val all = remember(builtIn, extra, filter) {
         val q = filter.trim().lowercase().removePrefix("/")
-        (builtIn + extra).filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
+        val merged = buildList {
+            val dynamicNamesWithArgs = extra.filter { it.argumentHint.isNotBlank() }.map { it.name }.toSet()
+            builtIn.filter { it.name !in dynamicNamesWithArgs }.forEach(::add)
+            addAll(extra)
+        }.distinctBy { it.name }
+        merged.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
     }
 
     GaliaisSheet(onDismissRequest = onDismiss) {
@@ -1005,12 +1294,12 @@ fun ModelPickerSheet(
                         }
                     }
 
-                    val canSwitchProvider = engine == EngineKind.CODEX || engine == EngineKind.CLAUDE || AgentCatalog.find(engine.id)?.providerBridge != null
+                    val canSwitchProvider = engine.isCodexFamily || engine.isClaudeFamily || AgentCatalog.find(engine.id)?.providerBridge != null
                     if (canSwitchProvider && (providers.isNotEmpty() || currentProviderId != null)) {
                         SectionLabel("服务商")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             SelectableChip(
-                                text = when (engine.id) {
+                                text = when (engine.baseEngineId) {
                                     "codex" -> "OpenAI 官方"
                                     "claude" -> "Anthropic 官方"
                                     "antigravity" -> "Google 官方"
@@ -1043,7 +1332,7 @@ fun ModelPickerSheet(
                             ) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
-                                        "当前服务商：${when (engine.id) { "codex" -> "OpenAI 官方"; "claude" -> "Anthropic 官方"; "antigravity" -> "Google 官方"; else -> "Agent 自带配置" }}",
+                                        "当前服务商：${when (engine.baseEngineId) { "codex" -> "OpenAI 官方"; "claude" -> "Anthropic 官方"; "antigravity" -> "Google 官方"; else -> "Agent 自带配置" }}",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = G.ink,
                                         fontWeight = FontWeight.Medium,
@@ -1056,11 +1345,12 @@ fun ModelPickerSheet(
 
                     optionsContent()
 
-                    if (engine == EngineKind.CODEX) {
+                    if (engine.isCodexFamily) {
                         SectionLabel("操作审批")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             val activeKey = when {
                                 codexApprovalPolicy == "never" -> "never"
+                                codexApprovalsReviewer == "guardian_subagent" -> "guardian_subagent"
                                 codexApprovalsReviewer == "auto_review" -> "auto_review"
                                 codexApprovalPolicy == "untrusted" -> "untrusted"
                                 else -> "on-request"
@@ -1069,6 +1359,7 @@ fun ModelPickerSheet(
                                 Triple("on-request", "按需审批", "on-request" to "user"),
                                 Triple("untrusted", "严格审批", "untrusted" to "user"),
                                 Triple("auto_review", "AI 自动审校", "on-request" to "auto_review"),
+                                Triple("guardian_subagent", "Guardian 子代理", "on-request" to "guardian_subagent"),
                                 Triple("never", "完全访问", "never" to "user"),
                             ).forEach { (id, label, pair) ->
                                 SelectableChip(
@@ -1078,13 +1369,14 @@ fun ModelPickerSheet(
                                 )
                             }
                         }
-                    } else if (engine == EngineKind.CLAUDE) {
+                    } else if (engine.isClaudeFamily) {
                         SectionLabel("权限模式")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
                                 "default" to "默认询问",
                                 "acceptEdits" to "自动允许编辑",
                                 "plan" to "计划模式",
+                                "dontAsk" to "仅自动放行",
                                 "auto" to "AI 自动审校",
                                 "bypassPermissions" to "完全访问",
                             ).filter { (id, _) -> id != "auto" || supportsAutoMode }.forEach { (id, label) ->
@@ -1095,7 +1387,7 @@ fun ModelPickerSheet(
                                 )
                             }
                         }
-                    } else if (engine.id == "antigravity") {
+                    } else if (engine.isAntigravityFamily) {
                         SectionLabel("执行权限模式")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(

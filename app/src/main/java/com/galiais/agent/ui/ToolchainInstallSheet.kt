@@ -13,8 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -48,6 +46,7 @@ internal fun ToolchainInstallSheet(
     onInstall: (version: String, setDefault: Boolean, extraTargets: List<String>, aptComponents: List<String>) -> Unit,
     onUseVersion: (version: String) -> Unit,
     onUninstallVersion: (version: String) -> Unit,
+    onJumpToToolchain: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -124,7 +123,12 @@ internal fun ToolchainInstallSheet(
     ) {
         if (tc.requiresJdk && !javaReady) {
             CrispCard(background = G.warningTint, borderColor = G.warning.copy(alpha = 0.45f), padding = PaddingValues(10.dp)) {
-                Text("${tc.name} 需要 Java。请先安装 OpenJDK 17 或 21。", style = MaterialTheme.typography.bodySmall, color = G.warning)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${tc.name} 需要 Java 17+。请先安装 OpenJDK。", style = MaterialTheme.typography.bodySmall, color = G.warning, modifier = Modifier.weight(1f))
+                    if (onJumpToToolchain != null) {
+                        CompactActionButton(text = "去装 JDK", primary = true, onClick = { onJumpToToolchain("java") })
+                    }
+                }
             }
         }
         if (tc.id == "dart") {

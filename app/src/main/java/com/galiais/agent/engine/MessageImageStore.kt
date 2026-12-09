@@ -1,10 +1,17 @@
 package com.galiais.agent.engine
 
+import com.galiais.agent.newId
 import java.io.File
 import java.security.MessageDigest
 import java.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+
+/** 从本地内容寻址图片仓库恢复出的消息原图附件与缺失计数（用于回退 / 重试 / 编辑重发）。 */
+data class RestoredImageAttachments(
+    val attachments: List<ImageAttachment>,
+    val missingCount: Int,
+)
 
 /** Durable, content-addressed images. Timeline state carries file references, not base64 payloads. */
 internal class MessageImageStore(private val directory: File) {
@@ -44,6 +51,90 @@ internal class MessageImageStore(private val directory: File) {
             atomicWrite(manifest(key, message.id), json.toString().toByteArray())
         }
         return message.copy(images = images, imageCount = maxOf(message.imageCount, images.size))
+    }
+
+    @Synchronized
+    fun copyConversationImages(source: ConversationKey, target: ConversationKey, messageIds: List<String>) {
+        copyMappedConversationImages(source, target, messageIds.associateWith { it })
+    }
+
+    /** 支持 Claude 分支回退 UUID 重映射：将 `(source, oldId)` 的图片索引复制到 `(target, newId)`，共享底层去重 blob。 */
+    @Synchronized
+    fun copyMappedConversationImages(source: ConversationKey, target: ConversationKey, idMap: Map<String, String>) {
+        for ((oldId, newId) in idMap) {
+            val src = manifest(source, oldId)
+            if (!src.isFile) continue
+            runCatching {
+                val dst = manifest(target, newId)
+                atomicWrite(dst, src.readBytes())
+            }
+        }
+    }
+
+    /** 将指定用户消息已落盘的图片还原为可直接重新发送/编辑的 [ImageAttachment] 列表。 */
+    @Synchronized
+    fun loadAttachments(key: ConversationKey, message: TimelineItem.UserMessage): RestoredImageAttachments {
+        val saved = runCatching {
+            val file = manifest(key, message.id)
+            if (!file.isFile) emptyList()
+            else JSONArray(file.readText()).objects().map {
+                MessageImage(it.getString("source"), it.getString("mimeType"), it.getString("name"))
+            }
+        }.getOrDefault(emptyList())
+        val candidates = message.images.ifEmpty { saved }
+        val expected = maxOf(message.imageCount, candidates.size)
+        if (expected == 0) return RestoredImageAttachments(emptyList(), 0)
+        val restored = ArrayList<ImageAttachment>(candidates.size)
+        val maxBytes = 8 * 1024 * 1024
+        for (image in candidates.take(DraftAttachmentStore.MAX_IMAGES)) {
+            val attachment = when {
+                image.source.startsWith("attachment:") -> {
+                    val blob = file(image)
+                    if (blob != null && blob.isFile && blob.length() in 1L..maxBytes.toLong()) {
+                        runCatching {
+                            val raw = blob.readBytes()
+                            val b64 = Base64.getEncoder().encodeToString(raw)
+                            ImageAttachment(newId(), image.name.ifBlank { "图片" }, image.mimeType.ifBlank { "image/jpeg" }, b64, raw.size)
+                        }.getOrNull()
+                    } else null
+                }
+                image.source.startsWith("data:image/") -> {
+                    val split = image.source.indexOf(',')
+                    if (split > 0 && image.source.substring(0, split).endsWith(";base64")) {
+                        val mime = image.source.substring(5, split).substringBefore(';').ifBlank { image.mimeType.ifBlank { "image/jpeg" } }
+                        val b64 = image.source.substring(split + 1).filterNot(Char::isWhitespace)
+                        if (b64.isNotEmpty() && b64.length <= 12 * 1024 * 1024) {
+                            runCatching {
+                                val decodedSize = Base64.getDecoder().decode(b64).size
+                                if (decodedSize in 1..maxBytes) {
+                                    ImageAttachment(newId(), image.name.ifBlank { "图片" }, mime, b64, decodedSize)
+                                } else null
+                            }.getOrNull()
+                        } else null
+                    } else null
+                }
+                else -> {
+                    val localFile = File(image.source)
+                    if (localFile.isFile && localFile.length() in 1L..maxBytes.toLong()) {
+                        runCatching {
+                            val raw = localFile.readBytes()
+                            val b64 = Base64.getEncoder().encodeToString(raw)
+                            ImageAttachment(newId(), image.name.ifBlank { localFile.name }, image.mimeType.ifBlank { "image/jpeg" }, b64, raw.size)
+                        }.getOrNull()
+                    } else null
+                }
+            }
+            if (attachment != null) restored += attachment
+        }
+        val missing = (expected - restored.size).coerceAtLeast(0)
+        return RestoredImageAttachments(restored, missing)
+    }
+
+    @Synchronized
+    fun deleteConversationImages(key: ConversationKey, messageIds: List<String>) {
+        for (id in messageIds) {
+            runCatching { manifest(key, id).delete() }
+        }
     }
 
     private fun atomicWrite(target: File, data: ByteArray) {

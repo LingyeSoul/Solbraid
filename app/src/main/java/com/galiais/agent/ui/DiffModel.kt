@@ -108,3 +108,49 @@ private fun scanDiff(
 
 internal fun firstChangedNewLine(diff: String): Int = diffSummary(diff).firstChangedLine
 fun diffStats(diff: String): Pair<Int, Int> = diffSummary(diff).let { it.added to it.removed }
+
+/** 计算相邻删/增两行的精确字符级差异区间（用于行内词级高亮）。 */
+internal fun computeInlineCharHighlights(oldText: String, newText: String): Pair<IntRange?, IntRange?> {
+    if (oldText == newText || oldText.length > 500 || newText.length > 500) return null to null
+    val minLen = minOf(oldText.length, newText.length)
+    var prefix = 0
+    while (prefix < minLen && oldText[prefix] == newText[prefix]) prefix++
+    var suffix = 0
+    while (suffix < (minLen - prefix) && oldText[oldText.length - 1 - suffix] == newText[newText.length - 1 - suffix]) suffix++
+    if (prefix == 0 && suffix == 0) return null to null
+    val oldEnd = oldText.length - suffix
+    val newEnd = newText.length - suffix
+    val oldRange = if (oldEnd > prefix) prefix until oldEnd else null
+    val newRange = if (newEnd > prefix) prefix until newEnd else null
+    return oldRange to newRange
+}
+
+/** 为连续 `-` 块与紧随的 `+` 块按行配对计算字符级差异区间。 */
+internal fun pairedInlineHighlightForRow(parsed: IndexedDiff, row: Int): IntRange? {
+    val line = parsed[row]
+    if (line.kind != '-' && line.kind != '+') return null
+    if (line.kind == '-') {
+        var minusStart = row
+        while (minusStart > 0 && parsed[minusStart - 1].kind == '-') minusStart--
+        var minusEnd = row
+        while (minusEnd + 1 < parsed.size && parsed[minusEnd + 1].kind == '-') minusEnd++
+        val offsetInBlock = row - minusStart
+        val plusStart = minusEnd + 1
+        var plusEnd = plusStart - 1
+        while (plusEnd + 1 < parsed.size && parsed[plusEnd + 1].kind == '+') plusEnd++
+        val partnerIdx = plusStart + offsetInBlock
+        if (partnerIdx > plusEnd || partnerIdx >= parsed.size) return null
+        return computeInlineCharHighlights(line.text, parsed[partnerIdx].text).first
+    } else {
+        var plusStart = row
+        while (plusStart > 0 && parsed[plusStart - 1].kind == '+') plusStart--
+        val offsetInBlock = row - plusStart
+        val minusEnd = plusStart - 1
+        if (minusEnd < 0 || parsed[minusEnd].kind != '-') return null
+        var minusStart = minusEnd
+        while (minusStart > 0 && parsed[minusStart - 1].kind == '-') minusStart--
+        val partnerIdx = minusStart + offsetInBlock
+        if (partnerIdx > minusEnd) return null
+        return computeInlineCharHighlights(parsed[partnerIdx].text, line.text).second
+    }
+}

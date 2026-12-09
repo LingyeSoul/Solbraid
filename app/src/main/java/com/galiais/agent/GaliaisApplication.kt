@@ -11,16 +11,19 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.AtomicFile
 import android.util.Log
+import com.galiais.agent.engine.AgentProfileManager
 import com.galiais.agent.engine.AppSettings
 import com.galiais.agent.engine.ComputerUseRepository
 import com.galiais.agent.engine.ConversationRepository
 import com.galiais.agent.engine.EnvSshRepository
 import com.galiais.agent.engine.ExtensionRepository
+import com.galiais.agent.engine.LinuxEnvManager
 import com.galiais.agent.engine.RemoteConnectionRepository
 import com.galiais.agent.engine.RuntimeClient
 import com.galiais.agent.engine.SuperAgentCoordinator
 import com.galiais.agent.engine.ToolchainRepository
 import com.galiais.agent.engine.UsbPcBridgeReceiver
+import com.galiais.agent.engine.debug.DebugToolboxRepository
 import com.galiais.agent.engine.fs.UnifiedFileRepository
 import com.galiais.agent.engine.mobile.MobileUseEngine
 import com.galiais.agent.island.DynamicIslandCoordinator
@@ -96,7 +99,10 @@ class GaliaisApplication : Application() {
     val envSsh: EnvSshRepository by nonReentrantLazy("envSsh") { conversations.envSsh }
     val remoteConnections: RemoteConnectionRepository by nonReentrantLazy("remoteConnections") { RemoteConnectionRepository(runtime) { conversations.notify(it) } }
     val superAgent: SuperAgentCoordinator by nonReentrantLazy("superAgent") { conversations.superAgent }
+    val linuxEnvs: LinuxEnvManager by nonReentrantLazy("linuxEnvs") { LinuxEnvManager(this, runtime, settings) { conversations.notify(it) } }
+    val agentProfiles: AgentProfileManager by nonReentrantLazy("agentProfiles") { AgentProfileManager(this, runtime, settings, conversations) }
     val dynamicIsland: DynamicIslandCoordinator by nonReentrantLazy("dynamicIsland") { DynamicIslandCoordinator(this, settings, conversations) }
+    val debugToolbox: DebugToolboxRepository by nonReentrantLazy("debugToolbox") { DebugToolboxRepository(this) }
     var network: VmNetworkBroker? = null
         private set
     var networkError: String? = null

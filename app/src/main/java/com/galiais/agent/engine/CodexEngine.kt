@@ -31,8 +31,10 @@ data class CodexLoginFlowState(
 )
 
 /** 官方 Codex app-server（v2 协议，codex-cli 0.174.0）适配器。 */
-class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
-    override val kind = EngineKind.CODEX
+class CodexEngine(
+    private val repo: ConversationRepository,
+    override val kind: EngineKind = EngineKind.CODEX,
+) : EngineAdapter {
     private val runtime get() = repo.runtime
     private val settings get() = repo.settings.state.value
     /** 当前 app-server 进程中已 resume/start 的线程；运行环境重启后清空。 */
@@ -56,19 +58,30 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
     private val recentlyEndedTurns = mutableMapOf<String, Long>()
     /** 记录每个线程（含子代理线程）真实使用的自定义服务商 ID，杜绝走本地网关的线程被重复记成 official_codex。 */
     private val threadProviderIds = mutableMapOf<String, String>()
+    /** 记录显式非默认沙箱模式（例如总控规划器/审校者的只读沙箱）。 */
+    private val threadSandboxModes = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** 按线程串行化网关路由与模型选项变更，避免 setProvider 与 setServiceTier/setEffort 并发覆盖。 */
+    private val threadRouteLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val networkRetryCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val networkRetryJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val userInterruptedThreads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val lastTurnIds = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** 追踪已收到 item/started 或流式增量、但尚未收到 item/completed 落盘确认的推理/回复/计划条目 ID（对齐 Codex 原生流缓冲语义）。 */
     private val inFlightStreamItemIds = mutableMapOf<String, MutableSet<String>>()
+    private data class CachedCodexModelCatalog(
+        val fetchedAtMs: Long,
+        val accountVersion: Int,
+        val models: List<ModelOption>,
+    )
+    @Volatile private var cachedOpenAiCatalog: CachedCodexModelCatalog? = null
+    private val selfRevertTracker = SelfRevertSuppressionTracker()
     private val accountVersionFlow = MutableStateFlow(0)
     /** 账户事件计数；设置页据此重新读取账户。 */
     val accountVersion: StateFlow<Int> = accountVersionFlow.asStateFlow()
     private val loginFlowMutable = MutableStateFlow<CodexLoginFlowState?>(null)
     val loginFlow: StateFlow<CodexLoginFlowState?> = loginFlowMutable.asStateFlow()
 
-    private fun key(threadId: String) = ConversationKey(EngineKind.CODEX, threadId)
+    private fun key(threadId: String) = ConversationKey(kind, threadId)
     private suspend fun call(method: String, params: JSONObject? = null) = runtime.requestObject(kind, method, params)
 
     private fun summary(
@@ -77,13 +90,20 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         parentKind: ConversationParentKind? = null,
     ): ConversationSummary {
         val preview = thread.optString("preview")
-        val title = displayThreadTitle(thread.str("name"), preview)
-        val nativeParent = thread.str("parentThreadId")?.let(::key)
-        val resolvedParent = nativeParent ?: parent
+        val nickname = thread.str("agentNickname")?.takeIf { it.isNotBlank() }
+        val role = thread.str("agentRole")?.takeIf { it.isNotBlank() }
+        val rawTitle = displayThreadTitle(thread.str("name"), preview)
+        val title = if (rawTitle == "新会话" && (nickname != null || role != null)) {
+            listOfNotNull(nickname, role).joinToString(" · ")
+        } else rawTitle
+        val nativeSubagentParent = thread.str("parentThreadId")?.let(::key)
+        val nativeForkParent = thread.str("forkedFromId")?.let(::key)
+        val resolvedParent = nativeSubagentParent ?: nativeForkParent ?: parent
         val resolvedParentKind = when {
             resolvedParent == null -> null
             parentKind != null -> parentKind
-            nativeParent != null -> ConversationParentKind.FORK
+            nativeSubagentParent != null -> ConversationParentKind.SUBAGENT
+            nativeForkParent != null -> ConversationParentKind.FORK
             else -> null
         }
         return ConversationSummary(key(thread.getString("id")), title, preview, thread.str("cwd"),
@@ -95,25 +115,72 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
 
     private val gatewayWire = "solbraid"
     private val registeredWires = mutableSetOf<String>()
+    private var registeredGatewayEndpoint: Pair<Int, String>? = null
     private val missingRoute = "@unbound"
     private val wirePattern = Regex("galiais_[a-zA-Z0-9_-]{1,64}")
 
     private fun isGatewayWire(wire: String?) = wire == gatewayWire || (wire != null && wirePattern.matches(wire))
 
-    private data class Route(val providerId: String, val model: String, val scope: String) {
+    private data class Route(
+        val providerId: String,
+        val model: String,
+        val scope: String,
+        val serviceTier: String? = null,
+        val effort: String? = null,
+    ) {
         fun url(port: Int) = "http://127.0.0.1:$port/openai-responses/$providerId/sid/$scope"
     }
 
     private suspend fun routeFor(key: ConversationKey, parentId: String? = null): Route? {
         val data = runtime.gatewayRequest("providers/codexRoute", jsonOf("threadId" to key.id, "parentId" to parentId))
         val id = data.str("providerId") ?: return null
-        return Route(id, data.getString("model"), data.getString("scope"))
+        return Route(id, data.getString("model"), data.getString("scope"), data.str("serviceTier"), data.str("effort"))
     }
+
+    private val nativeCodexServiceTiers = setOf("auto", "default", "flex", "priority", "fast", "ultrafast")
+
+    private fun nativeRpcEffort(effort: String?, isCustomProvider: Boolean): String? =
+        if (!isCustomProvider) effort else effort?.takeIf { it in REASONING_EFFORT_VALUES }
+
+    private fun nativeRpcServiceTier(tier: String?, isCustomProvider: Boolean): String? =
+        tier?.takeIf { it in nativeCodexServiceTiers }
+
+    private fun sandboxPolicyFor(threadId: String): JSONObject = when (threadSandboxModes[threadId]) {
+        "read-only" -> jsonOf("type" to "readOnly")
+        "workspace-write" -> jsonOf("type" to "workspaceWrite")
+        else -> jsonOf("type" to "dangerFullAccess")
+    }
+
+    private suspend fun <T> withThreadRouteLock(threadId: String, block: suspend () -> T): T =
+        threadRouteLocks.computeIfAbsent(threadId) { Mutex() }.withLock { block() }
 
     private suspend fun bind(key: ConversationKey, route: Route) {
         runtime.gatewayRequest("providers/setCodexRoute", jsonOf("threadId" to key.id,
-            "scope" to route.scope, "providerId" to route.providerId, "model" to route.model))
+            "scope" to route.scope, "providerId" to route.providerId, "model" to route.model,
+            "serviceTier" to (route.serviceTier ?: JSONObject.NULL),
+            "effort" to (route.effort ?: JSONObject.NULL)))
         threadProviderIds[key.id] = route.providerId
+    }
+
+    internal suspend fun patchGatewayRouteOptions(
+        key: ConversationKey,
+        expectedProviderId: String,
+        serviceTier: String?,
+        effort: String?,
+    ) {
+        val res = runtime.gatewayRequest(
+            "providers/setCodexRoute",
+            jsonOf(
+                "threadId" to key.id,
+                "patchOptionsOnly" to true,
+                "expectedProviderId" to expectedProviderId,
+                "serviceTier" to (serviceTier ?: JSONObject.NULL),
+                "effort" to (effort ?: JSONObject.NULL),
+            ),
+        )
+        if (res.optBoolean("stale", false)) {
+            throw IllegalStateException("会话服务商已切换，请重试")
+        }
     }
 
     private suspend fun bindNewThread(key: ConversationKey, route: Route, empty: Boolean) {
@@ -150,16 +217,22 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
 
     // 原生线程永久引用创建时的 provider 名称，删除上游只移除网关凭据。
     suspend fun syncProviders(providers: List<CustomProvider>) {
+        val endpoint = runtime.gatewayEndpoint
+        if (endpoint != registeredGatewayEndpoint) registeredWires.clear()
         val wires = registeredWires + providers.map { it.codexProviderId } + gatewayWire
         call("config/batchWrite", jsonOf("edits" to JSONArray(wires.map(::providerEdit)), "reloadUserConfig" to true))
         registeredWires.addAll(wires)
+        registeredGatewayEndpoint = endpoint
     }
 
     private suspend fun ensureWire(wire: String) {
         repo.syncProvidersNow()
+        val endpoint = runtime.gatewayEndpoint
+        if (endpoint != registeredGatewayEndpoint) registeredWires.clear()
         if (wire !in registeredWires) {
             call("config/batchWrite", jsonOf("edits" to JSONArray().put(providerEdit(wire)), "reloadUserConfig" to true))
             registeredWires += wire
+            registeredGatewayEndpoint = endpoint
         }
     }
 
@@ -213,15 +286,17 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         }
         val cwd = thread.str("cwd") ?: current?.summary?.cwd
         val environment = repo.envSsh.effectiveEnvironment(cwd)
+        val resumeSandbox = threadSandboxModes[key.id] ?: "danger-full-access"
+        val isCustom = binding != null
         val params = jsonOf(
             "threadId" to key.id,
             "modelProvider" to wireProvider,
             "excludeTurns" to true,
-            "sandbox" to "danger-full-access",
+            "sandbox" to resumeSandbox,
             "approvalPolicy" to effectivePolicy(key),
             "approvalsReviewer" to effectiveReviewer(key),
             "model" to (binding?.model ?: current?.model),
-            "config" to jsonOf("model_reasoning_effort" to current?.effort,
+            "config" to jsonOf("model_reasoning_effort" to nativeRpcEffort(current?.effort, isCustom),
                 "model_reasoning_summary" to effectiveSummary(key), "web_search" to current?.webSearch)
                 .apply {
                     if (binding != null && wireProvider != null) useRoute(wireProvider, binding)
@@ -234,9 +309,11 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                     }
                 },
         )
-        val allowDelegation = settings.delegationEnabled && current?.summary?.parent == null
-        params.put("dynamicTools", buildDynamicTools(allowDelegation))
-        if (saved != null) params.put("serviceTier", current?.serviceTier ?: JSONObject.NULL)
+        val extraRoots = current?.additionalDirectories.orEmpty().map(::normalizeDir).distinct()
+        if (extraRoots.isNotEmpty()) {
+            params.put("runtimeWorkspaceRoots", JSONArray(extraRoots))
+        }
+        if (saved != null) params.put("serviceTier", nativeRpcServiceTier(current?.serviceTier, isCustom) ?: JSONObject.NULL)
         hydratingThreads += key.id
         val resumed = try {
             call("thread/resume", params)
@@ -264,11 +341,21 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
             } else state
             base.copy(providerId = providerId,
                 model = if (base.model == current?.model) binding?.model ?: resumed.str("model") ?: base.model else base.model,
-                effort = if (saved == null && base.effort == current?.effort) resumed.str("reasoningEffort") else base.effort,
-                serviceTier = if (saved == null) resumed.str("serviceTier") else base.serviceTier,
+                effort = if (saved == null && base.effort == current?.effort) binding?.effort ?: resumed.str("reasoningEffort") else base.effort,
+                serviceTier = if (saved == null) binding?.serviceTier ?: resumed.str("serviceTier") else base.serviceTier,
                 collaborationMode = base.collaborationMode ?: resumed.obj("collaborationMode")?.str("mode"))
         }
         repo.persistOptions(key)
+        if (providerId != null) {
+            val latest = repo.state(key)
+            withThreadRouteLock(key.id) {
+                try {
+                    patchGatewayRouteOptions(key, providerId, latest?.serviceTier, latest?.effort)
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {}
+            }
+        }
         return resumed.getJSONObject("thread")
     }
 
@@ -377,17 +464,11 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         val items = JSONArray()
         var cursor: String? = null
         val seen = mutableSetOf<String>()
+        val deferredIds = mutableListOf<String>()
         do {
             val listParams = jsonOf("threadId" to key.id, "turnId" to turnId,
-                "sortDirection" to "asc", "limit" to 16, "cursor" to cursor,
-                "deferOutput" to jsonOf("commandExecution" to true, "mcpToolCall" to true))
-            val result = try {
-                call("thread/items/list", listParams)
-            } catch (e: EngineException) {
-                if (e.code != -32602) throw e
-                call("thread/items/list", jsonOf("threadId" to key.id, "turnId" to turnId,
-                    "sortDirection" to "asc", "limit" to 16, "cursor" to cursor))
-            }
+                "sortDirection" to "asc", "limit" to 16, "cursor" to cursor)
+            val result = call("thread/items/list", listParams)
             for (entry in result.getJSONArray("data").objects()) {
                 val item = entry.optJSONObject("item") ?: entry
                 if (item !== entry) {
@@ -395,12 +476,39 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                     for (field in listOf("startedAtMs", "completedAtMs")) {
                         if (!entry.isNull(field)) item.put(field, entry.get(field))
                     }
+                    if (entry.optBoolean("outputDeferred", false)) {
+                        item.str("id")?.takeIf { it.isNotBlank() }?.let(deferredIds::add)
+                    }
                 }
                 items.put(item)
             }
             cursor = result.str("nextCursor")
             check(cursor == null || seen.add(cursor)) { "轮次消息分页标识重复" }
         } while (cursor != null)
+        if (deferredIds.isNotEmpty()) {
+            runCatching {
+                val hydrated = call(
+                    "thread/items/read",
+                    jsonOf("threadId" to key.id, "turnId" to turnId, "itemIds" to JSONArray(deferredIds)),
+                )
+                val byId = (hydrated.optJSONArray("data") ?: hydrated.optJSONArray("items"))
+                    ?.objects()
+                    ?.associateBy { (it.optJSONObject("item") ?: it).optString("id") }
+                    .orEmpty()
+                if (byId.isNotEmpty()) {
+                    for (i in 0 until items.length()) {
+                        val existing = items.optJSONObject(i) ?: continue
+                        val id = existing.optString("id")
+                        val fullEntry = byId[id] ?: continue
+                        val fullItem = fullEntry.optJSONObject("item") ?: fullEntry
+                        for (field in listOf("startedAtMs", "completedAtMs")) {
+                            if (!existing.isNull(field) && fullItem.isNull(field)) fullItem.put(field, existing.get(field))
+                        }
+                        items.put(i, fullItem)
+                    }
+                }
+            }
+        }
         turn.put("items", items)
     }
 
@@ -449,28 +557,36 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         } else {
             options.model?.takeIf { it.isNotBlank() } ?: (if (!options.inheritConfiguration && settings.codexProviderId == null) settings.codexModel else null)
         }
-        val capability = modelsForProvider(provider?.id).selectedModel(resolvedModel)
-        val binding = provider?.let { Route(it.id, requireNotNull(resolvedModel), newId()) }
+        val capability = (if (provider != null) {
+            modelsForProvider(provider.id, allowFallback = true)
+        } else {
+            modelsForProvider(null)
+        }).selectedModel(resolvedModel)
+        val allowedEfforts = capability?.reasoningEfforts().orEmpty()
         val requestedEffort = if (options.inheritConfiguration) options.effort else options.effort ?: settings.codexEffort
-        val effort = requestedEffort?.takeIf { it in capability?.reasoningEfforts().orEmpty() }
+        val effort = requestedEffort?.takeIf { allowedEfforts.isEmpty() && provider == null && it in REASONING_EFFORT_VALUES || it in allowedEfforts }
         require(options.effort == null || effort == options.effort) { "当前模型不支持所选推理强度" }
         val approvalPolicy = options.permissionMode?.takeIf { it in CODEX_APPROVAL_POLICIES } ?: settings.approvalPolicy
         val approvalsReviewer = options.approvalsReviewer?.takeIf { it in CODEX_APPROVAL_REVIEWERS } ?: settings.approvalsReviewer
         val reasoningSummary = if (options.inheritConfiguration) options.reasoningSummary
             else options.reasoningSummary?.takeIf { it in REASONING_SUMMARIES } ?: settings.reasoningSummary
+        val allowedTiers = capability?.serviceTiers.orEmpty()
         val requestedTier = if (options.inheritConfiguration) options.serviceTier else options.serviceTier ?: settings.codexServiceTier
-        val tier = requestedTier?.takeIf { value -> capability?.serviceTiers?.any { it.id == value } == true }
+        val tier = requestedTier?.takeIf { value -> allowedTiers.any { it.id == value } }
+        require(options.serviceTier == null || tier == options.serviceTier) { "当前模型不支持所选速度档位" }
+        val binding = provider?.let { Route(it.id, requireNotNull(resolvedModel), newId(), serviceTier = tier, effort = effort) }
         val collaborationMode = if (options.inheritConfiguration) options.collaborationMode else options.collaborationMode ?: settings.codexCollaborationMode
         val webSearch = if (options.inheritConfiguration) options.webSearch else options.webSearch ?: settings.codexWebSearch
+        val sandboxMode = options.sandboxMode?.takeIf { it in setOf("read-only", "workspace-write", "danger-full-access") } ?: "danger-full-access"
         val environment = repo.envSsh.effectiveEnvironment(normCwd)
         val params = jsonOf(
             "cwd" to normCwd,
             "approvalPolicy" to approvalPolicy,
             "approvalsReviewer" to approvalsReviewer,
-            "sandbox" to "danger-full-access",
+            "sandbox" to sandboxMode,
             "modelProvider" to (if (binding != null) gatewayWire else "openai"),
             "model" to resolvedModel,
-            "config" to jsonOf("model_reasoning_effort" to effort,
+            "config" to jsonOf("model_reasoning_effort" to nativeRpcEffort(effort, binding != null),
                 "model_reasoning_summary" to reasoningSummary, "web_search" to webSearch)
                 .apply {
                     if (binding != null) useRoute(gatewayWire, binding)
@@ -482,11 +598,12 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                         }
                     }
                 },
-        ).put("serviceTier", tier ?: JSONObject.NULL)
+        ).put("serviceTier", nativeRpcServiceTier(tier, binding != null) ?: JSONObject.NULL)
         params.put("dynamicTools", buildDynamicTools(options.allowDelegation))
         val started = call("thread/start", params)
         val thread = started.getJSONObject("thread")
         val key = key(thread.getString("id"))
+        if (sandboxMode != "danger-full-access") threadSandboxModes[key.id] = sandboxMode else threadSandboxModes.remove(key.id)
         if (binding != null) bindNewThread(key, binding, empty = true)
         attached += key.id
         newEmptyThreads += key.id
@@ -508,7 +625,8 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
     private fun delegationOptionProperties() = jsonOf(
         "description" to jsonOf("type" to "string", "description" to "简短的任务标题（3-12 个字），用于时间线卡片与子会话命名（可选）"),
         "model" to jsonOf("type" to "string", "description" to "可选：为本次子代理指定模型 ID（留空则继承父会话模型或目标 Agent 默认模型）"),
-        "effort" to jsonOf("type" to "string", "enum" to JSONArray(listOf("inherit") + REASONING_EFFORT_VALUES), "description" to "可选：为本次子代理指定推理强度，必须受目标模型支持（省略或 inherit 则遵循继承配置）"),
+        "effort" to jsonOf("type" to "string", "description" to "可选：为本次子代理指定推理强度（如 low、medium、high、xhigh、max、ultra 或自定义档位；省略或 inherit 遵循继承配置）"),
+        "service_tier" to jsonOf("type" to "string", "description" to "可选：为 Codex 子代理指定速度档位（如 priority、ultrafast、flex 或自定义档位；省略或 inherit 遵循继承配置）"),
         "resume_session_id" to jsonOf("type" to "string", "description" to "可选：传入此前由本会话派生的子代理 session_id，以复用完整上下文继续追问"),
     )
 
@@ -541,13 +659,13 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
 
     private fun solbraidCtlTool() = jsonOf(
         "type" to "function", "name" to SOLBRAID_CTL_TOOL,
-        "description" to "Solbraid 原生零子进程宿主控制网关：直连宿主控制总线调用本机构建 APK（selfBuild）、插件自进化（list/read/validate/apply/reload/test/rollback）、手机操控（mobileStatus/mobileScreenshot/mobileUiTree/mobileTap/...）、电脑操控（pcHosts/pcScreenshot/pcShell/...）、工具链/依赖/编译（toolchains/deps/compile）与安全文件编辑（fileRead/fileEdit/...）。截图自动落盘返回 imagePath。",
+        "description" to "Solbraid 原生零子进程宿主控制网关：直连宿主控制总线调用跨会话读取（sessionList/sessionRead，支持 solbraid://session/<engine>/<sessionId> 唯一会话链接）、本机构建 APK（selfBuild）、插件自进化（list/read/validate/apply/reload/test/rollback）、手机操控（mobileStatus/mobileScreenshot/mobileUiTree/mobileTap/...）、电脑操控（pcHosts/pcScreenshot/pcShell/...）、工具链/依赖/编译（toolchains/deps/compile）与安全文件编辑（fileRead/fileEdit/...）。截图自动落盘返回 imagePath。",
         "inputSchema" to jsonOf(
             "type" to "object",
             "additionalProperties" to false,
             "required" to JSONArray().put("action"),
             "properties" to jsonOf(
-                "action" to jsonOf("type" to "string", "description" to "控制动作名，如 hostHealth、list、selfBuild、mobileStatus、mobileScreenshot、pcHosts、toolchains、deps、compile"),
+                "action" to jsonOf("type" to "string", "description" to "控制动作名，如 hostHealth、sessionList、sessionRead、list、selfBuild、mobileStatus、mobileScreenshot、pcHosts、toolchains、deps、compile"),
                 "params" to jsonOf("type" to "object", "description" to "传给目标动作的参数对象（可选）"),
             ),
         ),
@@ -573,17 +691,19 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         val capability = models(key).selectedModel(current?.model)
         val model = current?.model ?: capability?.id ?: error("无法确定模型")
         val effort = current?.effort ?: capability?.defaultEffort
+        val isCustom = current?.providerId != null
+        val rpcEffort = nativeRpcEffort(effort, isCustom)
         val params = jsonOf(
             "threadId" to key.id,
             "model" to model,
-            "effort" to effort,
+            "effort" to rpcEffort,
             "summary" to effectiveSummary(key),
             "approvalPolicy" to effectivePolicy(key),
             "approvalsReviewer" to effectiveReviewer(key),
-            "sandboxPolicy" to jsonOf("type" to "dangerFullAccess"),
+            "sandboxPolicy" to sandboxPolicyFor(key.id),
             "input" to userInput(NETWORK_CONTINUATION_PROMPT),
-        ).put("serviceTier", current?.serviceTier ?: JSONObject.NULL)
-        params.put("collaborationMode", turnMode.toJson(model, effort))
+        ).put("serviceTier", nativeRpcServiceTier(current?.serviceTier, isCustom) ?: JSONObject.NULL)
+        params.put("collaborationMode", turnMode.toJson(model, rpcEffort))
         submittedModes[key.id] = turnMode
         call("turn/start", params)
     }
@@ -649,7 +769,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                     scheduleNetworkRetry(key, msg, nextAttempt)
                 } else {
                     networkRetryCounts.remove(key.id)
-                    val finalMsg = "${formatAgentNetworkReason(msg)}，已自动重试 $nextAttempt 次仍失败：${msg.take(200)}"
+                    val finalMsg = "${formatAgentNetworkReason(msg)}，已自动重试 $nextAttempt 次仍失败：$msg"
                     repo.upsertItem(key, TimelineItem.Notice("net-retry-fail-${newId()}", finalMsg, error = true))
                     repo.update(key) { it.copy(running = false, activeTurnId = null, turnStartedAt = null, focusText = null) }
                     turnWaiters.remove(key.id)?.completeExceptionally(IllegalStateException(finalMsg))
@@ -663,38 +783,53 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
     override suspend fun send(key: ConversationKey, text: String, attachments: List<ImageAttachment>) = repo.withEngineOperation(kind.id) {
         userInterruptedThreads.remove(key.id)
         cancelNetworkRetry(key.id)
-        attach(key)
-        val current = repo.state(key)
-        val turnMode = CodexTurnMode(current?.collaborationMode, settings.codexCollaborationMode)
-        val capability = models(key).selectedModel(current?.model)
-        val model = current?.model ?: capability?.id ?: error("无法确定模型，请先选择模型")
-        val supportedEfforts = capability?.reasoningEfforts().orEmpty()
-        val effort = current?.effort ?: capability?.defaultEffort
-        require(effort == null || supportedEfforts.isEmpty() || effort in supportedEfforts) { "当前模型不支持所选推理强度，请重新选择模型" }
-        require(current?.serviceTier == null || capability == null || capability.serviceTiers.any { it.id == current.serviceTier }) { "当前模型不支持所选服务档位，请恢复默认档位" }
+        val initial = repo.state(key)
+        val previousSummary = initial?.summary
         val clientId = "local-" + newId()
         val firstTurn = key.id in newEmptyThreads
         val preview = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(80)
             ?: if (attachments.isNotEmpty()) "[图片]" else ""
+        val needsAttach = key.id !in attached
         repo.upsertItem(key, repo.retainSentImages(key, clientId, text, attachments))
         repo.update(key) { state ->
-            if (firstTurn && preview.isNotBlank()) state.copy(summary = state.summary.copy(
-                title = emptyThreadNames[key.id] ?: preview, preview = preview)) else state
+            val nextSummary = if (firstTurn && preview.isNotBlank()) state.summary.copy(
+                title = emptyThreadNames[key.id] ?: preview, preview = preview,
+            ) else state.summary
+            state.copy(
+                summary = nextSummary,
+                running = true,
+                turnStartedAt = System.currentTimeMillis(),
+                focusText = if (needsAttach) "正在连接 Codex…" else null,
+            )
         }
         try {
+            attach(key)
+            val current = repo.state(key)
+            val turnMode = CodexTurnMode(current?.collaborationMode, settings.codexCollaborationMode)
+            val capability = models(key).selectedModel(current?.model)
+            val model = current?.model ?: capability?.id ?: error("无法确定模型，请先选择模型")
+            val supportedEfforts = capability?.reasoningEfforts().orEmpty()
+            val effort = current?.effort ?: capability?.defaultEffort
+            require(effort == null || supportedEfforts.isEmpty() || effort in supportedEfforts) { "当前模型不支持所选推理强度，请重新选择模型" }
+            require(current?.serviceTier == null || capability == null || capability.serviceTiers.any { it.id == current.serviceTier }) { "当前模型不支持所选服务档位，请恢复默认档位" }
+            val isCustom = current?.providerId != null
+            val rpcEffort = nativeRpcEffort(effort, isCustom)
             val params = jsonOf(
                 "threadId" to key.id,
                 "clientUserMessageId" to clientId,
                 "model" to model,
-                "effort" to effort,
+                "effort" to rpcEffort,
                 "summary" to effectiveSummary(key),
                 "approvalPolicy" to effectivePolicy(key),
                 "approvalsReviewer" to effectiveReviewer(key),
-                "sandboxPolicy" to jsonOf("type" to "dangerFullAccess"),
+                "sandboxPolicy" to sandboxPolicyFor(key.id),
                 "input" to userInput(text, attachments),
-            ).put("serviceTier", current?.serviceTier ?: JSONObject.NULL)
-            params.put("collaborationMode", turnMode.toJson(model, effort))
+            ).put("serviceTier", nativeRpcServiceTier(current?.serviceTier, isCustom) ?: JSONObject.NULL)
+            params.put("collaborationMode", turnMode.toJson(model, rpcEffort))
             submittedModes[key.id] = turnMode
+            if (needsAttach) {
+                repo.update(key) { st -> if (st.focusText == "正在连接 Codex…") st.copy(focusText = null) else st }
+            }
             val started = call("turn/start", params)
             newEmptyThreads -= key.id
             val turn = started.optJSONObject("turn")
@@ -704,14 +839,34 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
             if (turnId != null) {
                 repo.mutateItem(key, clientId, { null }) { if (it is TimelineItem.UserMessage) it.copy(turnId = turnId) else it }
             }
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            submittedModes.remove(key.id)
+            repo.update(key) { st ->
+                val summary = if (firstTurn && previousSummary != null && st.summary.preview == preview)
+                    st.summary.copy(title = if (st.summary.title == preview) previousSummary.title else st.summary.title, preview = previousSummary.preview)
+                else st.summary
+                st.copy(
+                    summary = summary,
+                    running = false,
+                    turnStartedAt = null,
+                    focusText = if (st.focusText == "正在连接 Codex…") null else st.focusText,
+                    items = st.items.filterNot { it.id == clientId },
+                )
+            }
+            throw cancel
         } catch (error: Exception) {
             submittedModes.remove(key.id)
             repo.update(key) { st ->
-                val previous = current?.summary
-                val summary = if (firstTurn && previous != null && st.summary.preview == preview)
-                    st.summary.copy(title = if (st.summary.title == preview) previous.title else st.summary.title, preview = previous.preview)
+                val summary = if (firstTurn && previousSummary != null && st.summary.preview == preview)
+                    st.summary.copy(title = if (st.summary.title == preview) previousSummary.title else st.summary.title, preview = previousSummary.preview)
                 else st.summary
-                st.copy(summary = summary, items = st.items.filterNot { it.id == clientId })
+                st.copy(
+                    summary = summary,
+                    running = false,
+                    turnStartedAt = null,
+                    focusText = if (st.focusText == "正在连接 Codex…") null else st.focusText,
+                    items = st.items.filterNot { it.id == clientId },
+                )
             }
             repo.upsertItem(key, TimelineItem.Notice("send-error-$clientId", "消息未发送：${error.message}", error = true))
             throw error
@@ -746,7 +901,13 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
     /** 将持久化对话历史回退到指定轮次之前（不撤销本地磁盘改动）。 */
     suspend fun revertBeforeTurn(key: ConversationKey, beforeTurnId: String): ConversationSummary {
         attach(key)
-        val result = call("thread/revert", jsonOf("threadId" to key.id, "beforeTurnId" to beforeTurnId))
+        selfRevertTracker.mark(key.id)
+        val result = try {
+            call("thread/revert", jsonOf("threadId" to key.id, "beforeTurnId" to beforeTurnId))
+        } catch (error: Throwable) {
+            selfRevertTracker.clearOnFailure(key.id)
+            throw error
+        }
         return summary(result.getJSONObject("thread"), repo.state(key)?.summary?.parent, repo.state(key)?.summary?.parentKind)
     }
 
@@ -867,11 +1028,21 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         }
     }
 
-    override suspend fun fork(key: ConversationKey): ConversationKey {
+    override suspend fun fork(key: ConversationKey): ConversationKey = fork(key, null)
+
+    suspend fun fork(key: ConversationKey, lastTurnId: String?): ConversationKey {
         attach(key)
         val current = repo.state(key) ?: error("会话不存在")
         val provider = current.providerId?.let { settings.provider(it)?.takeIf { p -> p.enabled } ?: error("所选服务商不可用") }
-        val binding = provider?.let { Route(it.id, current.model ?: it.models.firstOrNull() ?: error("请先选择模型"), newId()) }
+        val binding = provider?.let {
+            Route(
+                providerId = it.id,
+                model = current.model ?: it.models.firstOrNull() ?: error("请先选择模型"),
+                scope = newId(),
+                serviceTier = current.serviceTier,
+                effort = current.effort,
+            )
+        }
         if (binding != null) ensureWire(gatewayWire)
         val environment = repo.envSsh.effectiveEnvironment(current.summary.cwd)
         val params = jsonOf(
@@ -881,7 +1052,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
             "model" to (binding?.model ?: current.model),
             "sandbox" to "danger-full-access",
             "approvalPolicy" to effectivePolicy(key), "approvalsReviewer" to effectiveReviewer(key),
-            "config" to jsonOf("model_reasoning_effort" to current.effort,
+            "config" to jsonOf("model_reasoning_effort" to nativeRpcEffort(current.effort, binding != null),
                 "model_reasoning_summary" to effectiveSummary(key), "web_search" to current.webSearch)
                 .apply {
                     if (binding != null) useRoute(gatewayWire, binding)
@@ -893,18 +1064,25 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                         }
                     }
                 },
-        ).put("serviceTier", current.serviceTier ?: JSONObject.NULL)
-        val allowDelegation = settings.delegationEnabled && current.summary.parent == null
-        params.put("dynamicTools", buildDynamicTools(allowDelegation))
+        ).put("serviceTier", nativeRpcServiceTier(current.serviceTier, binding != null) ?: JSONObject.NULL)
+        if (!lastTurnId.isNullOrBlank()) params.put("lastTurnId", lastTurnId)
+        val extraRoots = current.additionalDirectories.map(::normalizeDir).distinct()
+        if (extraRoots.isNotEmpty()) params.put("runtimeWorkspaceRoots", JSONArray(extraRoots))
         val forked = call("thread/fork", params)
         val thread = forked.getJSONObject("thread")
         val newKey = key(thread.getString("id"))
         if (binding != null) bindNewThread(newKey, binding, empty = false)
         attached += newKey.id
+        val baseTitle = current.summary.title.removeSuffix("（分支）").trim()
+        val branchTitle = if (baseTitle.isNotEmpty() && baseTitle != "新会话") "$baseTitle（分支）".take(100) else null
+        if (branchTitle != null) {
+            runCatching { call("thread/name/set", jsonOf("threadId" to newKey.id, "name" to branchTitle)) }
+        }
         val providerId = binding?.providerId
+        val baseSummary = summary(thread, key, ConversationParentKind.FORK)
         repo.update(newKey) { state ->
             state.copy(
-                summary = summary(thread, key, ConversationParentKind.FORK),
+                summary = if (branchTitle != null) baseSummary.copy(title = branchTitle) else baseSummary,
                 loaded = false,
                 providerId = providerId,
                 model = binding?.model ?: forked.str("model") ?: current.model,
@@ -925,10 +1103,37 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         userInterruptedThreads.remove(key.id)
         cancelNetworkRetry(key.id)
         attach(key)
-        val target = if (instructions.isNullOrBlank()) jsonOf("type" to "uncommittedChanges")
-        else jsonOf("type" to "custom", "instructions" to instructions.trim())
+        val trimmed = instructions?.trim().orEmpty()
+        val target = when {
+            trimmed.isEmpty() -> jsonOf("type" to "uncommittedChanges")
+            trimmed.startsWith("base:", ignoreCase = true) || trimmed.startsWith("branch:", ignoreCase = true) -> {
+                val branch = trimmed.substringAfter(':').trim()
+                if (branch.isNotEmpty()) jsonOf("type" to "baseBranch", "branch" to branch) else jsonOf("type" to "uncommittedChanges")
+            }
+            trimmed.startsWith("commit:", ignoreCase = true) -> {
+                val sha = trimmed.substringAfter(':').trim()
+                if (sha.isNotEmpty()) jsonOf("type" to "commit", "sha" to sha) else jsonOf("type" to "uncommittedChanges")
+            }
+            else -> jsonOf("type" to "custom", "instructions" to trimmed)
+        }
         call("review/start", jsonOf("threadId" to key.id, "target" to target, "delivery" to "inline"))
         repo.update(key) { it.copy(running = true) }
+    }
+
+    /** 应用附加目录（`runtimeWorkspaceRoots`）：立即记录并在下次 attach/resume 生效；若已附加则触发安全重挂以立即下发。 */
+    suspend fun addWorkspaceRoot(key: ConversationKey, dir: String) {
+        val clean = normalizeDir(dir)
+        val prev = repo.state(key)?.additionalDirectories.orEmpty()
+        if (clean in prev) return
+        val next = (prev + clean).distinct()
+        repo.update(key) { it.copy(additionalDirectories = next) }
+        if (key.id in attached && repo.state(key)?.running != true) {
+            runCatching {
+                call("thread/unsubscribe", jsonOf("threadId" to key.id))
+                attached -= key.id
+                attach(key)
+            }
+        }
     }
 
     suspend fun mcpServers(): List<McpServerSummary> =
@@ -993,7 +1198,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
 
     /** 统一 `/usage` 实时配额与用量报告（合并 `account/rateLimits/read` + `account/usage/read` + `account/read`）。 */
     suspend fun usageReport(key: ConversationKey? = null): EngineUsageReport {
-        val acct = runCatching { call("account/read", null) }.getOrNull()
+        val acct = runCatching { call("account/read", jsonOf("refreshToken" to false)) }.getOrNull()
         val rlRes = runCatching { call("account/rateLimits/read", null) }.getOrNull()
         val usageRes = runCatching {
             val params = if (key != null) jsonOf("threadId" to key.id) else jsonOf()
@@ -1005,12 +1210,15 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         } else null
         val sessionTok = key?.let { repo.state(it)?.tokenUsage?.sessionTotalTokens ?: repo.state(it)?.tokenUsage?.totalTokens }
         val parsedUsage = parseCodexUsageSummary(usageRes, rlRes)
-        val email = acct?.optJSONObject("account")?.str("email") ?: acct?.str("email")
-        val plan = acct?.optJSONObject("account")?.str("planType") ?: acct?.str("planType") ?: acct?.str("authMode")
+        val acctObj = acct?.optJSONObject("account")
+        val email = acctObj?.cleanStr("email") ?: acct?.cleanStr("email")
+        val wsName = acctObj?.cleanStr("workspaceName")
+        val accountLabel = listOfNotNull(email, wsName).joinToString(" · ").takeIf { it.isNotBlank() }
+        val plan = acctObj?.cleanStr("planType") ?: acct?.cleanStr("planType") ?: acctObj?.cleanStr("type") ?: acct?.cleanStr("authMode")
         return EngineUsageReport(
-            engine = EngineKind.CODEX,
+            engine = kind,
             planLabel = plan,
-            accountLabel = email,
+            accountLabel = accountLabel,
             rateLimitsAvailable = windows.isNotEmpty(),
             ordinaryUsageAllowed = ordinaryAllowed,
             windows = windows,
@@ -1018,7 +1226,16 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
             sessionTokens = sessionTok ?: parsedUsage.threadTotalTokens,
             modelBreakdown = parsedUsage.breakdown,
             note = if (windows.isEmpty()) "当前使用 API Key 或自定义服务商，无官方订阅窗口配额。" else null,
+            rateLimitResetCreditCount = parsedUsage.resetCreditCount,
+            spendControlReached = parsedUsage.spendControlReached,
+            creditsSummary = parsedUsage.creditsSummary,
         )
+    }
+
+    /** 消耗一次官方配额重置积分（`account/rateLimitResetCredit/consume`）。 */
+    suspend fun consumeRateLimitResetCredit() {
+        call("account/rateLimitResetCredit/consume", jsonOf("idempotencyKey" to newId()))
+        accountVersionFlow.value += 1
     }
 
     /** `/doctor` 官方守护进程健康体检（`server/diagnostics`）。 */
@@ -1026,15 +1243,15 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         val res = runCatching { call("server/diagnostics", jsonOf()) }
         if (res.isFailure) {
             return EngineDiagnosticsReport(
-                engine = EngineKind.CODEX,
+                engine = kind,
                 ok = false,
-                summary = "无法读取 Codex 诊断信息：${res.exceptionOrNull()?.message}",
+                summary = "无法读取 ${kind.label} 诊断信息：${res.exceptionOrNull()?.message}",
             )
         }
         val obj = res.getOrThrow()
         val metrics = parseCodexDiagnosticsMetrics(obj)
         return EngineDiagnosticsReport(
-            engine = EngineKind.CODEX,
+            engine = kind,
             ok = true,
             version = runtime.snapshot.value.engineInfo?.optJSONObject("codex")?.str("userAgent"),
             summary = "Codex app-server 运行正常（${metrics.size} 项运行指标）",
@@ -1047,11 +1264,14 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
     suspend fun collaborationModes(): List<CollaborationModeItem> =
         runCatching {
             call("collaborationMode/list", jsonOf()).arr("data").objects().mapNotNull { item ->
-                val id = item.str("id") ?: item.str("mode") ?: item.str("name") ?: return@mapNotNull null
+                val modeId = item.str("mode") ?: item.str("id") ?: item.str("name") ?: return@mapNotNull null
+                val presetEffort = item.str("reasoning_effort") ?: item.str("reasoningEffort")
+                val presetModel = item.str("model")
+                val extra = listOfNotNull(presetModel, presetEffort?.let { "effort=$it" }).joinToString(" · ")
                 CollaborationModeItem(
-                    id = id,
-                    name = item.str("displayName") ?: item.str("name") ?: id,
-                    description = item.str("description") ?: "",
+                    id = modeId,
+                    name = item.str("name") ?: item.str("displayName") ?: modeId,
+                    description = item.str("description")?.takeIf { it.isNotBlank() } ?: extra,
                 )
             }
         }.getOrDefault(emptyList())
@@ -1103,14 +1323,16 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         call("thread/queue/start", jsonOf("threadId" to key.id, "queuedSubmissionId" to submissionId))
     }
 
-    /** 审批通过 Plan 后通知 Codex app-server 切换执行准备状态（`thread/prepareApprovedPlan`）。 */
-    suspend fun prepareApprovedPlan(key: ConversationKey, planText: String? = null, attachmentPath: String? = null) {
+    /** 审批通过 Plan 后通知 Codex app-server 切换执行准备状态（`thread/prepareApprovedPlan`），返回服务端建议的首轮提示词。 */
+    suspend fun prepareApprovedPlan(key: ConversationKey, planText: String? = null, attachmentPath: String? = null): String? {
         val markdown = planText?.trim().orEmpty()
-        if (markdown.isEmpty()) return
+        if (markdown.isEmpty()) return null
         attach(key)
         val params = jsonOf("threadId" to key.id, "markdown" to markdown)
         if (!attachmentPath.isNullOrBlank()) params.put("attachmentPath", attachmentPath)
-        runCatching { call("thread/prepareApprovedPlan", params) }
+        return runCatching {
+            call("thread/prepareApprovedPlan", params).str("prompt")?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     /** 单次放行被 Guardian 自动审校拦截的操作（`thread/approveGuardianDeniedAction`）。 */
@@ -1221,14 +1443,17 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
     ): String? {
         val resolvedAccountId = accountId?.takeIf { it.isNotBlank() }
             ?: accountSessions().firstOrNull { it.id == sessionId && !it.accountId.isNullOrBlank() }?.accountId
+            ?: runCatching { call("account/read", jsonOf("refreshToken" to false)).cleanStr("userId") }.getOrNull()
+            ?: sessionId
         val params = jsonOf(
             "sessionId" to sessionId,
+            "accountId" to resolvedAccountId,
             "allowBrowserLogin" to allowBrowserLogin,
         )
-        if (!resolvedAccountId.isNullOrBlank()) params.put("accountId", resolvedAccountId)
         val res = call("accountSession/switch", params)
         accountVersionFlow.value += 1
-        return res.str("authUrl")?.takeIf { it.isNotBlank() }
+        repo.launchOperation("同步账号池失败") { repo.hub.reconcileAccountPool("codex") }
+        return res.cleanStr("authUrl")
     }
 
     /** 原生 Hooks 与插件列表（`hooks/list`、`plugin/...`）。 */
@@ -1266,37 +1491,66 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
     }
 
     override suspend fun models(key: ConversationKey?): List<ModelOption> {
-        return modelsForProvider(if (key == null) settings.codexProviderId else repo.state(key)?.providerId)
+        val pid = if (key == null) settings.codexProviderId else repo.state(key)?.providerId
+        return modelsForProvider(pid, allowFallback = pid != null)
     }
 
-    suspend fun modelsForProvider(providerId: String?): List<ModelOption> {
+    suspend fun modelsForProvider(providerId: String?, allowFallback: Boolean = false): List<ModelOption> {
         val provider = providerId?.let { settings.provider(it)?.takeIf { p -> p.enabled } ?: return emptyList() }
+        val customEfforts = settings.customReasoningEfforts
+        val customTiers = settings.customServiceTiers
         if (provider != null && provider.isRoutingGroup) {
-            return provider.configuredModels()
+            return provider.configuredModels(extraCustomEfforts = customEfforts, extraCustomTiers = customTiers)
         }
-        val result = linkedMapOf<String, ModelOption>()
-        val cursors = mutableSetOf<String>()
-        var cursor: String? = null
-        do {
-            val page = call("model/list", jsonOf("modelProvider" to (provider?.codexProviderId ?: "openai"),
-                "limit" to 100, "cursor" to cursor, "includeHidden" to false))
-            page.arr("data").objects().filterNot { it.optBoolean("hidden") }.forEach {
-                val id = it.str("model") ?: it.getString("id")
-                result[id] = ModelOption(id, it.str("displayName") ?: id, it.optString("description"),
-                    it.optBoolean("isDefault"), it.arr("supportedReasoningEfforts").objects().mapNotNull { option -> option.str("reasoningEffort") },
-                    it.str("defaultReasoningEffort"),
-                    serviceTiers = it.arr("serviceTiers").objects().map { tier ->
-                        ServiceTierOption(tier.getString("id"), tier.getString("name"), tier.str("description") ?: "")
-                    }, defaultServiceTier = it.str("defaultServiceTier"))
+        val nowMs = System.currentTimeMillis()
+        val acctVer = accountVersionFlow.value
+        val cachedCatalog = cachedOpenAiCatalog
+            ?.takeIf { it.accountVersion == acctVer && nowMs - it.fetchedAtMs < 60_000L && it.models.isNotEmpty() }
+            ?.models
+        val baseCatalog = if (cachedCatalog != null) {
+            cachedCatalog
+        } else {
+            val result = linkedMapOf<String, ModelOption>()
+            val cursors = mutableSetOf<String>()
+            var cursor: String? = null
+            try {
+                do {
+                    // Codex 0.175+ 的 model/list 仅检查进程启动时缓存的 model_providers（config/batchWrite 热重载不会刷新它），
+                    // 且所有自定义服务商均复用 Codex 内置模型元数据目录；统一传 "openai" 避免新增服务商后不重启即报 modelProviderNotConfigured。
+                    val page = call("model/list", jsonOf("modelProvider" to "openai",
+                        "limit" to 100, "cursor" to cursor, "includeHidden" to false))
+                    page.arr("data").objects().filterNot { it.optBoolean("hidden") }.forEach {
+                        val id = it.str("model") ?: it.getString("id")
+                        val reportedEfforts = it.arr("supportedReasoningEfforts").objects().mapNotNull { option -> option.str("reasoningEffort") }
+                        val reportedTiers = it.arr("serviceTiers").objects().map { tier ->
+                            ServiceTierOption(tier.getString("id"), tier.getString("name"), tier.str("description") ?: "")
+                        }
+                        result[id] = ModelOption(id, it.str("displayName") ?: id, it.optString("description"),
+                            it.optBoolean("isDefault"),
+                            efforts = reportedEfforts,
+                            defaultEffort = it.str("defaultReasoningEffort"),
+                            serviceTiers = mergeServiceTiers(reportedTiers, emptyList(), includeBuiltinDefaults = true),
+                            defaultServiceTier = it.str("defaultServiceTier"))
+                    }
+                    cursor = page.str("nextCursor")?.takeIf { it.isNotBlank() }
+                    check(cursor == null || cursors.add(cursor)) { "模型列表返回重复分页标识，已停止加载" }
+                } while (cursor != null)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                if (provider != null && allowFallback) {
+                    return provider.configuredModels(extraCustomEfforts = customEfforts, extraCustomTiers = customTiers)
+                }
+                throw e
             }
-            cursor = page.str("nextCursor")?.takeIf { it.isNotBlank() }
-            check(cursor == null || cursors.add(cursor)) { "模型列表返回重复分页标识，已停止加载" }
-        } while (cursor != null)
-        if (provider != null) {
-            val catalog = result.values.toList()
-            return provider.configuredModels(catalog)
+            result.values.toList().also { list ->
+                if (list.isNotEmpty()) cachedOpenAiCatalog = CachedCodexModelCatalog(nowMs, acctVer, list)
+            }
         }
-        return result.values.toList()
+        if (provider != null) {
+            return provider.configuredModels(baseCatalog, extraCustomEfforts = customEfforts, extraCustomTiers = customTiers)
+        }
+        return baseCatalog
     }
 
     override suspend fun setProvider(key: ConversationKey, providerId: String?, model: String?): ConversationKey {
@@ -1321,10 +1575,12 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         val binding = target?.let { Route(it.id, requireNotNull(nextModel), key.id) }
         val window = inferModelContextWindow(nextModel)
         if (isGatewayWire(sourceWire) && binding != null) {
-            ensureWire(sourceWire)
-            bind(key, binding)
-            repo.update(key) { it.copy(providerId = binding.providerId, model = binding.model, effort = null,
-                serviceTier = null, tokenUsage = it.tokenUsage?.copy(contextWindow = window)) }
+            withThreadRouteLock(key.id) {
+                ensureWire(sourceWire)
+                bind(key, binding)
+                repo.update(key) { it.copy(providerId = binding.providerId, model = binding.model, effort = null,
+                    serviceTier = null, tokenUsage = it.tokenUsage?.copy(contextWindow = window)) }
+            }
             return key
         }
         // Codex 恢复线程时会校验原生服务商标识，只有跨越这条边界才需要分支。
@@ -1385,26 +1641,127 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         return next
     }
 
+    /** 运行中实时更新当前 Turn 的模型/推理强度/服务档位/审校者（Codex 0.174.0 `turn/settings/update`）。 */
+    suspend fun updateActiveTurnSettings(
+        key: ConversationKey,
+        model: String? = null,
+        effort: String? = null,
+        summary: String? = null,
+        serviceTier: String? = null,
+        approvalsReviewer: String? = null,
+    ) {
+        val st = repo.state(key) ?: return
+        val turnId = st.activeTurnId ?: return
+        if (!st.running) return
+        val params = jsonOf("threadId" to key.id, "turnId" to turnId)
+        if (model != null) params.put("model", model)
+        if (effort != null) params.put("effort", effort)
+        if (summary != null) params.put("summary", summary)
+        if (serviceTier != null) params.put("serviceTier", serviceTier)
+        if (approvalsReviewer != null) params.put("approvalsReviewer", approvalsReviewer)
+        runCatching { call("turn/settings/update", params) }
+    }
+
     override suspend fun setModel(key: ConversationKey, model: String?) {
         val selected = model ?: models(key).firstOrNull { it.isDefault }?.id ?: error("未取得默认模型，请选择具体模型")
-        repo.state(key)?.providerId?.let { id ->
-            require(settings.provider(id)?.enabled == true) { "请先选择可用的服务商" }
-            bind(key, Route(id, selected, key.id))
+        withThreadRouteLock(key.id) {
+            repo.state(key)?.providerId?.let { id ->
+                require(settings.provider(id)?.enabled == true) { "请先选择可用的服务商" }
+                bind(key, Route(id, selected, key.id))
+            }
+            repo.update(key) { st ->
+                val nextWin = inferModelContextWindow(selected)
+                st.copy(
+                    model = selected,
+                    effort = null,
+                    serviceTier = null,
+                    tokenUsage = st.tokenUsage?.let { u -> if (nextWin != null) u.copy(contextWindow = nextWin) else u },
+                )
+            }
         }
-        repo.update(key) { st ->
-            val nextWin = inferModelContextWindow(selected)
-            st.copy(
-                model = selected,
-                effort = null,
-                serviceTier = null,
-                tokenUsage = st.tokenUsage?.let { u -> if (nextWin != null) u.copy(contextWindow = nextWin) else u },
-            )
-        }
+        if (repo.state(key)?.running == true) updateActiveTurnSettings(key, model = selected)
     }
 
     override suspend fun setEffort(key: ConversationKey, effort: String?) {
-        require(effort == null || effort in models(key).selectedModel(repo.state(key)?.model)?.reasoningEfforts().orEmpty()) { "当前模型不支持所选推理强度" }
-        repo.update(key) { it.copy(effort = effort) }
+        val current = repo.state(key)
+        val capability = models(key).selectedModel(current?.model)
+        val allowed = capability?.reasoningEfforts().orEmpty()
+        require(effort == null || (allowed.isEmpty() && current?.providerId == null && effort in REASONING_EFFORT_VALUES) || effort in allowed) {
+            "当前模型不支持所选推理强度"
+        }
+        val previous = current?.effort
+        val isCustom = current?.providerId != null
+        withThreadRouteLock(key.id) {
+            val latest = repo.state(key) ?: return@withThreadRouteLock
+            val pid = latest.providerId
+            repo.update(key) { it.copy(effort = effort) }
+            if (pid != null) {
+                try {
+                    patchGatewayRouteOptions(key, pid, latest.serviceTier, effort)
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    repo.update(key) { it.copy(effort = previous) }
+                    throw cancel
+                } catch (e: Exception) {
+                    repo.update(key) { it.copy(effort = previous) }
+                    throw e
+                }
+            }
+        }
+        val running = repo.state(key)?.running == true
+        if (running) {
+            val rpcEffort = nativeRpcEffort(effort, isCustom)
+            if (effort == null) {
+                repo.notify("已恢复默认推理强度，下一轮生效")
+            } else if (rpcEffort != null) {
+                updateActiveTurnSettings(key, effort = rpcEffort)
+            } else {
+                repo.notify("已切换自定义推理强度，将在下一轮生效")
+            }
+        }
+    }
+
+    suspend fun setServiceTier(key: ConversationKey, tier: String?) {
+        require(tier == null || isValidModelOptionToken(tier)) { "速度档位名称无效" }
+        val current = repo.state(key)
+        val capability = models(key).selectedModel(current?.model)
+        val allowed = capability?.serviceTiers.orEmpty()
+        require(tier == null || capability == null || allowed.any { it.id == tier }) {
+            "当前模型不支持所选速度档位"
+        }
+        val previous = current?.serviceTier
+        val isCustom = current?.providerId != null
+        withThreadRouteLock(key.id) {
+            val latest = repo.state(key) ?: return@withThreadRouteLock
+            val pid = latest.providerId
+            repo.update(key) { it.copy(serviceTier = tier) }
+            if (pid != null) {
+                try {
+                    patchGatewayRouteOptions(key, pid, tier, latest.effort)
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    repo.update(key) { it.copy(serviceTier = previous) }
+                    throw cancel
+                } catch (e: Exception) {
+                    repo.update(key) { it.copy(serviceTier = previous) }
+                    throw e
+                }
+            }
+        }
+        repo.persistOptions(key)
+        val running = repo.state(key)?.running == true
+        if (running) {
+            val rpcTier = nativeRpcServiceTier(tier, isCustom)
+            if (tier == null) {
+                repo.notify("已恢复默认速度档位，下一轮生效")
+            } else if (rpcTier != null) {
+                updateActiveTurnSettings(key, serviceTier = rpcTier)
+            } else {
+                repo.notify("已切换自定义速度档位，将在下一轮生效")
+            }
+        }
+    }
+
+    fun notifyAccountChanged() {
+        accountVersionFlow.value++
     }
 
     suspend fun account(): JSONObject = call("account/read", jsonOf("refreshToken" to false))
@@ -1413,6 +1770,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         call("account/login/start", jsonOf("type" to "apiKey", "apiKey" to apiKey.trim()))
         loginFlowMutable.value = null
         accountVersionFlow.value++
+        runCatching { repo.hub.reconcileAccountPool("codex") }
     }
     /** 启动官方 ChatGPT 浏览器 OAuth 登录（返回 authUrl + loginId）。 */
     suspend fun startChatGptOAuthLogin(): CodexLoginFlowState {
@@ -1459,10 +1817,11 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         call("account/logout")
         loginFlowMutable.value = null
         accountVersionFlow.value++
+        runCatching { repo.hub.reconcileAccountPool("codex") }
     }
 
     private fun status(value: String?) = when (value) {
-        "completed" -> ItemStatus.COMPLETED; "failed" -> ItemStatus.FAILED; "declined" -> ItemStatus.DECLINED
+        "completed" -> ItemStatus.COMPLETED; "failed", "interrupted" -> ItemStatus.FAILED; "declined" -> ItemStatus.DECLINED
         else -> ItemStatus.RUNNING
     }
 
@@ -1488,9 +1847,21 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
             }
             "reasoning" -> {
                 val parts = item.arr("summary").strings().withIndex().associate { it.index to it.value }
-                val rawText = item.str("text")?.takeIf { it.isNotBlank() }
-                    ?: item.optJSONArray("content")?.objects()?.mapNotNull { c -> c.str("text")?.takeIf { it.isNotBlank() } }?.joinToString("\n\n").orEmpty()
-                TimelineItem.Reasoning(id, rawText, streaming = live, summaryParts = parts.takeIf { it.isNotEmpty() || rawText.isEmpty() },
+                val contentText = item.optJSONArray("content")?.let { arr ->
+                    buildList {
+                        for (i in 0 until arr.length()) {
+                            val el = arr.opt(i)
+                            val txt = when (el) {
+                                is String -> el.takeIf { it.isNotBlank() }
+                                is JSONObject -> (el.str("text") ?: el.str("content"))?.takeIf { it.isNotBlank() }
+                                else -> null
+                            }
+                            if (txt != null) add(txt)
+                        }
+                    }.joinToString("\n\n")
+                }.orEmpty()
+                val rawText = item.str("text")?.takeIf { it.isNotBlank() } ?: contentText
+                TimelineItem.Reasoning(id, rawText, streaming = live, summaryParts = parts.takeIf { it.isNotEmpty() },
                     startedAtMs = item.optLong("startedAtMs", 0L).takeIf { it > 0L },
                     completedAtMs = item.optLong("completedAtMs", 0L).takeIf { it > 0L })
             }
@@ -1541,20 +1912,103 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                 )
             } else TimelineItem.ToolCall(id, item.optString("tool"),
                 item.opt("arguments").pretty(), toolOutputText(item.optJSONArray("contentItems")), status(item.str("status")))
-            "webSearch" -> TimelineItem.ToolCall(id, "网页搜索", item.optString("query"), null, ItemStatus.COMPLETED)
-            "collabAgentToolCall" -> TimelineItem.ToolCall(id, "子代理 " + item.optString("tool"), item.optString("prompt"), null, status(item.str("status")))
+            "webSearch" -> {
+                val action = item.obj("action")
+                val actionType = action?.str("type")
+                val inputDesc = when (actionType) {
+                    "openPage" -> action.str("url") ?: item.optString("query")
+                    "findInPage" -> listOfNotNull(action.str("pattern"), action.str("url")).joinToString(" · ")
+                    else -> action?.str("query") ?: item.optString("query")
+                }
+                val title = when (actionType) {
+                    "openPage" -> "打开网页"
+                    "findInPage" -> "页内查找"
+                    else -> "网页搜索"
+                }
+                TimelineItem.ToolCall(id, title, inputDesc, toolOutputText(item.opt("results")), if (live) ItemStatus.RUNNING else ItemStatus.COMPLETED)
+            }
+            "collabAgentToolCall" -> {
+                val toolLabel = item.optString("tool").ifBlank { "collab" }
+                val prompt = item.str("prompt").orEmpty()
+                val receivers = item.optJSONArray("receiverThreadIds")?.strings().orEmpty()
+                val modelInfo = listOfNotNull(item.str("model"), item.str("reasoningEffort")?.let { "effort=$it" }).joinToString(" · ")
+                val inputObj = jsonOf(
+                    "prompt" to prompt.ifBlank { null },
+                    "model" to modelInfo.ifBlank { null },
+                    "receiverThreadIds" to receivers.takeIf { it.isNotEmpty() }?.let(::JSONArray),
+                )
+                val statesObj = item.obj("agentsStates")
+                val stateSummary = statesObj?.keys()?.asSequence()?.mapNotNull { tid ->
+                    val st = statesObj.optJSONObject(tid) ?: return@mapNotNull null
+                    val s = st.str("status") ?: "unknown"
+                    val m = st.str("message")?.takeIf { it.isNotBlank() }?.let { "：$it" }.orEmpty()
+                    "${tid.take(8)} [$s]$m"
+                }?.joinToString("\n")?.takeIf { it.isNotBlank() }
+                TimelineItem.ToolCall(
+                    id = id,
+                    name = "子代理 $toolLabel",
+                    input = if (prompt.isNotBlank() && receivers.isEmpty() && modelInfo.isBlank()) prompt else inputObj.toString(),
+                    result = stateSummary,
+                    status = status(item.str("status")),
+                )
+            }
+            "subAgentActivity" -> {
+                val actKind = item.str("kind") ?: "activity"
+                val agentPath = item.str("agentPath") ?: item.str("agentThreadId")?.take(8) ?: "子代理"
+                val meta = listOfNotNull(item.str("model"), item.str("reasoningEffort")).joinToString(" · ")
+                val st = when (actKind) {
+                    "completed" -> ItemStatus.COMPLETED
+                    "interrupted", "failed" -> ItemStatus.FAILED
+                    else -> ItemStatus.RUNNING
+                }
+                val label = when (actKind) {
+                    "started" -> "子代理启动"
+                    "interacted" -> "子代理交互"
+                    "interrupted" -> "子代理中断"
+                    "completed" -> "子代理完成"
+                    else -> "子代理活动"
+                }
+                TimelineItem.ToolCall(id, label, listOfNotNull(agentPath, meta.ifBlank { null }).joinToString(" · "), item.str("agentThreadId"), st)
+            }
+            "sleep" -> {
+                val ms = item.optLong("durationMs", 0L)
+                val sec = if (ms >= 1000L) "${ms / 1000}s" else "${ms}ms"
+                TimelineItem.ToolCall(id, "等待", sec, null, if (live) ItemStatus.RUNNING else ItemStatus.COMPLETED)
+            }
+            "hookPrompt" -> {
+                val frags = item.optJSONArray("fragments")?.objects()
+                    ?.mapNotNull { it.str("text")?.takeIf(String::isNotBlank) }
+                    ?.joinToString("\n")
+                    .orEmpty()
+                if (frags.isBlank()) null else TimelineItem.Notice(id, "Hook 注入：${frags.take(180)}")
+            }
+            "functionCallOutput" -> {
+                val fnName = listOfNotNull(item.str("namespace"), item.str("name")).joinToString(".").ifBlank { "function" }
+                TimelineItem.ToolCall(id, fnName, "", toolOutputText(item.opt("output")), ItemStatus.COMPLETED)
+            }
             "imageView" -> TimelineItem.ToolCall(
                 id, "view_image", jsonOf("path" to item.optString("path")).toString(), null,
                 if (live) ItemStatus.RUNNING else ItemStatus.COMPLETED,
             )
             "imageGeneration" -> {
                 val prompt = item.str("revisedPrompt") ?: item.str("prompt") ?: "图像生成"
-                val outPath = item.str("path") ?: item.str("outputPath") ?: item.str("result")
-                TimelineItem.ToolCall(id, "图像生成", prompt, outPath, status(item.str("status")))
+                val failure = item.str("failure")
+                val savedPath = item.str("savedPath") ?: item.str("path") ?: item.str("outputPath")
+                val fileId = item.str("fileId")
+                val rawResult = item.str("result")?.takeUnless { it.length > 256 && !it.contains(' ') }
+                val summaryOut = failure?.let { "生成失败：$it" }
+                    ?: savedPath
+                    ?: fileId?.let { "已生成图像（$it）" }
+                    ?: rawResult
+                    ?: if (item.has("result")) "图像已生成" else null
+                TimelineItem.ToolCall(id, "图像生成", prompt, summaryOut, if (failure != null) ItemStatus.FAILED else status(item.str("status")))
             }
             "contextCompaction" -> TimelineItem.Notice(id, "上下文已压缩")
             "enteredReviewMode" -> TimelineItem.Notice(id, "进入代码审查：" + item.optString("review"))
-            "exitedReviewMode" -> TimelineItem.Notice(id, "代码审查结束")
+            "exitedReviewMode" -> {
+                val reviewText = item.str("review")?.takeIf { it.isNotBlank() }
+                TimelineItem.Notice(id, if (reviewText != null) "代码审查完成：${reviewText.take(240)}" else "代码审查结束")
+            }
             else -> null
         }
     }
@@ -1672,7 +2126,8 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
             "thread/unarchived" -> repo.refresh()
             "thread/reverted", "thread/rolledBack" -> threadKey?.let { key ->
                 inFlightStreamItemIds.remove(key.id)
-                if (repo.state(key)?.reverting != true) {
+                val suppressed = selfRevertTracker.consumeIfSelfReverted(key.id)
+                if (!suppressed && repo.state(key)?.reverting != true) {
                     repo.launchOperation("读取回退后的会话失败") { load(key) }
                 }
             }
@@ -1774,7 +2229,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                         val genMs = if (firstAt != null && lastAt != null && lastAt > firstAt) (lastAt - firstAt).coerceAtMost(stepDurMs) else 0L
                         stepStartedAt[key.id] = now
                         repo.hub.recordDirectUsage(
-                            agent = "codex",
+                            agent = kind.id,
                             model = curState?.model ?: settings.codexModel ?: "codex",
                             inputTokens = deltaIn,
                             outputTokens = deltaOut,
@@ -1833,14 +2288,27 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                 userInterruptedThreads.remove(key.id)
                 inFlightStreamItemIds.remove(key.id)
                 if (error != null) {
+                    val codeInfo = error.opt("codexErrorInfo")?.let {
+                        when (it) {
+                            is String -> it.takeIf { s -> s.isNotBlank() }
+                            is JSONObject -> it.keys().asSequence().firstOrNull()
+                            else -> null
+                        }
+                    }
+                    val extraDetail = error.str("additionalDetails")?.takeIf { it.isNotBlank() }
+                    val formattedBase = buildString {
+                        append(errorMsg)
+                        if (!codeInfo.isNullOrBlank() && !errorMsg.contains(codeInfo, ignoreCase = true)) append(" [$codeInfo]")
+                        if (!extraDetail.isNullOrBlank() && !errorMsg.contains(extraDetail)) append(" · $extraDetail")
+                    }
                     val noticeText = if (currentRetryCount > 0) {
-                        "${formatAgentNetworkReason(errorMsg)}，已自动重试 $currentRetryCount 次仍失败：${errorMsg.take(200)}"
-                    } else errorMsg
+                        "${formatAgentNetworkReason(errorMsg)}，已自动重试 $currentRetryCount 次仍失败：$formattedBase"
+                    } else formattedBase
                     repo.upsertItem(key, TimelineItem.Notice("error-${turn.optString("id")}", noticeText, error = true))
                     if (resolvedProviderId == null) {
                         val elapsed = curState?.turnStartedAt?.let { (System.currentTimeMillis() - it).coerceAtLeast(1L) } ?: 1L
                         repo.hub.recordDirectUsage(
-                            agent = "codex",
+                            agent = kind.id,
                             model = curState?.model ?: settings.codexModel ?: "codex",
                             inputTokens = 0L,
                             outputTokens = 0L,
@@ -1856,7 +2324,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                     if (resolvedProviderId == null) {
                         val elapsed = curState?.turnStartedAt?.let { (System.currentTimeMillis() - it).coerceAtLeast(1L) } ?: 1L
                         repo.hub.recordDirectUsage(
-                            agent = "codex",
+                            agent = kind.id,
                             model = curState?.model ?: settings.codexModel ?: "codex",
                             inputTokens = 0L,
                             outputTokens = 0L,
@@ -1882,7 +2350,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                         when {
                             it is TimelineItem.AgentMessage -> it.copy(streaming = false)
                             it is TimelineItem.Reasoning -> {
-                                if (idx > lastUserIdx && it.summaryText.isBlank()) null else it.copy(streaming = false)
+                                if (idx > lastUserIdx && it.summaryText.isBlank() && it.text.isBlank()) null else it.copy(streaming = false)
                             }
                             it is TimelineItem.Plan -> it.copy(
                                 streaming = false,
@@ -1950,23 +2418,61 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                 val msg = params.str("message") ?: params.str("reason") ?: return
                 repo.upsertItem(key, TimelineItem.Notice("guardian-warn-" + newId(), "Guardian 警告：$msg", error = true))
             }
-            "hook/completed" -> threadKey?.let { key ->
-                formatCodexHookCompletedNotice(params)?.let { (text, isErr) ->
-                    repo.upsertItem(key, TimelineItem.Notice("codex-hook-${newId()}", text, error = isErr))
+            "autoApprovalReview/strictReviewRequired" -> threadKey?.let { key ->
+                repo.update(key) { it.copy(focusText = "严格安全审校中…") }
+            }
+            "item/commandExecution/terminalInteraction" -> threadKey?.let { key ->
+                val itemId = params.str("itemId") ?: return
+                val stdin = params.str("stdin")?.takeIf { it.isNotEmpty() } ?: return
+                repo.mutateItem(key, itemId, { TimelineItem.CommandRun(itemId, "", null, "[stdin] $stdin", null, ItemStatus.RUNNING) }) { item ->
+                    if (item is TimelineItem.CommandRun) {
+                        val sep = if (item.output.isEmpty() || item.output.endsWith("\n")) "" else "\n"
+                        item.copy(output = (item.output + "$sep[stdin] $stdin").takeLast(120_000))
+                    } else item
                 }
             }
-            "mcpToolCall/progress" -> threadKey?.let { key ->
+            "model/safetyBuffering/updated" -> threadKey?.let { key ->
+                val show = params.optBoolean("showBufferingUi", false)
+                val faster = params.str("fasterModel")?.takeIf { it.isNotBlank() }
+                val banner = if (show) {
+                    "安全缓冲降速中" + (faster?.let { "，可切换 $it 加速" } ?: "")
+                } else null
+                repo.update(key) { it.copy(safetyBufferingMessage = banner) }
+            }
+            "skills/changed" -> {
+                accountVersionFlow.value += 1
+            }
+            "mcpServer/startupStatus/updated" -> {
+                val srv = params.str("name") ?: "MCP"
+                val st = params.str("status")?.lowercase().orEmpty()
+                val err = params.str("error") ?: params.str("failureReason")
+                if (st in setOf("failed", "error") && !err.isNullOrBlank()) {
+                    threadKey?.let { key ->
+                        repo.upsertItem(key, TimelineItem.Notice("mcp-startup-$srv", "MCP「$srv」启动失败：${err.take(160)}", error = true))
+                    } ?: repo.notify("MCP「$srv」启动失败：${err.take(120)}")
+                }
+            }
+            "hook/completed" -> threadKey?.let { key ->
+                parseCodexHookCompleted(params)?.let { (runId, text, isErr) ->
+                    val noticeId = if (!runId.isNullOrBlank()) "hook-$runId" else "codex-hook-${newId()}"
+                    repo.upsertItem(key, TimelineItem.Notice(noticeId, text, error = isErr))
+                }
+            }
+            "item/mcpToolCall/progress", "mcpToolCall/progress" -> threadKey?.let { key ->
                 val msg = params.str("message") ?: params.str("status") ?: return
                 repo.update(key) { it.copy(focusText = "MCP：${msg.take(90)}") }
             }
+            "modelProvider/authRecoveryStarted", "modelProvider/authRecoveryCompleted",
             "account/authRecovery/started", "account/authRecovery/completed", "account/authRecovery/failed" -> {
                 formatCodexAuthRecoveryNotice(event.method, params)?.let { (text, isErr) ->
                     if (threadKey != null) {
-                        repo.upsertItem(threadKey, TimelineItem.Notice("codex-auth-rec-${event.method}", text, error = isErr))
+                        repo.upsertItem(threadKey, TimelineItem.Notice("codex-auth-rec", text, error = isErr))
                     } else {
                         repo.notify(text)
                     }
-                    if (event.method == "account/authRecovery/completed") accountVersionFlow.value += 1
+                    if (event.method == "modelProvider/authRecoveryCompleted" || event.method == "account/authRecovery/completed") {
+                        accountVersionFlow.value += 1
+                    }
                 }
             }
             "account/rateLimits/updated" -> {
@@ -1974,7 +2480,9 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
             }
             "configWarning", "deprecationNotice" -> {
                 val msg = params.str("message") ?: params.str("summary") ?: return
-                repo.notify("Codex 提示：$msg")
+                val details = params.str("details")?.takeIf { it.isNotBlank() }
+                val full = if (details != null) "$msg（${details.take(100)}）" else msg
+                repo.notify("Codex 提示：$full")
             }
             "item/started", "item/completed" -> threadKey?.let { key ->
                 clearTransientNetworkFocusIfPresent(repo, key)
@@ -2137,20 +2645,31 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
             }
             "model/rerouted" -> threadKey?.let { key ->
                 val toModel = params.str("toModel") ?: params.str("model") ?: return
+                val fromModel = params.str("fromModel")
+                val reason = params.str("reason")?.takeIf { it.isNotBlank() }
+                val desc = buildString {
+                    if (!fromModel.isNullOrBlank() && fromModel != toModel) append("模型已从 $fromModel 切换至 $toModel")
+                    else append("模型已切换至 $toModel")
+                    if (reason != null) append("（$reason）")
+                }
                 repo.update(key) { it.copy(model = toModel) }
-                repo.upsertItem(key, TimelineItem.Notice("rerouted-" + newId(), "模型已切换至 $toModel"))
+                repo.upsertItem(key, TimelineItem.Notice("rerouted-" + newId(), desc))
             }
             "hook/started" -> threadKey?.let { key ->
                 val (hookId, label) = parseCodexHookStarted(params)
                 repo.upsertItem(key, TimelineItem.Notice("hook-${hookId ?: newId()}", "执行钩子：$label"))
             }
-            "account/updated" -> accountVersionFlow.value++
+            "account/updated" -> {
+                accountVersionFlow.value++
+                repo.launchOperation("同步账号池失败") { repo.hub.reconcileAccountPool("codex") }
+            }
             "account/login/completed" -> {
                 val ok = params.optBoolean("success", params.isNull("error") || !params.has("error"))
-                val err = params.str("error") ?: params.obj("error")?.str("message")
+                val err = params.cleanStr("error") ?: params.obj("error")?.cleanStr("message")
                 if (ok && err.isNullOrBlank()) {
                     loginFlowMutable.value = null
                     repo.notify("Codex 账号登录成功")
+                    repo.launchOperation("保存 Codex 凭据到账号池失败") { repo.hub.reconcileAccountPool("codex") }
                 } else {
                     loginFlowMutable.value = loginFlowMutable.value?.copy(running = false, error = err ?: "登录未完成")
                     repo.notify("Codex 登录失败：${err ?: "请重试"}")
@@ -2176,8 +2695,20 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                 val execPolicy = params.optJSONArray("proposedExecpolicyAmendment")?.strings().orEmpty()
                 val netCtx = params.obj("networkApprovalContext")
                 val netAmend = params.optJSONArray("proposedNetworkPolicyAmendments")?.objects().orEmpty()
-                val netHost = netCtx?.str("host") ?: netAmend.firstOrNull()?.str("host")
+                val allowAmend = netAmend.firstOrNull { it.str("action") != "deny" }
+                val denyAmend = netAmend.firstOrNull { it.str("action") == "deny" }
+                val netHost = netCtx?.str("host") ?: allowAmend?.str("host") ?: netAmend.firstOrNull()?.str("host")
                 val netProto = netCtx?.str("protocol")
+                val approvalKind = params.str("kind")
+                val availableDecs = params.optJSONArray("availableDecisions")
+                val allowSessionGrant = when {
+                    approvalKind == "humanCommand" -> false
+                    availableDecs == null -> true
+                    else -> (0 until availableDecs.length()).any { i ->
+                        val v = availableDecs.opt(i)
+                        v == "acceptForSession" || (v is JSONObject && v.optString("type") == "acceptForSession")
+                    }
+                }
                 PendingRequest.CommandApproval(
                     engine = kind,
                     requestId = id,
@@ -2189,7 +2720,10 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                     proposedExecPolicy = execPolicy,
                     networkHost = netHost,
                     networkProtocol = netProto,
-                    allowNetworkAmendment = netAmend.isNotEmpty() && !netHost.isNullOrBlank(),
+                    allowNetworkAmendment = allowAmend != null && !netHost.isNullOrBlank(),
+                    allowSessionGrant = allowSessionGrant,
+                    approvalKind = approvalKind,
+                    networkDenyHost = denyAmend?.str("host"),
                 )
             }
             "item/fileChange/requestApproval" -> {
@@ -2203,7 +2737,14 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                     grantRoot = params.str("grantRoot"),
                 )
             }
-            "item/permissions/requestApproval" -> PendingRequest.PermissionGrant(kind, id, conversation, params.str("reason"), params.obj("permissions") ?: JSONObject())
+            "item/permissions/requestApproval" -> PendingRequest.PermissionGrant(
+                engine = kind,
+                requestId = id,
+                conversation = conversation,
+                reason = params.str("reason"),
+                permissions = params.obj("permissions") ?: JSONObject(),
+                supportsStrictAutoReview = true,
+            )
             "item/tool/requestUserInput" -> PendingRequest.UserInput(
                 engine = kind,
                 requestId = id,
@@ -2249,6 +2790,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                         description = arguments.str("description"),
                         model = arguments.str("model"),
                         effort = arguments.str("effort"),
+                        serviceTier = arguments.str("service_tier") ?: arguments.str("serviceTier"),
                         resumeSessionId = arguments.str("resume_session_id"),
                     )
                 } else if (toolName == DELEGATE_TO_AGENT && arguments?.str("task") != null) {
@@ -2264,6 +2806,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                         description = arguments.str("description"),
                         model = arguments.str("model"),
                         effort = arguments.str("effort"),
+                        serviceTier = arguments.str("service_tier") ?: arguments.str("serviceTier"),
                         resumeSessionId = arguments.str("resume_session_id"),
                     )
                 } else if (toolName == SOLBRAID_CTL_TOOL && arguments?.str("action") != null) {
@@ -2273,7 +2816,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                         try {
                             val res = runtime.hubRequest(
                                 "hostControl/call",
-                                jsonOf("action" to action, "params" to actionParams, "engine" to "codex"),
+                                jsonOf("action" to action, "params" to actionParams, "engine" to kind.id),
                                 timeoutMs = 920_000,
                             )
                             val payload = res.opt("data") ?: res
@@ -2311,7 +2854,7 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
     override fun resolve(request: PendingRequest, decision: Decision) {
         val id = request.requestId
         val legacy = legacyRequests.remove(id.toString())
-        val allowAny = decision is Decision.Allow || decision is Decision.AllowForSession || decision is Decision.AllowWithRule
+        val allowAny = decision is Decision.Allow || decision is Decision.AllowStrictAutoReview || decision is Decision.AllowForSession || decision is Decision.AllowWithRule
         val result: Any = when (request) {
             is PendingRequest.CommandApproval -> if (legacy) {
                 val legacyDec: Any = when (decision) {
@@ -2362,7 +2905,9 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
                 val granted = JSONObject()
                 if (allowAny) for (name in listOf("network", "fileSystem")) request.permissions.optJSONObject(name)?.let { granted.put(name, it) }
                 val scope = if (decision is Decision.AllowForSession || decision is Decision.AllowWithRule) "session" else "turn"
-                jsonOf("permissions" to granted, "scope" to scope)
+                jsonOf("permissions" to granted, "scope" to scope).apply {
+                    if (decision is Decision.AllowStrictAutoReview) put("strictAutoReview", true)
+                }
             }
             is PendingRequest.UserInput -> {
                 val answers = JSONObject()
@@ -2398,13 +2943,51 @@ class CodexEngine(private val repo: ConversationRepository) : EngineAdapter {
         attached.clear(); legacyRequests.clear(); submittedModes.clear(); billedTotalUsage.clear()
         hydratingThreads.clear(); recentlyEndedTurns.clear(); threadProviderIds.clear()
         registeredWires.clear()
+        registeredGatewayEndpoint = null
         stepStartedAt.clear(); stepFirstTokenAt.clear(); stepLastTokenAt.clear()
         loginFlowMutable.value = null
         turnWaiters.values.forEach { it.completeExceptionally(IllegalStateException("运行环境已停止")) }
         turnWaiters.clear()
         closingForTerminal.values.forEach { it.completeExceptionally(IllegalStateException("运行环境已停止")) }
+        cachedOpenAiCatalog = null
+        selfRevertTracker.clear()
         closingForTerminal.clear()
     }
+}
+
+/** 抑制由本客户端主动发起的 `thread/revert` 所触发的异步 `thread/reverted` 回流通知，避免回退/重发后触发全量冗余 `load()` 竞态。 */
+internal class SelfRevertSuppressionTracker(private val windowMs: Long = 8_000L) {
+    private data class Entry(val count: Int, val markedAtMs: Long)
+    private val entries = java.util.concurrent.ConcurrentHashMap<String, Entry>()
+
+    fun mark(threadId: String, nowMs: Long = System.currentTimeMillis()) {
+        entries.compute(threadId) { _, prev ->
+            val active = if (prev != null && nowMs - prev.markedAtMs <= windowMs) prev.count else 0
+            Entry(active + 1, nowMs)
+        }
+    }
+
+    fun clearOnFailure(threadId: String, nowMs: Long = System.currentTimeMillis()) {
+        entries.compute(threadId) { _, prev ->
+            if (prev == null || nowMs - prev.markedAtMs > windowMs || prev.count <= 1) null
+            else prev.copy(count = prev.count - 1)
+        }
+    }
+
+    fun consumeIfSelfReverted(threadId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        var matched = false
+        entries.compute(threadId) { _, prev ->
+            if (prev == null || nowMs - prev.markedAtMs > windowMs || prev.count <= 0) {
+                null
+            } else {
+                matched = true
+                if (prev.count <= 1) null else prev.copy(count = prev.count - 1)
+            }
+        }
+        return matched
+    }
+
+    fun clear() = entries.clear()
 }
 
 private val CODEX_RECONNECT_PROGRESS_RE = Regex("""Reconnecting\.\.\.\s*(\d+)\s*/\s*(\d+)""", RegexOption.IGNORE_CASE)

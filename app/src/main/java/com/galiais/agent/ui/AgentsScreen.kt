@@ -141,7 +141,7 @@ fun AgentsScreen(
                                 TagPill("已连 $activeCnt 台", fg = G.success, bg = G.successTint)
                             }
                         }
-                        Text("扫码或同账号直连电脑版 Codex / Claude / Antigravity", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("扫码或同账号直连电脑版 Codex / Claude / Antigravity", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     Icon(GaliaisIcons.ChevronRight, contentDescription = null, tint = G.inkSubtle, modifier = Modifier.size(16.dp))
                 }

@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.produceState
@@ -37,6 +38,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.toClipEntry
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,6 +101,13 @@ fun DiffView(
     LaunchedEffect(copied) { if (copied) { delay(1300); copied = false } }
 
     val diffActions = LocalDiffActions.current
+    val promptSender = LocalChatPromptSender.current
+    var reviewMode by remember(change.path, change.diff) { mutableStateOf(false) }
+    var activeCommentRow by remember(change.path, change.diff) { mutableStateOf<Int?>(null) }
+    var commentDraft by remember(change.path, change.diff) { mutableStateOf("") }
+    val rowComments = remember(change.path, change.diff) { mutableStateMapOf<Int, Pair<String, String>>() }
+    val addedWordBg = if (G.dark) G.success.copy(alpha = 0.36f) else G.success.copy(alpha = 0.24f)
+    val removedWordBg = if (G.dark) G.danger.copy(alpha = 0.36f) else G.danger.copy(alpha = 0.24f)
     val isRealFilePath = remember(change.path) {
         val p = change.path.trim()
         p.isNotEmpty() && !p.startsWith("本轮汇总") && p != "代码变更"
@@ -178,6 +189,15 @@ fun DiffView(
                             .padding(horizontal = 5.dp, vertical = 1.dp),
                     )
                 }
+                if (promptSender != null && parsed.size > 0) {
+                    TagPill(
+                        text = if (rowComments.isNotEmpty()) "批注 ${rowComments.size}" else if (reviewMode) "批注中" else "批注",
+                        fg = if (reviewMode || rowComments.isNotEmpty()) G.accent else G.inkMuted,
+                        bg = if (reviewMode || rowComments.isNotEmpty()) G.accentContainer else G.surface,
+                        border = if (reviewMode || rowComments.isNotEmpty()) null else G.border,
+                        onClick = { reviewMode = !reviewMode; if (!reviewMode) activeCommentRow = null },
+                    )
+                }
                 if (isRealFilePath && diffActions?.onOpenInEditor != null && change.kind != "delete") {
                     Row(
                         modifier = Modifier
@@ -252,17 +272,36 @@ fun DiffView(
             val dividerColor = G.border.copy(alpha = 0.65f)
             val renderDiffRow: @Composable (Int) -> Unit = { row ->
                 val line = remember(parsed, row) { parsed[row] }
+                val highlightSpan = remember(parsed, row) { pairedInlineHighlightForRow(parsed, row) }
                 val (bg, fg, stripe) = when (line.kind) {
                     '+' -> Triple(addedBg, addedInk, G.success)
                     '-' -> Triple(removedBg, removedInk, G.danger)
                     '@' -> Triple(hunkBg, hunkInk, G.accent)
                     else -> Triple(Color.Transparent, G.ink, Color.Transparent)
                 }
+                val wordHiBg = when (line.kind) {
+                    '+' -> addedWordBg
+                    '-' -> removedWordBg
+                    else -> Color.Transparent
+                }
+                val lineLabel = when {
+                    line.newNumber != null -> "L${line.newNumber}"
+                    line.oldNumber != null -> "旧L${line.oldNumber}"
+                    else -> "行${row + 1}"
+                }
+                val existingNote = rowComments[row]?.second
+                Column(Modifier.fillMaxWidth()) {
                 // 使用 drawBehind 绘制左侧状态色条与动态宽度的行号分隔线，消除逐行 IntrinsicSize.Min 双次测量卡顿。
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .background(bg)
+                        .then(
+                            if (reviewMode && line.kind != '@') Modifier.clickable {
+                                activeCommentRow = if (activeCommentRow == row) null else row
+                                commentDraft = rowComments[row]?.second.orEmpty()
+                            } else Modifier,
+                        )
                         .drawBehind {
                             if (stripe != Color.Transparent) {
                                 drawRect(color = stripe, size = Size(3.dp.toPx(), size.height))
@@ -289,7 +328,7 @@ fun DiffView(
                         line.newNumber?.toString() ?: "",
                         fontFamily = Mono,
                         fontSize = D.codeSize(10f),
-                        color = G.inkSubtle,
+                        color = if (existingNote != null) G.accent else G.inkSubtle,
                         textAlign = TextAlign.End,
                         maxLines = 1,
                         modifier = Modifier.width(numColWidth).padding(end = 5.dp, top = 1.dp, bottom = 1.dp),
@@ -301,17 +340,81 @@ fun DiffView(
                         else -> ""
                     }
                     if (line.text.length > 8_000) {
-                        CodeContent(androidx.compose.ui.text.AnnotatedString(marker + line.text, androidx.compose.ui.text.SpanStyle(color = fg)),
+                        CodeContent(AnnotatedString(marker + line.text, SpanStyle(color = fg)),
                             modifier = Modifier.weight(1f), baseSize = 11.5f, contentPadding = 4.dp, softWrap = true)
-                    } else Text(
-                        marker + line.text,
-                        fontFamily = Mono,
-                        fontSize = D.codeSize(11.5f),
-                        lineHeight = D.codeSize(16.5f),
-                        color = fg,
-                        softWrap = false,
-                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(start = 7.75.dp, end = 14.dp, top = 1.dp, bottom = 1.dp),
-                    )
+                    } else {
+                        val styledLine = remember(marker, line.text, highlightSpan, fg, wordHiBg) {
+                            if (highlightSpan == null || wordHiBg == Color.Transparent) {
+                                AnnotatedString(marker + line.text)
+                            } else {
+                                buildAnnotatedString {
+                                    append(marker)
+                                    val base = marker.length
+                                    append(line.text)
+                                    val s = (base + highlightSpan.first).coerceIn(base, length)
+                                    val e = (base + highlightSpan.last + 1).coerceIn(s, length)
+                                    if (e > s) addStyle(SpanStyle(background = wordHiBg, fontWeight = FontWeight.SemiBold), s, e)
+                                }
+                            }
+                        }
+                        Text(
+                            styledLine,
+                            fontFamily = Mono,
+                            fontSize = D.codeSize(11.5f),
+                            lineHeight = D.codeSize(16.5f),
+                            color = fg,
+                            softWrap = false,
+                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(start = 7.75.dp, end = 14.dp, top = 1.dp, bottom = 1.dp),
+                        )
+                    }
+                }
+                if (existingNote != null && activeCommentRow != row) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(G.accentContainer.copy(alpha = 0.65f))
+                            .clickable { activeCommentRow = row; commentDraft = existingNote }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text("批注 $lineLabel", fontFamily = Mono, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = G.accent)
+                        Text(existingNote, fontSize = 11.sp, color = G.ink, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    }
+                }
+                if (activeCommentRow == row) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(G.surfaceSubtle)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        GaliaisTextField(
+                            value = commentDraft,
+                            onValueChange = { commentDraft = it },
+                            placeholder = { Text("输入对 ${change.path.substringAfterLast('/')} $lineLabel 的修改意见…") },
+                            singleLine = false,
+                            maxLines = 3,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
+                            if (existingNote != null) {
+                                SecondaryPillButton("删除", danger = true, onClick = {
+                                    rowComments.remove(row)
+                                    activeCommentRow = null
+                                })
+                            }
+                            SecondaryPillButton("取消", onClick = { activeCommentRow = null })
+                            PrimaryPillButton("保存批注", enabled = commentDraft.isNotBlank(), onClick = {
+                                rowComments[row] = "$lineLabel (${line.text.trim().take(60)})" to commentDraft.trim()
+                                activeCommentRow = null
+                            })
+                        }
+                    }
+                }
                 }
             }
             if (visibleCount <= 32) {
@@ -321,6 +424,30 @@ fun DiffView(
             } else {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = if (expanded) 460.dp else 240.dp).padding(vertical = 4.dp)) {
                     items(visibleCount, key = { it }, contentType = { "diff-row" }) { row -> renderDiffRow(row) }
+                }
+            }
+            if (rowComments.isNotEmpty() && promptSender != null) {
+                Hairline()
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(G.accentContainer.copy(alpha = 0.5f))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("已添加 ${rowComments.size} 条行级批注", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = G.accent, modifier = Modifier.weight(1f))
+                    PrimaryPillButton("发送给 Agent", onClick = {
+                        val msg = buildString {
+                            append("请根据以下针对 `${change.path}` 的行级代码评审意见进行修改：\n")
+                            rowComments.toSortedMap().values.forEach { (loc, note) ->
+                                append("- $loc: $note\n")
+                            }
+                        }.trim()
+                        promptSender(msg)
+                        rowComments.clear()
+                        reviewMode = false
+                    })
                 }
             }
             if (parsed.size > initialLimit) {

@@ -54,7 +54,79 @@ enum class ProviderAuthMode(val id: String, val label: String) {
     }
 }
 
-/** 支持多协议端点、密钥池故障转移、计费与费率倍数的统一服务商配置。 */
+/** 单个密钥池条目的非敏感元数据（不包含密钥明文）。 */
+@Immutable
+data class ProviderKeyMeta(
+    val label: String = "",
+    val enabled: Boolean = true,
+    val protocol: String = "", // "" 表示不限，或四协议 id
+    val models: List<String> = emptyList(), // 空表示不限模型
+    val weight: Int = 1,
+    val proxyUrl: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("label", label)
+        .put("enabled", enabled)
+        .put("protocol", protocol)
+        .put("models", JSONArray(models))
+        .put("weight", weight.coerceIn(1, 100))
+        .put("proxyUrl", proxyUrl)
+
+    companion object {
+        fun fromJson(obj: JSONObject?): ProviderKeyMeta = if (obj == null) ProviderKeyMeta() else ProviderKeyMeta(
+            label = obj.optString("label", "").trim().take(48),
+            enabled = obj.optBoolean("enabled", true),
+            protocol = obj.optString("protocol", "").trim(),
+            models = obj.arr("models").strings().map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            weight = obj.optInt("weight", 1).coerceIn(1, 100),
+            proxyUrl = obj.optString("proxyUrl", "").trim(),
+        )
+    }
+}
+
+/** 余额与额度查询配置（支持自动探测厂商/Sub2API/New-API 或自定义 URL + JSONPath 算术公式）。 */
+@Immutable
+data class ProviderBalanceConfig(
+    val mode: String = "auto", // "auto" | "custom" | "off"
+    val url: String = "",
+    val method: String = "GET", // "GET" | "POST"
+    val jsonPath: String = "",  // 如 "$data.quota / 500000"
+    val currency: String = "USD",
+) {
+    val isCustom: Boolean get() = mode == "custom"
+    fun toJson(): JSONObject = JSONObject()
+        .put("mode", mode)
+        .put("url", url)
+        .put("method", method)
+        .put("jsonPath", jsonPath)
+        .put("currency", currency)
+
+    companion object {
+        fun fromJson(obj: JSONObject?): ProviderBalanceConfig = if (obj == null) ProviderBalanceConfig() else ProviderBalanceConfig(
+            mode = obj.optString("mode", "auto").takeIf { it in setOf("auto", "custom", "off") } ?: "auto",
+            url = obj.optString("url", "").trim(),
+            method = if (obj.optString("method", "GET").equals("POST", true)) "POST" else "GET",
+            jsonPath = obj.optString("jsonPath", "").trim(),
+            currency = obj.optString("currency", "USD").trim().ifEmpty { "USD" },
+        )
+    }
+}
+
+/** 网关返回的单个服务商实时余额快照。 */
+@Immutable
+data class ProviderBalanceSnapshot(
+    val ok: Boolean = false,
+    val display: String = "",
+    val source: String = "",
+    val unlimited: Boolean = false,
+    val amount: Double? = null,
+    val currency: String = "USD",
+    val error: String = "",
+    val unsupported: Boolean = false,
+    val updatedAt: Long = 0L,
+)
+
+/** 支持多协议端点、精细密钥池、网络传输容错、每模型协议路由与余额监控的统一服务商配置。 */
 @Immutable
 data class CustomProvider(
     val id: String,
@@ -79,29 +151,94 @@ data class CustomProvider(
     val enabled: Boolean = true,
     val customProtocolId: String = "",
     val modelEfforts: Map<String, List<String>> = emptyMap(),
+    val modelServiceTiers: Map<String, List<String>> = emptyMap(),
     val autoDetectProtocol: Boolean = false,
     val requestOptions: ProviderRequestOptions = ProviderRequestOptions(),
+    val proxyUrl: String = "",
+    val forceHttp1: Boolean = false,
+    val insecureTls: Boolean = false,
+    val timeoutSec: Int = 0,
+    val maxImages: Int = 0,
+    val customUserAgent: String = "",
+    val learnedAnthropicAuth: String = "",
+    val passReplyHeaders: List<String> = emptyList(),
+    val keyMeta: List<ProviderKeyMeta> = emptyList(),
+    val balanceConfig: ProviderBalanceConfig = ProviderBalanceConfig(),
+    val modelProtocols: Map<String, String> = emptyMap(),
 ) {
-    /** Explicit overrides take precedence, followed by reported model capabilities and protocol suggestions. */
-    fun reasoningEffortsFor(model: String, reported: List<String>? = null): List<String> =
-        modelEfforts[model] ?: modelMap[model]?.let { modelEfforts[it] } ?: reported ?: when (protocol) {
-        ProviderProtocol.OPENAI_RESPONSES, ProviderProtocol.OPENAI_CHAT -> listOf("low", "medium", "high", "xhigh")
-        ProviderProtocol.ANTHROPIC_MESSAGES -> listOf("low", "medium", "high", "max")
-        ProviderProtocol.GOOGLE_GEMINI -> listOf("low", "medium", "high")
-    }
-    /** Manual models may inherit native capabilities from the reported catalog. */
-    fun configuredModels(catalog: List<ModelOption> = emptyList()): List<ModelOption> =
-        models.map { modelOption(it, catalog) }
+    fun hasExplicitEfforts(model: String): Boolean =
+        modelEfforts.containsKey(model) || modelMap[model]?.let { modelEfforts.containsKey(it) } == true
 
-    fun modelOption(model: String, catalog: List<ModelOption> = emptyList()): ModelOption {
+    fun hasExplicitServiceTiers(model: String): Boolean =
+        modelServiceTiers.containsKey(model) || modelMap[model]?.let { modelServiceTiers.containsKey(it) } == true
+
+    fun supportsOpenAiServiceTier(): Boolean =
+        protocol == ProviderProtocol.OPENAI_RESPONSES ||
+            protocol == ProviderProtocol.OPENAI_CHAT ||
+            customProtocolId.trim().startsWith("plugin:")
+
+    /** Explicit overrides take precedence, followed by reported model capabilities and protocol suggestions. */
+    fun reasoningEffortsFor(
+        model: String,
+        reported: List<String>? = null,
+        extraCustomEfforts: List<String> = emptyList(),
+    ): List<String> {
+        val explicit = modelEfforts[model] ?: modelMap[model]?.let { modelEfforts[it] }
+        if (explicit != null) return explicit
+        val base = reported ?: when (protocol) {
+            ProviderProtocol.OPENAI_RESPONSES -> listOf("low", "medium", "high", "xhigh", "max", "ultra")
+            ProviderProtocol.OPENAI_CHAT -> listOf("low", "medium", "high", "xhigh")
+            ProviderProtocol.ANTHROPIC_MESSAGES -> listOf("low", "medium", "high", "xhigh", "max")
+            ProviderProtocol.GOOGLE_GEMINI -> listOf("low", "medium", "high")
+        }
+        return mergeReasoningEfforts(base, extraCustomEfforts)
+    }
+
+    /** 速度档位：显式覆盖优先；OpenAI 协议默认合并 Fast / Ultrafast / Flex 与自定义档位，非 OpenAI 协议默认不误暴露。 */
+    fun serviceTiersFor(
+        model: String,
+        reported: List<ServiceTierOption>? = null,
+        extraCustomTiers: List<String> = emptyList(),
+    ): List<ServiceTierOption> {
+        val explicit = modelServiceTiers[model] ?: modelMap[model]?.let { modelServiceTiers[it] }
+        if (explicit != null) {
+            val reportedById = reported.orEmpty().associateBy { it.id }
+            return explicit.mapNotNull(::normalizeModelOptionToken).distinct().map { id ->
+                reportedById[id] ?: BUILTIN_SERVICE_TIERS.firstOrNull { it.id == id }
+                    ?: ServiceTierOption(id, serviceTierDisplayName(id))
+            }
+        }
+        if (!supportsOpenAiServiceTier()) {
+            return reported.orEmpty()
+        }
+        return mergeServiceTiers(reported.orEmpty(), extraCustomTiers, includeBuiltinDefaults = true)
+    }
+
+    /** Manual models may inherit native capabilities from the reported catalog. */
+    fun configuredModels(
+        catalog: List<ModelOption> = emptyList(),
+        extraCustomEfforts: List<String> = emptyList(),
+        extraCustomTiers: List<String> = emptyList(),
+    ): List<ModelOption> =
+        models.map { modelOption(it, catalog, extraCustomEfforts, extraCustomTiers) }
+
+    fun modelOption(
+        model: String,
+        catalog: List<ModelOption> = emptyList(),
+        extraCustomEfforts: List<String> = emptyList(),
+        extraCustomTiers: List<String> = emptyList(),
+    ): ModelOption {
         val target = modelMap[model] ?: model
         val native = catalog.selectedModel(model) ?: catalog.selectedModel(target)
-        val efforts = reasoningEffortsFor(model, native?.reasoningEfforts())
+        val efforts = reasoningEffortsFor(model, native?.reasoningEfforts(), extraCustomEfforts)
+        val tiers = serviceTiersFor(model, native?.serviceTiers, extraCustomTiers)
         return (native ?: ModelOption(model, model, name)).copy(
             id = model,
             resolvedModel = if (target != model) target else native?.resolvedModel,
             efforts = efforts,
             defaultEffort = native?.defaultEffort?.takeIf { it in efforts },
+            serviceTiers = tiers,
+            defaultServiceTier = native?.defaultServiceTier?.takeIf { def -> tiers.any { it.id == def } },
         )
     }
     /** 实际下发至 provider-gateway 的协议标识（优先插件自定义协议 `plugin:<id>`）。 */
@@ -149,6 +286,7 @@ data class CustomProvider(
         .put("models", JSONArray(models))
         .put("modelMap", JSONObject(modelMap))
         .put("modelEfforts", JSONObject().apply { modelEfforts.forEach { (model, efforts) -> put(model, JSONArray(efforts)) } })
+        .put("modelServiceTiers", JSONObject().apply { modelServiceTiers.forEach { (model, tiers) -> put(model, JSONArray(tiers)) } })
         .put("headers", JSONObject(headers))
         .put("queryParams", JSONObject(queryParams))
         .put("chatUrl", chatUrl)
@@ -161,6 +299,17 @@ data class CustomProvider(
         .put("keyPoolCount", keyPoolCount)
         .put("anthropicAuthFallback", anthropicAuthFallback)
         .put("enabled", enabled)
+        .put("proxyUrl", proxyUrl)
+        .put("forceHttp1", forceHttp1)
+        .put("insecureTls", insecureTls)
+        .put("timeoutSec", timeoutSec)
+        .put("maxImages", maxImages)
+        .put("customUserAgent", customUserAgent)
+        .put("learnedAnthropicAuth", learnedAnthropicAuth)
+        .put("passReplyHeaders", JSONArray(passReplyHeaders))
+        .put("keyMeta", JSONArray().apply { keyMeta.forEach { put(it.toJson()) } })
+        .put("balanceConfig", balanceConfig.toJson())
+        .put("modelProtocols", JSONObject(modelProtocols))
 
     fun toGatewayJson(apiKey: String?, apiKeys: List<String> = emptyList()): JSONObject = toMetadataJson().apply {
         val mergedKeys = buildList {
@@ -187,6 +336,15 @@ data class CustomProvider(
             obj.optJSONObject("headers")?.let { h -> h.keys().forEach { k -> headers[k] = h.optString(k) } }
             val queryParams = linkedMapOf<String, String>()
             obj.optJSONObject("queryParams")?.let { q -> q.keys().forEach { k -> queryParams[k] = q.optString(k) } }
+            val modelProtocols = linkedMapOf<String, String>()
+            obj.optJSONObject("modelProtocols")?.let { mp ->
+                mp.keys().forEach { k ->
+                    val v = mp.optString(k).trim()
+                    if (k.isNotBlank() && ProviderProtocol.entries.any { it.id == v }) modelProtocols[k.trim()] = v
+                }
+            }
+            val keyMeta = obj.arr("keyMeta").objects().map { ProviderKeyMeta.fromJson(it) }
+            val passReplyHeaders = obj.arr("passReplyHeaders").strings().map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
             val rawProto = obj.optString("protocol")
             val customProto = obj.optString("customProtocolId").ifBlank { if (rawProto.startsWith("plugin:")) rawProto else "" }
             return CustomProvider(
@@ -198,7 +356,10 @@ data class CustomProvider(
                 models = obj.arr("models").strings().filter { it.isNotBlank() }.distinct(),
                 modelMap = modelMap,
                 modelEfforts = obj.optJSONObject("modelEfforts")?.let { entries ->
-                    entries.keys().asSequence().associateWith { key -> entries.arr(key).strings().filter { it in REASONING_EFFORT_VALUES }.distinct() }
+                    entries.keys().asSequence().associateWith { key -> entries.arr(key).strings().mapNotNull(::normalizeModelOptionToken).distinct() }
+                }.orEmpty(),
+                modelServiceTiers = obj.optJSONObject("modelServiceTiers")?.let { entries ->
+                    entries.keys().asSequence().associateWith { key -> entries.arr(key).strings().mapNotNull(::normalizeModelOptionToken).distinct() }
                 }.orEmpty(),
                 headers = headers,
                 queryParams = queryParams,
@@ -216,6 +377,17 @@ data class CustomProvider(
                 customProtocolId = customProto,
                 autoDetectProtocol = obj.optBoolean("autoDetectProtocol", false),
                 requestOptions = ProviderRequestOptions.fromJson(obj.optJSONObject("requestOptions")),
+                proxyUrl = obj.optString("proxyUrl", "").trim(),
+                forceHttp1 = obj.optBoolean("forceHttp1", false),
+                insecureTls = obj.optBoolean("insecureTls", false),
+                timeoutSec = obj.optInt("timeoutSec", 0).coerceIn(0, 600),
+                maxImages = obj.optInt("maxImages", 0).coerceIn(0, 200),
+                customUserAgent = obj.optString("customUserAgent", "").trim(),
+                learnedAnthropicAuth = obj.optString("learnedAnthropicAuth", "").trim().takeIf { it in setOf("bearer", "x-api-key") } ?: "",
+                passReplyHeaders = passReplyHeaders,
+                keyMeta = keyMeta,
+                balanceConfig = ProviderBalanceConfig.fromJson(obj.optJSONObject("balanceConfig")),
+                modelProtocols = modelProtocols,
             )
         }
     }
@@ -280,6 +452,7 @@ data class ProviderHealthSnapshot(
     val coolingCount: Int = 0,
     val maxCooldownSec: Int = 0,
     val learnedAnthropicAuth: String? = null,
+    val learnedZhipuCoding: Boolean = false,
 ) {
     val hasCoolingKeys: Boolean get() = coolingCount > 0 && maxCooldownSec > 0
 }
@@ -333,6 +506,32 @@ fun validateProviderBaseUrl(raw: String): String {
 fun validateOptionalEndpointUrl(raw: String): String {
     val t = raw.trim()
     return if (t.isEmpty()) "" else validateProviderBaseUrl(t)
+}
+
+/** 校验单服务商代理设置：留空跟随全局，"direct"/"none" 强制直连，或 http(s)/socks5 代理地址。 */
+fun validateProviderProxyUrl(raw: String): String {
+    val t = raw.trim()
+    if (t.isEmpty()) return ""
+    if (t.equals("direct", true) || t.equals("none", true)) return "direct"
+    require(!t.contains('\n') && !t.contains('\r') && !t.contains(' ')) { "代理地址不能包含空格或换行" }
+    val uri = runCatching { URI(t) }.getOrNull() ?: error("代理地址格式无效（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）")
+    val scheme = uri.scheme?.lowercase().orEmpty()
+    require(scheme in setOf("http", "https", "socks5", "socks5h")) { "代理协议仅支持 http / https / socks5 / socks5h，或填写 direct" }
+    require(!uri.host.isNullOrBlank()) { "代理地址缺少主机名" }
+    require(uri.port == -1 || uri.port in 1..65535) { "代理端口无效" }
+    return t
+}
+
+/** 批量切换主机/端口（只替换 scheme://host:port，保留原有协议路径如 /v1、/anthropic、/v1beta）。 */
+fun rewriteEndpointOrigin(rawUrl: String, newOriginRaw: String): String {
+    val src = rawUrl.trim()
+    val targetOrigin = newOriginRaw.trim()
+    if (src.isEmpty() || targetOrigin.isEmpty()) return src
+    val normalizedTarget = validateProviderBaseUrl(targetOrigin)
+    val dstUri = URI(normalizedTarget)
+    val srcUri = URI(validateProviderBaseUrl(src))
+    val path = srcUri.rawPath.orEmpty().trimEnd('/')
+    return "${dstUri.scheme}://${dstUri.rawAuthority}$path"
 }
 
 fun newProviderId(): String = java.util.UUID.randomUUID().toString().replace("-", "").take(12)

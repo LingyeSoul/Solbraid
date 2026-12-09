@@ -245,15 +245,18 @@ internal object InlineMathFormatter {
             if (m.range.first > cursor) builder.append(rawText.substring(cursor, m.range.first))
             val tex = m.groupValues[1].ifEmpty { m.groupValues[2] }
             val pretty = toPrettyUnicode(tex)
+            val start = builder.length
             builder.withStyle(
                 SpanStyle(
                     fontFamily = FontFamily.Serif,
                     fontStyle = FontStyle.Italic,
                     color = mathFg,
-                    background = mathBg,
                 ),
             ) {
                 append("\u00A0$pretty\u00A0")
+            }
+            if (mathBg.alpha > 0f) {
+                builder.addStringAnnotation(INLINE_PILL_TAG, INLINE_PILL_MATH, start, builder.length)
             }
             cursor = m.range.last + 1
         }
@@ -269,9 +272,17 @@ fun InlineVisualArtifactCard(
     onOpenStudio: ((ChatArtifact) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    if (artifact.kind == ArtifactKind.SDUI) {
+        InlineSduiWidgetCard(artifact = artifact, onOpenStudio = onOpenStudio, modifier = modifier)
+        return
+    }
     val dark = G.dark
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
+    val promptSender = LocalChatPromptSender.current
+    val notifier = LocalChatNotifier.current
+    val latestPromptSender by rememberUpdatedState(promptSender)
+    val latestNotifier by rememberUpdatedState(notifier)
     var showSource by remember(artifact.id) { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(1300); copied = false } }
@@ -439,6 +450,25 @@ fun InlineVisualArtifactCard(
                                                     post {
                                                         val target = px.coerceIn(minH, maxH)
                                                         if (kotlin.math.abs(target - contentHeightDp) > 8) contentHeightDp = target
+                                                    }
+                                                }
+
+                                                @JavascriptInterface
+                                                fun onWidgetAction(type: String, payload: String) {
+                                                    post {
+                                                        val text = payload.take(8_000).trim()
+                                                        when (type.lowercase()) {
+                                                            "prompt" -> if (text.isNotEmpty()) {
+                                                                latestPromptSender?.invoke(text) ?: latestNotifier?.invoke("已生成指令")
+                                                            }
+                                                            "copy" -> if (text.isNotEmpty()) {
+                                                                scope.launch {
+                                                                    clipboard.setClipEntry(ClipData.newPlainText("widget", text).toClipEntry())
+                                                                    latestNotifier?.invoke("已复制到剪贴板")
+                                                                }
+                                                            }
+                                                            "notify" -> if (text.isNotEmpty()) latestNotifier?.invoke(text)
+                                                        }
                                                     }
                                                 }
                                             },

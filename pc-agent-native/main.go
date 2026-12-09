@@ -208,6 +208,9 @@ func (a *DesktopAgent) dispatchRPC(method string, params map[string]any) (int, a
 	case "pc/browser", "pc/background_browser":
 		res, err := handleBrowserCDPMode(params, a.cfg.CDPPort, method == "pc/background_browser")
 		return statusFromErr(res, err)
+	case "pc/debug":
+		res, err := handleDebugAction(params)
+		return statusFromErr(res, err)
 	default:
 		return http.StatusNotFound, nil, fmt.Errorf("未知电脑代理方法：%s", method)
 	}

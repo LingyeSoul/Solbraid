@@ -312,4 +312,51 @@ class DelegationConfigurationTest {
             ConversationOptions.fromJson(JSONObject().put("version", 2).put("parentKind", "unknown"))
         }
     }
+
+    @Test fun delegationServiceTierSupportsUltrafastAndCustomTiersOnCustomProviders() {
+        assertEquals("ultrafast", normalizeDelegationServiceTier(" ULTRAFAST "))
+        assertEquals("priority", normalizeDelegationServiceTier("priority"))
+        assertNull(normalizeDelegationServiceTier("inherit"))
+        assertNull(normalizeDelegationServiceTier("unknown_tier"))
+        assertEquals("my_tier", normalizeDelegationServiceTier("my_tier", customAllowed = listOf("my_tier")))
+
+        val customProvider = CustomProvider(
+            id = "p_codex", name = "S2A", protocol = ProviderProtocol.OPENAI_RESPONSES,
+            baseUrl = "https://example.com/v1", authMode = ProviderAuthMode.BEARER,
+            models = listOf("gpt-6.2-astra"),
+        )
+        val st = SettingsState(
+            providers = listOf(customProvider),
+            codexProviderId = "p_codex",
+            codexModel = "gpt-6.2-astra",
+            customServiceTiers = listOf("my_tier"),
+            customReasoningEfforts = listOf("deep_think"),
+        )
+        val cfg = resolveDelegationLaunchConfig(
+            from = EngineKind.of("antigravity"),
+            parentState = null,
+            settings = st,
+            resolvedCwd = cwd,
+            explicitTarget = EngineKind.CODEX,
+            explicitModel = "gpt-6.2-astra",
+            explicitEffort = "xhigh",
+            explicitServiceTier = "ultrafast",
+        )
+        assertEquals(EngineKind.CODEX, cfg.target)
+        assertEquals("xhigh", cfg.effort)
+        assertEquals("ultrafast", cfg.serviceTier)
+
+        val customCfg = resolveDelegationLaunchConfig(
+            from = EngineKind.of("antigravity"),
+            parentState = null,
+            settings = st,
+            resolvedCwd = cwd,
+            explicitTarget = EngineKind.CODEX,
+            explicitModel = "gpt-6.2-astra",
+            explicitEffort = "deep_think",
+            explicitServiceTier = "my_tier",
+        )
+        assertEquals("deep_think", customCfg.effort)
+        assertEquals("my_tier", customCfg.serviceTier)
+    }
 }

@@ -47,6 +47,7 @@ import com.galiais.agent.engine.BackgroundTaskEntry
 import com.galiais.agent.engine.ContextGridCell
 import com.galiais.agent.engine.ContextUsageBreakdown
 import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.ConversationParentKind
 import com.galiais.agent.engine.EngineDiagnosticsReport
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.EngineUsageReport
@@ -54,6 +55,7 @@ import com.galiais.agent.engine.MemoryStatusSummary
 import com.galiais.agent.engine.PluginReloadResult
 import com.galiais.agent.engine.QueuedSubmission
 import com.galiais.agent.engine.SubagentMessageEntry
+import com.galiais.agent.engine.TimelineItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -126,7 +128,7 @@ fun EngineUsageSheet(
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("${key.engine.label} · 用量与配额 (/usage)", style = MaterialTheme.typography.titleLarge, color = G.ink)
+                    Text("${key.engine.label} · 用量与配额", style = MaterialTheme.typography.titleLarge, color = G.ink)
                     report?.let { r ->
                         val meta = listOfNotNull(r.planLabel?.uppercase(), r.accountLabel).joinToString(" · ")
                         if (meta.isNotBlank()) Text(meta, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
@@ -173,6 +175,51 @@ fun EngineUsageSheet(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (allowed) G.success else G.danger,
                                     )
+                                }
+                                if (r.spendControlReached) {
+                                    Text("已触达组织消费上限，请联系管理员或切换账号", style = MaterialTheme.typography.labelSmall, color = G.danger)
+                                }
+                                r.creditsSummary?.takeIf { it.isNotBlank() }?.let { summary ->
+                                    Text("积分余额：$summary", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                                }
+                                if (key.engine.isCodexFamily && r.rateLimitResetCreditCount > 0) {
+                                    var consumingCredit by remember { mutableStateOf(false) }
+                                    SecondaryPillButton(
+                                        text = if (consumingCredit) "重置中…" else "使用配额重置积分（余 ${r.rateLimitResetCreditCount}）",
+                                        enabled = !consumingCredit,
+                                        onClick = {
+                                            scope.launch {
+                                                consumingCredit = true
+                                                runCatching { app.conversations.codexFor(key.engine).consumeRateLimitResetCredit() }
+                                                    .onSuccess {
+                                                        app.conversations.notify("已使用配额重置积分")
+                                                        reload()
+                                                    }
+                                                    .onFailure { app.conversations.notify("重置失败：${it.message}") }
+                                                consumingCredit = false
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (r.g1PromptCredits != null || r.g1FlowCredits != null || r.g1FlexCredits != null) {
+                        CrispCard {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Google One AI 积分", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                                r.g1PromptCredits?.let { v ->
+                                    Text("Prompt 积分：${String.format(Locale.ROOT, "%.0f", v)}", fontFamily = Mono, fontSize = 12.sp, color = G.ink)
+                                }
+                                r.g1FlowCredits?.let { v ->
+                                    Text("Flow 积分：${String.format(Locale.ROOT, "%.0f", v)}", fontFamily = Mono, fontSize = 12.sp, color = G.ink)
+                                }
+                                r.g1FlexCredits?.let { v ->
+                                    Text("Flex 积分：${String.format(Locale.ROOT, "%.0f", v)}", fontFamily = Mono, fontSize = 12.sp, color = G.ink)
+                                }
+                                r.g1TopUpStatus?.takeIf { it.isNotBlank() }?.let { st ->
+                                    Text("充值状态：$st", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
                                 }
                             }
                         }
@@ -376,7 +423,19 @@ fun ContextBreakdownSheet(
                     if (d.categories.isNotEmpty()) {
                         CrispCard {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("分类占用明细", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                                Text("分类占用分布", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                                val slices = d.categories.filter { it.tokens > 0 }.map { row ->
+                                    NativePieSlice(
+                                        id = row.id,
+                                        label = row.name,
+                                        value = row.tokens.toDouble(),
+                                        color = resolveCategoryColor(row.id, row.kind, row.colorHex),
+                                    )
+                                }
+                                if (slices.size >= 2) {
+                                    NativeDonutChart(slices = slices, centerLabel = "上下文", size = 116.dp)
+                                    Hairline()
+                                }
                                 d.categories.forEach { row ->
                                     val frac = if (d.maxTokens > 0) (row.tokens * 100.0 / d.maxTokens) else 0.0
                                     val dotColor = resolveCategoryColor(row.id, row.kind, row.colorHex)
@@ -573,16 +632,17 @@ fun QueueAndTasksSheet(
         scope.launch {
             loadingTasks = true
             try {
-                if (key.engine == EngineKind.CODEX) {
+                if (key.engine.isCodexFamily) {
+                    val codex = app.conversations.codexFor(key.engine)
                     queueError = null
                     try {
-                        app.conversations.codex.listQueue(key)
+                        codex.listQueue(key)
                     } catch (cancel: kotlinx.coroutines.CancellationException) {
                         throw cancel
                     } catch (error: Exception) {
                         queueError = "读取队列失败：${error.message}"
                     }
-                    bgTasks = runCatching { app.conversations.codex.listBackgroundTerminals(key) }.getOrDefault(emptyList())
+                    bgTasks = runCatching { codex.listBackgroundTerminals(key) }.getOrDefault(emptyList())
                 }
             } finally {
                 loadingTasks = false
@@ -606,7 +666,7 @@ fun QueueAndTasksSheet(
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (key.engine == EngineKind.CODEX) "消息队列与后台终端 (/queue · /tasks)" else "后台任务控制 (/tasks · Ctrl+B)",
+                    if (key.engine.isCodexFamily) "消息队列与后台终端" else "后台任务控制",
                     style = MaterialTheme.typography.titleLarge,
                     color = G.ink,
                     modifier = Modifier.weight(1f),
@@ -614,7 +674,8 @@ fun QueueAndTasksSheet(
                 SecondaryPillButton("刷新", enabled = !loadingTasks, onClick = { refreshAll() })
             }
 
-            if (key.engine == EngineKind.CODEX) {
+            if (key.engine.isCodexFamily) {
+                val codex = app.conversations.codexFor(key.engine)
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -622,7 +683,7 @@ fun QueueAndTasksSheet(
                             if (queued.isNotEmpty() && !running) {
                                 CompactActionButton(text = "立即执行队首", primary = true, onClick = {
                                     scope.launch {
-                                        runCatching { app.conversations.codex.startQueuedNow(key, queued.first().id) }
+                                        runCatching { codex.startQueuedNow(key, queued.first().id) }
                                             .onFailure { app.conversations.notify("启动队列失败：${it.message}") }
                                     }
                                 })
@@ -644,7 +705,7 @@ fun QueueAndTasksSheet(
                                                 val ids = queued.map { it.id }.toMutableList()
                                                 ids[idx] = ids[idx - 1].also { ids[idx - 1] = ids[idx] }
                                                 scope.launch {
-                                                    runCatching { app.conversations.codex.reorderQueuedMessages(key, ids) }
+                                                    runCatching { codex.reorderQueuedMessages(key, ids) }
                                                         .onFailure { app.conversations.notify("重排失败：${it.message}") }
                                                 }
                                             })
@@ -654,7 +715,7 @@ fun QueueAndTasksSheet(
                                                 val ids = queued.map { it.id }.toMutableList()
                                                 ids[idx] = ids[idx + 1].also { ids[idx + 1] = ids[idx] }
                                                 scope.launch {
-                                                    runCatching { app.conversations.codex.reorderQueuedMessages(key, ids) }
+                                                    runCatching { codex.reorderQueuedMessages(key, ids) }
                                                         .onFailure { app.conversations.notify("重排失败：${it.message}") }
                                                 }
                                             })
@@ -665,7 +726,7 @@ fun QueueAndTasksSheet(
                                         })
                                         CompactActionButton(text = "移除", danger = true, onClick = {
                                             scope.launch {
-                                                runCatching { app.conversations.codex.deleteQueuedMessage(key, item.id) }
+                                                runCatching { codex.deleteQueuedMessage(key, item.id) }
                                                     .onFailure { app.conversations.notify("移除失败：${it.message}") }
                                             }
                                         })
@@ -686,7 +747,7 @@ fun QueueAndTasksSheet(
                                             updatingQueued = true
                                             app.conversations.launchOperation("更新队列失败") {
                                                 try {
-                                                    app.conversations.codex.updateQueuedMessage(key, target.id, updatedText)
+                                                    codex.updateQueuedMessage(key, target.id, updatedText)
                                                     if (editingQueued?.id == target.id && editingQueuedText.trim() == updatedText) editingQueued = null
                                                 } finally { updatingQueued = false }
                                             }
@@ -704,7 +765,7 @@ fun QueueAndTasksSheet(
                                 addingQueued = true
                                 app.conversations.launchOperation("加入队列失败") {
                                     try {
-                                        app.conversations.codex.enqueueMessage(key, text)
+                                        codex.enqueueMessage(key, text)
                                         if (newQueuedText.trim() == text) newQueuedText = ""
                                     } finally { addingQueued = false }
                                 }
@@ -720,7 +781,7 @@ fun QueueAndTasksSheet(
                             if (bgTasks.isNotEmpty()) {
                                 CompactActionButton(text = "清理已退出", onClick = {
                                     scope.launch {
-                                        runCatching { app.conversations.codex.cleanBackgroundTerminals(key) }
+                                        runCatching { codex.cleanBackgroundTerminals(key) }
                                         refreshAll()
                                     }
                                 })
@@ -737,7 +798,7 @@ fun QueueAndTasksSheet(
                                     }
                                     CompactActionButton(text = "终止", danger = true, onClick = {
                                         scope.launch {
-                                            runCatching { app.conversations.codex.terminateBackgroundTerminal(key, task.id) }
+                                            runCatching { codex.terminateBackgroundTerminal(key, task.id) }
                                             refreshAll()
                                         }
                                     })
@@ -746,17 +807,18 @@ fun QueueAndTasksSheet(
                         }
                     }
                 }
-            } else if (key.engine == EngineKind.CLAUDE) {
+            } else if (key.engine.isClaudeFamily) {
+                val claude = app.conversations.claudeFor(key.engine)
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("前景任务转后台（Ctrl+B）", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                        Text("前景任务转后台", style = MaterialTheme.typography.titleSmall, color = G.ink)
                         Text("耗时较长的命令或子代理可转入后台运行，完成后自动回报。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                         PrimaryPillButton(
                             "转入后台运行",
                             enabled = running,
                             onClick = {
                                 scope.launch {
-                                    runCatching { app.conversations.claude.backgroundTasks(key) }
+                                    runCatching { claude.backgroundTasks(key) }
                                         .onSuccess { moved ->
                                             app.conversations.notify(if (moved) "已转入后台运行" else "当前无运行中的前景任务")
                                         }
@@ -789,7 +851,7 @@ fun QueueAndTasksSheet(
                                     if (active) {
                                         CompactActionButton(text = "停止", danger = true, onClick = {
                                             scope.launch {
-                                                runCatching { app.conversations.claude.stopTask(key, task.id) }
+                                                runCatching { claude.stopTask(key, task.id) }
                                                     .onSuccess { app.conversations.notify("已请求停止后台任务 ${task.id}") }
                                                     .onFailure { app.conversations.notify("停止任务失败：${it.message}") }
                                             }
@@ -812,7 +874,7 @@ fun QueueAndTasksSheet(
                             onClick = {
                                 val tid = stopTaskIdInput.trim()
                                 scope.launch {
-                                    runCatching { app.conversations.claude.stopTask(key, tid) }
+                                    runCatching { claude.stopTask(key, tid) }
                                         .onSuccess { stopTaskIdInput = ""; app.conversations.notify("已请求停止后台任务 $tid") }
                                         .onFailure { app.conversations.notify("停止任务失败：${it.message}") }
                                 }
@@ -842,9 +904,10 @@ fun MemoryAndGoalSheet(
     LaunchedEffect(key) {
         scope.launch {
             loading = true
-            if (key.engine == EngineKind.CODEX) {
-                runCatching { app.conversations.codex.getGoal(key) }.getOrNull()?.let { if (goalInput.isBlank()) goalInput = it }
-                memory = runCatching { app.conversations.codex.memoryStatus(key) }.getOrNull()
+            if (key.engine.isCodexFamily) {
+                val codex = app.conversations.codexFor(key.engine)
+                runCatching { codex.getGoal(key) }.getOrNull()?.let { if (goalInput.isBlank()) goalInput = it }
+                memory = runCatching { codex.memoryStatus(key) }.getOrNull()
             }
             loading = false
         }
@@ -862,8 +925,9 @@ fun MemoryAndGoalSheet(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("长期记忆与目标锚点 (/memory · /goal)", style = MaterialTheme.typography.titleLarge, color = G.ink)
-            if (key.engine == EngineKind.CODEX) {
+            Text("长期记忆与目标锚点", style = MaterialTheme.typography.titleLarge, color = G.ink)
+            if (key.engine.isCodexFamily) {
+                val codex = app.conversations.codexFor(key.engine)
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("会话目标锚点", style = MaterialTheme.typography.titleSmall, color = G.ink)
@@ -871,7 +935,7 @@ fun MemoryAndGoalSheet(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             PrimaryPillButton("保存目标", enabled = goalInput.isNotBlank(), onClick = {
                                 scope.launch {
-                                    runCatching { app.conversations.codex.setGoal(key, goalInput) }
+                                    runCatching { codex.setGoal(key, goalInput) }
                                         .onSuccess { app.conversations.notify("已更新会话目标") }
                                         .onFailure { app.conversations.notify("设置目标失败：${it.message}") }
                                 }
@@ -879,7 +943,7 @@ fun MemoryAndGoalSheet(
                             if (!currentGoal.isNullOrBlank()) {
                                 SecondaryPillButton("清除目标", onClick = {
                                     scope.launch {
-                                        runCatching { app.conversations.codex.clearGoal(key) }
+                                        runCatching { codex.clearGoal(key) }
                                             .onSuccess { goalInput = ""; app.conversations.notify("已清除会话目标") }
                                             .onFailure { app.conversations.notify("清除失败：${it.message}") }
                                     }
@@ -909,14 +973,14 @@ fun MemoryAndGoalSheet(
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     SecondaryPillButton("启用记忆", onClick = {
                                         scope.launch {
-                                            runCatching { app.conversations.codex.setMemoryMode(key, "enabled") }
+                                            runCatching { codex.setMemoryMode(key, "enabled") }
                                                 .onSuccess { app.conversations.notify("已启用本线程记忆") }
                                                 .onFailure { app.conversations.notify("切换失败：${it.message}") }
                                         }
                                     })
                                     SecondaryPillButton("禁用记忆", onClick = {
                                         scope.launch {
-                                            runCatching { app.conversations.codex.setMemoryMode(key, "disabled") }
+                                            runCatching { codex.setMemoryMode(key, "disabled") }
                                                 .onSuccess { app.conversations.notify("已禁用本线程记忆") }
                                                 .onFailure { app.conversations.notify("切换失败：${it.message}") }
                                         }
@@ -942,7 +1006,7 @@ fun MemoryAndGoalSheet(
             onConfirm = {
                 confirmReset = false
                 scope.launch {
-                    runCatching { app.conversations.codex.resetMemory() }
+                    runCatching { app.conversations.codexFor(key.engine).resetMemory() }
                         .onSuccess { app.conversations.notify("已重置 Codex 长期记忆") }
                         .onFailure { app.conversations.notify("重置失败：${it.message}") }
                 }
@@ -952,36 +1016,71 @@ fun MemoryAndGoalSheet(
     }
 }
 
-/** Claude Code 子代理独立时间线查看器（`listSubagents` + `getSubagentMessages`）。 */
+/** 三端统一子代理独立时间线查看器（Claude / Antigravity / Codex）。 */
 @Composable
 fun SubagentsInspectorSheet(
     app: GaliaisApplication,
     key: ConversationKey,
     initialAgentId: String? = null,
+    onOpenConversation: ((ConversationKey) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
-    var subagentIds by remember { mutableStateOf<List<String>>(emptyList()) }
-    var selectedAgent by remember(initialAgentId) { mutableStateOf<String?>(null) }
+    var subagentEntries by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var selectedAgent by remember(initialAgentId) { mutableStateOf<Pair<String, String>?>(null) }
     var transcript by remember { mutableStateOf<List<SubagentMessageEntry>>(emptyList()) }
     var loadingTranscript by remember { mutableStateOf(false) }
+
+    suspend fun loadTranscriptFor(targetId: String): List<SubagentMessageEntry> = when {
+        key.engine.isClaudeFamily ->
+            runCatching { app.conversations.claudeFor(key.engine).subagentMessages(key, targetId) }.getOrDefault(emptyList())
+        key.engine.isAntigravityFamily ->
+            runCatching { app.conversations.hub.agySubagentMessages(key, targetId) }.getOrDefault(emptyList())
+        key.engine.isCodexFamily -> {
+            val childKey = ConversationKey(key.engine, targetId)
+            val existing = app.conversations.state(childKey)
+            val items = if (existing?.loaded == true) existing.items else {
+                runCatching { app.conversations.open(childKey) }
+                app.conversations.state(childKey)?.items.orEmpty()
+            }
+            items.mapNotNull { item ->
+                when (item) {
+                    is TimelineItem.UserMessage -> SubagentMessageEntry("user", "指令", item.text)
+                    is TimelineItem.AgentMessage -> SubagentMessageEntry("assistant", "子代理", item.text)
+                    is TimelineItem.CommandRun -> SubagentMessageEntry("tool", "命令 · ${item.command.take(40)}", item.output.take(1200))
+                    is TimelineItem.ToolCall -> SubagentMessageEntry("tool", item.name, item.result?.take(1200) ?: item.input.take(600))
+                    else -> null
+                }
+            }
+        }
+        else -> emptyList()
+    }
 
     LaunchedEffect(key, initialAgentId) {
         scope.launch {
             loading = true
-            val list = if (key.engine == EngineKind.CLAUDE) {
-                runCatching { app.conversations.claude.listSubagents(key) }.getOrDefault(emptyList())
-            } else emptyList()
-            subagentIds = list
-            loading = false
-            val targetId = initialAgentId?.takeIf { it.isNotBlank() }?.let { raw ->
-                list.firstOrNull { it == raw || it.contains(raw, ignoreCase = true) } ?: if (list.size == 1) list.first() else null
+            val list: List<Pair<String, String>> = when {
+                key.engine.isClaudeFamily ->
+                    runCatching { app.conversations.claudeFor(key.engine).listSubagents(key) }.getOrDefault(emptyList()).map { it to it }
+                key.engine.isAntigravityFamily ->
+                    runCatching { app.conversations.hub.listAgySubagents(key) }.getOrDefault(emptyList())
+                key.engine.isCodexFamily ->
+                    app.conversations.summaries.value
+                        .filter { it.parent == key && it.parentKind == ConversationParentKind.SUBAGENT }
+                        .map { it.key.id to it.title.ifBlank { it.key.shortId } }
+                else -> emptyList()
             }
-            if (targetId != null) {
-                selectedAgent = targetId
+            subagentEntries = list
+            loading = false
+            val target = initialAgentId?.takeIf { it.isNotBlank() }?.let { raw ->
+                list.firstOrNull { (id, title) -> id == raw || id.contains(raw, ignoreCase = true) || title.contains(raw, ignoreCase = true) }
+                    ?: if (list.size == 1) list.first() else (raw to raw.take(16))
+            }
+            if (target != null) {
+                selectedAgent = target
                 loadingTranscript = true
-                transcript = runCatching { app.conversations.claude.subagentMessages(key, targetId) }.getOrDefault(emptyList())
+                transcript = loadTranscriptFor(target.first)
                 loadingTranscript = false
             }
         }
@@ -1005,25 +1104,36 @@ fun SubagentsInspectorSheet(
                     }
                 }
                 Text(
-                    if (selectedAgent != null) "子代理 · $selectedAgent" else "子代理执行记录 (/agents)",
+                    selectedAgent?.let { "子代理 · ${it.second}" } ?: "子代理执行记录",
                     style = MaterialTheme.typography.titleLarge,
                     color = G.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                if (selectedAgent != null && key.engine.isCodexFamily && onOpenConversation != null) {
+                    CompactActionButton(text = "进入线程", primary = true, onClick = {
+                        val ck = ConversationKey(key.engine, selectedAgent!!.first)
+                        onDismiss()
+                        onOpenConversation(ck)
+                    })
+                }
             }
 
             if (loading) {
                 GaliaisProgressBar(progress = null)
             } else if (selectedAgent == null) {
-                if (subagentIds.isEmpty()) {
+                if (subagentEntries.isEmpty()) {
                     CrispCard { Text("当前会话暂无子代理执行记录。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted) }
                 } else {
-                    ScrollableItems(subagentIds) { aid ->
+                    ScrollableItems(subagentEntries) { entry ->
+                        val (aid, label) = entry
                         Surface(
                             onClick = {
-                                selectedAgent = aid
+                                selectedAgent = entry
                                 scope.launch {
                                     loadingTranscript = true
-                                    transcript = runCatching { app.conversations.claude.subagentMessages(key, aid) }.getOrDefault(emptyList())
+                                    transcript = loadTranscriptFor(aid)
                                     loadingTranscript = false
                                 }
                             },
@@ -1031,8 +1141,13 @@ fun SubagentsInspectorSheet(
                             color = G.surface,
                             border = BorderStroke(1.dp, G.border),
                         ) {
-                            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(aid, fontFamily = Mono, fontSize = 12.sp, color = G.ink, modifier = Modifier.weight(1f))
+                            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(label, style = MaterialTheme.typography.bodyMedium, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (label != aid) {
+                                        Text(aid, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
                                 TagPill("查看详情", fg = G.accent, bg = G.accentContainer)
                             }
                         }
@@ -1067,6 +1182,7 @@ fun ClaudeSessionControlSheet(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val claude = app.conversations.claudeFor(key.engine)
     var busy by remember { mutableStateOf(false) }
     var heldResult by remember { mutableStateOf<PluginReloadResult?>(null) }
 
@@ -1081,17 +1197,17 @@ fun ClaudeSessionControlSheet(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("会话内热重载与输出风格 (/reload)", style = MaterialTheme.typography.titleLarge, color = G.ink)
+            Text("热重载与输出风格", style = MaterialTheme.typography.titleLarge, color = G.ink)
 
             CrispCard {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("会话内热重载（不关闭当前会话）", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                    Text("会话内热重载", style = MaterialTheme.typography.titleSmall, color = G.ink)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         PrimaryPillButton("重新加载插件", enabled = !busy, onClick = {
                             scope.launch {
                                 busy = true
                                 try {
-                                    val res = app.conversations.claude.reloadPlugins(key, holdOnCacheImpact = true)
+                                    val res = claude.reloadPlugins(key, holdOnCacheImpact = true)
                                     if (res.held) heldResult = res
                                     else app.conversations.notify("已重新加载插件（${res.pluginCount} 插件 · ${res.commandCount} 命令）")
                                 } catch (e: Exception) {
@@ -1102,7 +1218,7 @@ fun ClaudeSessionControlSheet(
                         SecondaryPillButton("重新加载技能", enabled = !busy, onClick = {
                             scope.launch {
                                 busy = true
-                                runCatching { app.conversations.claude.reloadSkills(key) }
+                                runCatching { claude.reloadSkills(key) }
                                     .onSuccess { app.conversations.notify("已重新加载技能") }
                                     .onFailure { app.conversations.notify("重新加载技能失败：${it.message}") }
                                 busy = false
@@ -1111,7 +1227,7 @@ fun ClaudeSessionControlSheet(
                         SecondaryPillButton("刷新输出风格", enabled = !busy, onClick = {
                             scope.launch {
                                 busy = true
-                                runCatching { app.conversations.claude.reloadOutputStyles(key) }
+                                runCatching { claude.reloadOutputStyles(key) }
                                     .onSuccess { app.conversations.notify("已刷新输出风格（${it.size} 项）") }
                                     .onFailure { app.conversations.notify("刷新失败：${it.message}") }
                                 busy = false
@@ -1135,7 +1251,7 @@ fun ClaudeSessionControlSheet(
                                 scope.launch {
                                     busy = true
                                     heldResult = null
-                                    runCatching { app.conversations.claude.reloadPlugins(key, holdOnCacheImpact = false) }
+                                    runCatching { claude.reloadPlugins(key, holdOnCacheImpact = false) }
                                         .onSuccess { app.conversations.notify("已强制应用插件热重载（${it.pluginCount} 插件）") }
                                         .onFailure { app.conversations.notify("应用失败：${it.message}") }
                                     busy = false
@@ -1149,7 +1265,7 @@ fun ClaudeSessionControlSheet(
             if (availableStyles.isNotEmpty()) {
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("官方输出风格 (Output Style)", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                        Text("输出风格", style = MaterialTheme.typography.titleSmall, color = G.ink)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             availableStyles.forEach { st ->
                                 val selected = st == currentStyle
@@ -1159,7 +1275,7 @@ fun ClaudeSessionControlSheet(
                                     bg = if (selected) G.accent else G.surfaceSubtle,
                                     onClick = {
                                         scope.launch {
-                                            runCatching { app.conversations.claude.setOutputStyle(key, st) }
+                                            runCatching { claude.setOutputStyle(key, st) }
                                                 .onFailure { app.conversations.notify("切换失败：${it.message}") }
                                         }
                                     },
@@ -1178,7 +1294,7 @@ fun ClaudeSessionControlSheet(
                     }
                     GaliaisSwitch(checked = ultracode, onCheckedChange = { enabled ->
                         scope.launch {
-                            runCatching { app.conversations.claude.setUltracode(key, enabled) }
+                            runCatching { claude.setUltracode(key, enabled) }
                                 .onFailure { app.conversations.notify("设置失败：${it.message}") }
                         }
                     })

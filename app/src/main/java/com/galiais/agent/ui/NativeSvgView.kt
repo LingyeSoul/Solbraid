@@ -78,15 +78,13 @@ internal fun NativeSvgCanvasCard(
     modifier: Modifier = Modifier,
     backdropColor: Color = if (G.dark) Color(0xFF141820) else Color(0xFFFFFFFF),
 ) {
-    Box(
+    InteractiveZoomPanBox(
         modifier = modifier
             .fillMaxWidth()
             .height(parsed.suggestedHeightDp.dp)
-            .background(backdropColor)
-            .padding(10.dp),
-        contentAlignment = Alignment.Center,
+            .background(backdropColor),
     ) {
-        Canvas(Modifier.fillMaxSize()) {
+        Canvas(Modifier.fillMaxSize().padding(10.dp)) {
             if (size.width <= 1f || size.height <= 1f) return@Canvas
             drawIntoCanvas { canvas ->
                 val native: AndroidCanvas = canvas.nativeCanvas

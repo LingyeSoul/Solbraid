@@ -10,7 +10,37 @@ import {readCodexSessionTelemetry} from "./session-telemetry.mjs";
 const execFileAsync = promisify(execFile);
 
 export const SUPPORTED_POOL_AGENTS = Object.freeze(["antigravity", "claude", "codex"]);
-const PENDING_SWITCH_TTL_MS = 90_000;
+const PENDING_SWITCH_TTL_MS = 10 * 60 * 1000;
+const EXPIRING_SOON_MS = 10 * 60 * 1000;
+
+/** 清洗字符串字段，彻底过滤 null / undefined / "null" / "undefined" 字面量。 */
+export function cleanAccountText(value) {
+  if (value === null || value === undefined) return "";
+  const s = String(value).trim();
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  if (lower === "null" || lower === "undefined" || lower === "nan") return "";
+  return s;
+}
+
+function cleanNullableText(value) {
+  const s = cleanAccountText(value);
+  return s || null;
+}
+
+function parseExpiryMs(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    if (raw <= 0) return null;
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  const s = cleanAccountText(raw);
+  if (!s) return null;
+  const num = Number(s);
+  if (Number.isFinite(num) && num > 0) return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
 
 function sha256Hex(input) {
   return createHash("sha256").update(String(input || "")).digest("hex");
@@ -28,25 +58,32 @@ function decodeJwtPayload(jwtStr) {
   }
 }
 
-export function getAgentCredentialFiles(agentId, home = process.env.HOME || os.homedir()) {
+export function getAgentCredentialFiles(agentId, home = process.env.HOME || os.homedir(), overrides = {}) {
   const id = String(agentId || "").trim().toLowerCase();
   if (id === "antigravity") {
+    const gemDir = overrides?.geminiDir || path.join(home, ".gemini");
+    const xdgCfg = overrides?.xdgConfigHome || path.join(home, ".config");
     return [
-      {key: "agy_cli_oauth", path: path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), primary: true},
-      {key: "jetski_oauth", path: path.join(home, ".gemini", "jetski-standalone-oauth-token"), primary: true},
-      {key: "user_scope", path: path.join(home, ".config", "antigravity", "credential-user-scope"), primary: false},
-      {key: "agy_oauth_creds", path: path.join(home, ".gemini", "antigravity", "oauth_creds.json"), primary: true},
-      {key: "root_oauth_creds", path: path.join(home, ".gemini", "oauth_creds.json"), primary: true},
+      {key: "agy_cli_oauth", path: path.join(gemDir, "antigravity-cli", "antigravity-oauth-token"), primary: true},
+      {key: "jetski_oauth", path: path.join(gemDir, "jetski-standalone-oauth-token"), primary: true},
+      {key: "user_scope", path: path.join(xdgCfg, "antigravity", "credential-user-scope"), primary: false},
+      {key: "acp_auth_state", path: path.join(gemDir, "antigravity-cli", "cache", "acp-auth-state.json"), primary: false},
+      {key: "agy_oauth_creds", path: path.join(gemDir, "antigravity", "oauth_creds.json"), primary: true},
+      {key: "root_oauth_creds", path: path.join(gemDir, "oauth_creds.json"), primary: true},
     ];
   }
   if (id === "claude") {
+    const claudeDir = overrides?.claudeConfigDir || process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
+    const claudeJson = overrides?.claudeConfigDir
+      ? path.join(claudeDir, ".claude.json")
+      : (process.env.CLAUDE_CONFIG_DIR ? path.join(claudeDir, ".claude.json") : path.join(home, ".claude.json"));
     return [
-      {key: "claude_credentials", path: path.join(home, ".claude", ".credentials.json"), primary: true},
-      {key: "claude_state", path: path.join(home, ".claude.json"), primary: false, oauthAccountOnly: true},
+      {key: "claude_credentials", path: path.join(claudeDir, ".credentials.json"), primary: true},
+      {key: "claude_state", path: claudeJson, primary: false, oauthAccountOnly: true},
     ];
   }
   if (id === "codex") {
-    const codexHome = process.env.CODEX_HOME || path.join(home, ".codex");
+    const codexHome = overrides?.codexHome || process.env.CODEX_HOME || path.join(home, ".codex");
     return [
       {key: "codex_auth", path: path.join(codexHome, "auth.json"), primary: true},
     ];
@@ -63,6 +100,7 @@ export function inspectLiveAgentCredential(agentId, home = process.env.HOME || o
   let planType = "";
   let authMethod = "none";
   let rtSeed = "";
+  let tokenExpiresAt = null;
   let latestMtimeMs = 0;
 
   for (const spec of specs) {
@@ -80,8 +118,8 @@ export function inspectLiveAgentCredential(agentId, home = process.env.HOME || o
         const parsed = JSON.parse(raw);
         if (parsed?.oauthAccount && typeof parsed.oauthAccount === "object") {
           files[spec.key] = JSON.stringify({oauthAccount: parsed.oauthAccount});
-          email = email || String(parsed.oauthAccount.emailAddress || parsed.oauthAccount.email || "").trim();
-          planType = planType || String(parsed.oauthAccount.subscriptionType || parsed.oauthAccount.organizationName || "").trim();
+          email = email || cleanAccountText(parsed.oauthAccount.emailAddress || parsed.oauthAccount.email);
+          planType = planType || cleanAccountText(parsed.oauthAccount.subscriptionType || parsed.oauthAccount.organizationName);
         }
       } catch {}
       continue;
@@ -93,70 +131,110 @@ export function inspectLiveAgentCredential(agentId, home = process.env.HOME || o
     try {
       const parsed = JSON.parse(raw);
       if (id === "antigravity") {
-        authMethod = parsed.auth_method || parsed.authMethod || "oauth-personal";
-        email = email || String(parsed.id_token_email || parsed.email || parsed.account_email || parsed.user?.email || "").trim();
+        if (spec.key === "acp_auth_state") {
+          const m = cleanAccountText(parsed.methodId);
+          if (m && authMethod === "none") authMethod = m;
+          continue;
+        }
+        const rawMethod = cleanAccountText(parsed.auth_method || parsed.authMethod);
+        if (rawMethod) authMethod = rawMethod;
+        else if (authMethod === "none") authMethod = "oauth-personal";
+        email = email || cleanAccountText(parsed.id_token_email || parsed.email || parsed.account_email || parsed.user?.email);
         let tokObj = parsed;
-        if (typeof parsed.token === "string" && parsed.token.trim().startsWith("{")) {
+        if (parsed.token && typeof parsed.token === "object" && !Array.isArray(parsed.token)) {
+          tokObj = parsed.token;
+        } else if (typeof parsed.token === "string" && parsed.token.trim().startsWith("{")) {
           try { tokObj = JSON.parse(parsed.token); } catch {}
         }
-        const rt = String(tokObj?.refresh_token || parsed?.refresh_token || "").trim();
+        const rt = cleanAccountText(tokObj?.refresh_token || parsed?.refresh_token || tokObj?.refreshToken || parsed?.refreshToken);
         if (rt && !rtSeed) rtSeed = rt;
+        const exp = parseExpiryMs(tokObj?.expiry ?? tokObj?.expiry_date ?? tokObj?.expires_at ?? parsed?.expiry ?? parsed?.expiry_date);
+        if (exp && (!tokenExpiresAt || exp > tokenExpiresAt)) tokenExpiresAt = exp;
         const idJwt = decodeJwtPayload(tokObj?.id_token || parsed?.id_token || "");
-        if (!email && idJwt?.email) email = String(idJwt.email).trim();
+        if (!email && idJwt?.email) email = cleanAccountText(idJwt.email);
+        if (!planType) planType = cleanAccountText(parsed.tier || parsed.plan || parsed.planName);
       } else if (id === "claude") {
         const oauth = parsed?.claudeAiOauth || parsed;
         if (oauth?.accessToken || oauth?.refreshToken) {
           hasPrimary = true;
           authMethod = "claude.ai";
-          planType = planType || String(oauth.subscriptionType || oauth.rateLimitTier || "").trim();
-          const rt = String(oauth.refreshToken || oauth.accessToken || "").trim();
+          planType = planType || cleanAccountText(oauth.subscriptionType || oauth.rateLimitTier);
+          const rt = cleanAccountText(oauth.refreshToken || oauth.accessToken);
           if (rt && !rtSeed) rtSeed = rt;
-          if (!email && oauth.email) email = String(oauth.email).trim();
+          const exp = parseExpiryMs(oauth.expiresAt ?? oauth.expires_at ?? oauth.expiry);
+          if (exp && (!tokenExpiresAt || exp > tokenExpiresAt)) tokenExpiresAt = exp;
+          if (!email) email = cleanAccountText(oauth.email || oauth.accountEmail);
+        } else if (cleanAccountText(parsed?.apiKey || parsed?.ANTHROPIC_API_KEY)) {
+          hasPrimary = true;
+          authMethod = "apiKey";
+          rtSeed = cleanAccountText(parsed.apiKey || parsed.ANTHROPIC_API_KEY);
         }
       } else if (id === "codex") {
         const tokens = parsed?.tokens || {};
         if (tokens.refresh_token || tokens.access_token || tokens.id_token) {
           hasPrimary = true;
           authMethod = "chatgpt";
-          const rt = String(tokens.refresh_token || tokens.account_id || tokens.access_token || "").trim();
+          const rt = cleanAccountText(tokens.refresh_token || tokens.account_id || tokens.access_token);
           if (rt && !rtSeed) rtSeed = rt;
           const jwt = decodeJwtPayload(tokens.id_token || tokens.access_token || "");
           if (jwt) {
-            email = email || String(jwt.email || jwt["https://api.openai.com/profile"]?.email || "").trim();
+            email = email || cleanAccountText(jwt.email || jwt["https://api.openai.com/profile"]?.email);
             const authClaim = jwt["https://api.openai.com/auth"] || {};
-            planType = planType || String(authClaim.chatgpt_plan_type || "").trim();
+            planType = planType || cleanAccountText(authClaim.chatgpt_plan_type);
+            const exp = parseExpiryMs(jwt.exp);
+            if (exp && (!tokenExpiresAt || exp > tokenExpiresAt)) tokenExpiresAt = exp;
           }
-        } else if (parsed?.OPENAI_API_KEY) {
+        } else if (cleanAccountText(parsed?.OPENAI_API_KEY)) {
           hasPrimary = true;
           authMethod = "apiKey";
-          rtSeed = String(parsed.OPENAI_API_KEY).trim();
+          rtSeed = cleanAccountText(parsed.OPENAI_API_KEY);
         }
       }
     } catch {
       const m = raw.match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/);
-      if (m && !email) email = m[0];
+      if (m && !email) email = cleanAccountText(m[0]);
     }
   }
 
   if (!hasPrimary || Object.keys(files).length === 0) {
-    return {exists: false, agentId: id, credHash: "", rtHash: "", email: "", planType: "", authMethod: "none", mtimeMs: 0, files: {}};
+    return {
+      exists: false,
+      agentId: id,
+      credHash: "",
+      rtHash: "",
+      email: "",
+      accountName: "",
+      tier: null,
+      planType: "",
+      authMode: "none",
+      authMethod: "none",
+      tokenExpiresAt: null,
+      tokenExpired: false,
+      mtimeMs: 0,
+      files: {},
+    };
   }
 
   const canonical = Object.keys(files).sort().map(k => `${k}:${files[k].trim()}`).join("\n---\n");
   const credHash = sha256Hex(canonical);
   const rtHash = rtSeed ? sha256Hex(`${id}:rt:${rtSeed}`) : credHash;
+  const cleanEmail = email.toLowerCase();
+  const cleanPlan = cleanAccountText(planType);
+  const tokenExpired = Boolean(tokenExpiresAt && tokenExpiresAt <= Date.now());
 
   return {
     exists: true,
     agentId: id,
     credHash,
     rtHash,
-    email: email.toLowerCase(),
-    accountName: email.toLowerCase(),
-    tier: planType || null,
-    planType,
-    authMode: authMethod,
-    authMethod,
+    email: cleanEmail,
+    accountName: cleanEmail,
+    tier: cleanPlan || null,
+    planType: cleanPlan,
+    authMode: cleanAccountText(authMethod) || "oauth",
+    authMethod: cleanAccountText(authMethod) || "oauth",
+    tokenExpiresAt,
+    tokenExpired,
     mtimeMs: latestMtimeMs || Date.now(),
     files,
     bundle: {files},
@@ -235,6 +313,7 @@ export class AccountPoolStore {
     this.home = home || process.env.HOME || os.homedir();
     this.dataDir = dataDir || path.join(this.home, ".solbraid", "accounts");
     this.poolPath = path.join(this.dataDir, "pool.json");
+    this.poolBackupPath = path.join(this.dataDir, "pool.json.bak");
     this.vaultDir = path.join(this.dataDir, "vault");
   }
 
@@ -242,11 +321,73 @@ export class AccountPoolStore {
     fs.mkdirSync(this.vaultDir, {recursive: true, mode: 0o700});
   }
 
+  _sanitizeSlot(agentId, key, raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const email = cleanNullableText(src.email)?.toLowerCase() || null;
+    const alias = cleanAccountText(src.alias) || email || key;
+    const tier = cleanNullableText(src.tier);
+    const authMode = cleanAccountText(src.authMode) || "oauth";
+    const note = cleanAccountText(src.note);
+    const priority = Number.isFinite(Number(src.priority)) ? Math.trunc(Number(src.priority)) : 0;
+    const tokenExpiresAt = parseExpiryMs(src.tokenExpiresAt);
+    return {
+      ...src,
+      key,
+      agentId,
+      email,
+      alias,
+      tier,
+      authMode,
+      note,
+      priority,
+      credHash: cleanNullableText(src.credHash),
+      rtHash: cleanNullableText(src.rtHash),
+      disabled: Boolean(src.disabled),
+      needsReauth: Boolean(src.needsReauth),
+      tokenExpiresAt,
+      addedAt: cleanAccountText(src.addedAt) || new Date().toISOString(),
+      lastActiveAt: cleanAccountText(src.lastActiveAt) || cleanAccountText(src.addedAt) || new Date().toISOString(),
+      quota: src.quota && typeof src.quota === "object" ? src.quota : null,
+    };
+  }
+
+  _parseAndNormalizePool(rawText) {
+    const emptyAgent = () => ({activeKey: null, pendingSwitch: null, accounts: {}});
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+        !parsed.agents || typeof parsed.agents !== "object" || Array.isArray(parsed.agents)) {
+      throw new Error("账号索引结构无效");
+    }
+    for (const id of SUPPORTED_POOL_AGENTS) {
+      if (!Object.hasOwn(parsed.agents, id)) {
+        parsed.agents[id] = emptyAgent();
+      }
+      const pool = parsed.agents[id];
+      if (!pool || typeof pool !== "object" || Array.isArray(pool) ||
+          !pool.accounts || typeof pool.accounts !== "object" || Array.isArray(pool.accounts)) {
+        throw new Error(`账号索引结构无效：${id}`);
+      }
+      pool.activeKey = cleanNullableText(pool.activeKey);
+      const cleanedAccounts = {};
+      for (const [k, meta] of Object.entries(pool.accounts)) {
+        const cleanKey = cleanAccountText(k);
+        if (!cleanKey || !meta || typeof meta !== "object") continue;
+        cleanedAccounts[cleanKey] = this._sanitizeSlot(id, cleanKey, meta);
+      }
+      pool.accounts = cleanedAccounts;
+      if (pool.activeKey && !pool.accounts[pool.activeKey]) {
+        pool.activeKey = null;
+      }
+    }
+    parsed.version = 3;
+    return parsed;
+  }
+
   _loadState() {
     this._ensureDirs();
     const emptyAgent = () => ({activeKey: null, pendingSwitch: null, accounts: {}});
     const defaultState = {
-      version: 2,
+      version: 3,
       agents: {
         antigravity: emptyAgent(),
         claude: emptyAgent(),
@@ -254,31 +395,37 @@ export class AccountPoolStore {
       },
     };
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.poolPath, "utf8"));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
-          !parsed.agents || typeof parsed.agents !== "object" || Array.isArray(parsed.agents)) {
-        throw new Error("账号索引结构无效");
-      }
-      for (const id of ["antigravity", "claude", "codex"]) {
-        if (!Object.hasOwn(parsed.agents, id)) {
-          parsed.agents[id] = emptyAgent();
-        }
-        const pool = parsed.agents[id];
-        if (!pool || typeof pool !== "object" || Array.isArray(pool) ||
-            !pool.accounts || typeof pool.accounts !== "object" || Array.isArray(pool.accounts)) {
-          throw new Error(`账号索引结构无效：${id}`);
-        }
-      }
-      return parsed;
+      return this._parseAndNormalizePool(fs.readFileSync(this.poolPath, "utf8"));
     } catch (error) {
-      if (error.code === "ENOENT") return defaultState;
+      if (error.code === "ENOENT") {
+        if (fs.existsSync(this.poolBackupPath)) {
+          try {
+            const recovered = this._parseAndNormalizePool(fs.readFileSync(this.poolBackupPath, "utf8"));
+            this._saveState(recovered);
+            return recovered;
+          } catch {}
+        }
+        return defaultState;
+      }
+      // 主索引损坏时尝试从自动备份恢复，避免丢失已保存的多账号索引
+      if (fs.existsSync(this.poolBackupPath)) {
+        try {
+          const recovered = this._parseAndNormalizePool(fs.readFileSync(this.poolBackupPath, "utf8"));
+          try { fs.copyFileSync(this.poolPath, `${this.poolPath}.corrupt.${Date.now()}`); } catch {}
+          this._saveState(recovered);
+          return recovered;
+        } catch {}
+      }
       throw new Error("无法读取账号索引，已保留原文件；请检查文件权限或从备份恢复 pool.json", {cause: error});
     }
   }
 
   _saveState(state) {
     this._ensureDirs();
-    const tmp = `${this.poolPath}.${process.pid}.tmp`;
+    if (fs.existsSync(this.poolPath)) {
+      try { fs.copyFileSync(this.poolPath, this.poolBackupPath); } catch {}
+    }
+    const tmp = `${this.poolPath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", {mode: 0o600});
     fs.renameSync(tmp, this.poolPath);
   }
@@ -332,10 +479,14 @@ export class AccountPoolStore {
     const pool = state.agents[id];
     if (!pool) return {activeKey: null, live: {exists: false}, accounts: []};
 
+    let pendingRemainingSec = 0;
     if (pool.pendingSwitch?.startedAt) {
       const age = Date.now() - new Date(pool.pendingSwitch.startedAt).getTime();
       if (!Number.isFinite(age) || age > PENDING_SWITCH_TTL_MS) {
         pool.pendingSwitch = null;
+        this._saveState(state);
+      } else {
+        pendingRemainingSec = Math.max(0, Math.ceil((PENDING_SWITCH_TTL_MS - age) / 1000));
       }
     }
 
@@ -370,21 +521,27 @@ export class AccountPoolStore {
           : `${id}-${(live.rtHash || live.credHash).slice(0, 8)}`;
       }
       const existing = pool.accounts[matchedKey] || {};
-      pool.accounts[matchedKey] = {
+      const resolvedTier = cleanNullableText(live.tier) || cleanNullableText(existing.tier);
+      const resolvedEmail = cleanNullableText(live.email)?.toLowerCase() || cleanNullableText(existing.email)?.toLowerCase() || null;
+      const resolvedAlias = cleanAccountText(existing.alias) || cleanAccountText(pool.pendingSwitch?.alias) || resolvedEmail || matchedKey;
+      pool.accounts[matchedKey] = this._sanitizeSlot(id, matchedKey, {
+        ...existing,
         key: matchedKey,
         agentId: id,
-        email: live.email || existing.email || null,
-        alias: existing.alias || live.accountName || live.email || matchedKey,
-        tier: live.tier || existing.tier || null,
-        authMode: live.authMode || existing.authMode || "oauth",
+        email: resolvedEmail,
+        alias: resolvedAlias,
+        tier: resolvedTier,
+        authMode: cleanAccountText(live.authMode) || cleanAccountText(existing.authMode) || "oauth",
         credHash: live.credHash,
         rtHash: live.rtHash || existing.rtHash || null,
+        tokenExpiresAt: live.tokenExpiresAt ?? existing.tokenExpiresAt ?? null,
         disabled: Boolean(existing.disabled),
         needsReauth: false,
         addedAt: existing.addedAt || new Date().toISOString(),
         lastActiveAt: new Date().toISOString(),
         quota: existing.quota || null,
-      };
+      });
+      // 自动将 CLI 在后台刷新的最新 Token 同步回保险库，避免切回旧号时恢复到过期 Token
       this._saveBundle(id, matchedKey, live.bundle);
       this._invalidateDuplicateSlots(pool, matchedKey, {
         rtHash: live.rtHash,
@@ -394,26 +551,53 @@ export class AccountPoolStore {
       pool.activeKey = matchedKey;
       if (pool.pendingSwitch?.targetKey === matchedKey) {
         pool.pendingSwitch = null;
+        pendingRemainingSec = 0;
       }
       this._saveState(state);
     }
 
-    const accounts = Object.values(pool.accounts).map((acc) => ({
-      ...acc,
-      isActive: acc.key === pool.activeKey && live.exists,
-      hasSavedBundle: fs.existsSync(this._bundlePath(id, acc.key)),
-    }));
+    const nowMs = Date.now();
+    const accounts = Object.values(pool.accounts)
+      .map((rawAcc) => {
+        const acc = this._sanitizeSlot(id, rawAcc.key, rawAcc);
+        const isActive = acc.key === pool.activeKey && live.exists;
+        const hasSavedBundle = fs.existsSync(this._bundlePath(id, acc.key));
+        const expMs = isActive && live.tokenExpiresAt ? live.tokenExpiresAt : acc.tokenExpiresAt;
+        const tokenExpired = Boolean(expMs && expMs <= nowMs);
+        const tokenExpiringSoon = Boolean(expMs && !tokenExpired && (expMs - nowMs) <= EXPIRING_SOON_MS);
+        return {
+          ...acc,
+          isActive,
+          hasSavedBundle,
+          tokenExpiresAt: expMs || null,
+          tokenExpired,
+          tokenExpiringSoon,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+        if (a.disabled !== b.disabled) return a.disabled ? 1 : -1;
+        if ((b.priority || 0) !== (a.priority || 0)) return (b.priority || 0) - (a.priority || 0);
+        return String(b.lastActiveAt || "").localeCompare(String(a.lastActiveAt || ""));
+      });
+
+    const hasLastBackup = fs.existsSync(this._bundlePath(id, "__last_backup__"));
     return {
       agentId: id,
       activeKey: pool.activeKey,
-      pendingSwitch: pool.pendingSwitch,
+      pendingSwitch: pool.pendingSwitch
+        ? {...pool.pendingSwitch, remainingSec: pendingRemainingSec}
+        : null,
+      hasLastBackup,
       live: {
         exists: live.exists,
-        email: live.email,
-        accountName: live.accountName,
-        tier: live.tier,
-        authMode: live.authMode,
-        credHash: live.credHash,
+        email: cleanAccountText(live.email),
+        accountName: cleanAccountText(live.accountName),
+        tier: cleanNullableText(live.tier),
+        authMode: cleanAccountText(live.authMode) || "none",
+        credHash: cleanAccountText(live.credHash),
+        tokenExpiresAt: live.tokenExpiresAt || null,
+        tokenExpired: Boolean(live.tokenExpired),
       },
       accounts,
     };
@@ -442,8 +626,8 @@ export class AccountPoolStore {
     pool.pendingSwitch = {
       action: "add",
       targetKey,
-      alias: alias ? String(alias).trim() : null,
-      expectedEmail: expectedEmail ? String(expectedEmail).trim().toLowerCase() : null,
+      alias: cleanNullableText(alias),
+      expectedEmail: cleanNullableText(expectedEmail)?.toLowerCase() || null,
       previousActiveKey: pool.activeKey || null,
       previousCredHash: liveBefore.credHash || null,
       startedAt: new Date().toISOString(),
@@ -455,7 +639,7 @@ export class AccountPoolStore {
     return this.reconcileAgent(id);
   }
 
-  completeAdd(agentId, {alias} = {}) {
+  completeAdd(agentId, {alias, note} = {}) {
     const id = String(agentId || "").trim().toLowerCase();
     const state = this._loadState();
     const pool = state.agents[id];
@@ -476,23 +660,27 @@ export class AccountPoolStore {
         pool: this.reconcileAgent(id),
       };
     }
-    const slotKey = (live.email || pending?.expectedEmail || `${id}-${(live.rtHash || live.credHash).slice(0, 8)}`).toLowerCase();
+    const slotKey = (cleanAccountText(live.email) || cleanAccountText(pending?.expectedEmail) || `${id}-${(live.rtHash || live.credHash).slice(0, 8)}`).toLowerCase();
     const existing = pool.accounts[slotKey] || {};
-    pool.accounts[slotKey] = {
+    const resolvedEmail = cleanNullableText(live.email)?.toLowerCase() || cleanNullableText(existing.email)?.toLowerCase() || cleanNullableText(pending?.expectedEmail)?.toLowerCase() || null;
+    pool.accounts[slotKey] = this._sanitizeSlot(id, slotKey, {
+      ...existing,
       key: slotKey,
       agentId: id,
-      email: live.email || existing.email || pending?.expectedEmail || null,
-      alias: alias || pending?.alias || existing.alias || live.accountName || live.email || slotKey,
-      tier: live.tier || existing.tier || null,
-      authMode: live.authMode || existing.authMode || "oauth",
+      email: resolvedEmail,
+      alias: cleanAccountText(alias) || cleanAccountText(pending?.alias) || cleanAccountText(existing.alias) || resolvedEmail || slotKey,
+      note: note !== undefined ? cleanAccountText(note) : cleanAccountText(existing.note),
+      tier: cleanNullableText(live.tier) || cleanNullableText(existing.tier),
+      authMode: cleanAccountText(live.authMode) || cleanAccountText(existing.authMode) || "oauth",
       credHash: live.credHash,
       rtHash: live.rtHash || existing.rtHash || null,
+      tokenExpiresAt: live.tokenExpiresAt ?? existing.tokenExpiresAt ?? null,
       disabled: false,
       needsReauth: false,
       addedAt: existing.addedAt || new Date().toISOString(),
       lastActiveAt: new Date().toISOString(),
       quota: existing.quota || null,
-    };
+    });
     this._saveBundle(id, slotKey, live.bundle);
     this._invalidateDuplicateSlots(pool, slotKey, {
       rtHash: live.rtHash,
@@ -503,6 +691,18 @@ export class AccountPoolStore {
     pool.pendingSwitch = null;
     this._saveState(state);
     return {ok: true, key: slotKey, pool: this.reconcileAgent(id)};
+  }
+
+  /** 显式保存/快照当前实时登录凭据（支持更新别名与备注，同时强制落盘保险库与备份）。 */
+  saveCurrentSnapshot(agentId, {alias, note} = {}) {
+    const id = String(agentId || "").trim().toLowerCase();
+    const res = this.completeAdd(id, {alias, note});
+    if (!res.ok) return res;
+    const live = inspectLiveAgentCredential(id, this.home);
+    if (live.exists && live.bundle) {
+      this._saveBundle(id, "__last_backup__", live.bundle);
+    }
+    return {...res, saved: true};
   }
 
   rollbackAdd(agentId) {
@@ -522,6 +722,23 @@ export class AccountPoolStore {
     pool.pendingSwitch = null;
     this._saveState(state);
     return {ok: restored, pool: this.reconcileAgent(id)};
+  }
+
+  /** 从最近一次自动备份（__last_backup__）恢复凭据，即使 pendingSwitch 已过期也可一键救回。 */
+  restoreLastBackup(agentId) {
+    const id = String(agentId || "").trim().toLowerCase();
+    const backup = this._readBundle(id, "__last_backup__");
+    if (!backup) {
+      throw new Error("未找到可恢复的凭据备份");
+    }
+    const ok = restoreAgentCredentialBundle(id, backup, this.home);
+    if (!ok) throw new Error("恢复备份凭据失败");
+    const state = this._loadState();
+    if (state.agents[id]) {
+      state.agents[id].pendingSwitch = null;
+      this._saveState(state);
+    }
+    return {ok: true, pool: this.reconcileAgent(id)};
   }
 
   switchAccount(agentId, targetKey) {
@@ -555,25 +772,258 @@ export class AccountPoolStore {
       if (backup) restoreAgentCredentialBundle(id, backup, this.home);
       throw new Error(`防串号校验失败：目标账号 ${target.email} 与恢复后凭据 ${liveAfter.email} 不一致，已自动回滚`);
     }
+    const nowIso = new Date().toISOString();
     pool.activeKey = key;
     pool.pendingSwitch = null;
-    target.lastActiveAt = new Date().toISOString();
+    target.lastActiveAt = nowIso;
+    target.lastSwitchAt = nowIso;
     target.credHash = liveAfter.credHash || target.credHash;
     target.rtHash = liveAfter.rtHash || target.rtHash;
+    target.tokenExpiresAt = liveAfter.tokenExpiresAt ?? target.tokenExpiresAt ?? null;
     this._saveState(state);
     return {ok: true, activeKey: key, pool: this.reconcileAgent(id)};
   }
 
-  updateAccount(agentId, key, {alias, disabled} = {}) {
+  /** 智能轮换至池内下一个启用、有效且拥有保险库凭据的账号槽位。 */
+  switchToNextAvailable(agentId, {excludeKey = null} = {}) {
+    const id = String(agentId || "").trim().toLowerCase();
+    const reconciled = this.reconcileAgent(id);
+    const skip = cleanAccountText(excludeKey) || cleanAccountText(reconciled.activeKey);
+    const candidates = reconciled.accounts.filter(acc =>
+      acc.key !== skip && !acc.disabled && !acc.needsReauth && acc.hasSavedBundle,
+    );
+    if (!candidates.length) {
+      throw new Error("没有可轮换的其他可用账号，请先新增或启用其他账号");
+    }
+    // 优先选择 5 小时配额消耗更低的账号，其次按优先级与最近未使用排序
+    candidates.sort((a, b) => {
+      const aPct = typeof a.quota?.fiveHourUsedPercent === "number" ? a.quota.fiveHourUsedPercent : -1;
+      const bPct = typeof b.quota?.fiveHourUsedPercent === "number" ? b.quota.fiveHourUsedPercent : -1;
+      if (aPct >= 0 && bPct >= 0 && aPct !== bPct) return aPct - bPct;
+      if ((b.priority || 0) !== (a.priority || 0)) return (b.priority || 0) - (a.priority || 0);
+      return String(a.lastActiveAt || "").localeCompare(String(b.lastActiveAt || ""));
+    });
+    return this.switchAccount(id, candidates[0].key);
+  }
+
+  updateAccount(agentId, key, {alias, note, disabled, priority} = {}) {
     const id = String(agentId || "").trim().toLowerCase();
     const state = this._loadState();
     const pool = state.agents[id];
     const acc = pool?.accounts?.[key];
     if (!acc) throw new Error(`账号不存在: ${key}`);
-    if (alias !== undefined) acc.alias = String(alias).trim() || acc.email || key;
+    if (alias !== undefined) acc.alias = cleanAccountText(alias) || cleanAccountText(acc.email) || key;
+    if (note !== undefined) acc.note = cleanAccountText(note);
     if (disabled !== undefined) acc.disabled = Boolean(disabled);
+    if (priority !== undefined && Number.isFinite(Number(priority))) acc.priority = Math.trunc(Number(priority));
+    pool.accounts[key] = this._sanitizeSlot(id, key, acc);
     this._saveState(state);
     return this.reconcileAgent(id);
+  }
+
+  /** 导出完整账号池备份（含全部元数据与保险库凭据包），便于跨设备迁移或重装恢复。 */
+  exportPoolBackup(agentId = null) {
+    const targets = agentId ? [String(agentId).trim().toLowerCase()] : [...SUPPORTED_POOL_AGENTS];
+    for (const ag of targets) {
+      if (!SUPPORTED_POOL_AGENTS.includes(ag)) throw new Error(`不支持的账号池 Agent：${ag}`);
+      this.reconcileAgent(ag);
+    }
+    const state = this._loadState();
+    const agentsOut = {};
+    let totalSlots = 0;
+    for (const ag of targets) {
+      const pool = state.agents[ag] || {activeKey: null, accounts: {}};
+      const slots = [];
+      for (const [k, rawAcc] of Object.entries(pool.accounts || {})) {
+        const bundle = this._readBundle(ag, k);
+        if (!bundle) continue;
+        const acc = this._sanitizeSlot(ag, k, rawAcc);
+        slots.push({
+          key: acc.key,
+          email: acc.email,
+          alias: acc.alias,
+          note: acc.note,
+          tier: acc.tier,
+          authMode: acc.authMode,
+          priority: acc.priority,
+          disabled: acc.disabled,
+          addedAt: acc.addedAt,
+          lastActiveAt: acc.lastActiveAt,
+          bundle,
+        });
+        totalSlots++;
+      }
+      agentsOut[ag] = {activeKey: pool.activeKey || null, slots};
+    }
+    return {
+      schema: "solbraid.accounts.backup.v1",
+      exportedAt: new Date().toISOString(),
+      totalSlots,
+      agents: agentsOut,
+    };
+  }
+
+  /**
+   * 导入账号凭据：
+   * 1. 支持完整 `solbraid.accounts.backup.v1` 多账号池备份恢复；
+   * 2. 支持直接粘贴单个 Agent 原始凭据 JSON（Antigravity oauth token / Claude .credentials.json / Codex auth.json）或 OpenAI/Anthropic API Key 一键入池！
+   */
+  importPoolBackup(rawInput, {agentId = null, alias = "", note = "", overwrite = true, activate = false} = {}) {
+    const rawStr = typeof rawInput === "string" ? rawInput.trim() : "";
+    let parsed = rawInput && typeof rawInput === "object" ? rawInput : null;
+    if (!parsed && rawStr) {
+      try {
+        parsed = JSON.parse(rawStr);
+      } catch {
+        // 允许 Codex 直接导入纯文本 OpenAI API Key
+        const targetAg = cleanAccountText(agentId).toLowerCase();
+        if (targetAg === "codex" && /^sk-[A-Za-z0-9._-]{12,}$/.test(rawStr)) {
+          parsed = {OPENAI_API_KEY: rawStr};
+        } else {
+          throw new Error("凭据内容不是有效的 JSON 格式");
+        }
+      }
+    }
+    if (!parsed || typeof parsed !== "object") throw new Error("无效的凭据备份内容");
+
+    const state = this._loadState();
+    let imported = 0;
+    let lastImportedAgent = null;
+    let lastImportedKey = null;
+
+    if (parsed.schema === "solbraid.accounts.backup.v1" && parsed.agents && typeof parsed.agents === "object") {
+      const targetFilter = cleanAccountText(agentId).toLowerCase();
+      for (const [ag, agData] of Object.entries(parsed.agents)) {
+        if (!SUPPORTED_POOL_AGENTS.includes(ag)) continue;
+        if (targetFilter && ag !== targetFilter) continue;
+        const pool = state.agents[ag];
+        const slots = Array.isArray(agData?.slots) ? agData.slots : [];
+        for (const item of slots) {
+          const slotKey = cleanAccountText(item?.key || item?.email).toLowerCase();
+          const bundleFiles = item?.bundle?.files && typeof item.bundle.files === "object" ? item.bundle.files : null;
+          if (!slotKey || !bundleFiles || Object.keys(bundleFiles).length === 0) continue;
+          if (!overwrite && pool.accounts[slotKey]) continue;
+          const existing = pool.accounts[slotKey] || {};
+          const canonical = Object.keys(bundleFiles).sort().map(k => `${k}:${String(bundleFiles[k]).trim()}`).join("\n---\n");
+          const credHash = sha256Hex(canonical);
+          pool.accounts[slotKey] = this._sanitizeSlot(ag, slotKey, {
+            ...existing,
+            key: slotKey,
+            agentId: ag,
+            email: cleanNullableText(item.email)?.toLowerCase() || cleanNullableText(existing.email)?.toLowerCase() || null,
+            alias: cleanAccountText(item.alias) || cleanAccountText(existing.alias) || slotKey,
+            note: cleanAccountText(item.note) || cleanAccountText(existing.note),
+            tier: cleanNullableText(item.tier) || cleanNullableText(existing.tier),
+            authMode: cleanAccountText(item.authMode) || "oauth",
+            priority: Number.isFinite(Number(item.priority)) ? Math.trunc(Number(item.priority)) : (existing.priority || 0),
+            disabled: Boolean(item.disabled),
+            needsReauth: false,
+            credHash,
+            addedAt: cleanAccountText(item.addedAt) || existing.addedAt || new Date().toISOString(),
+            lastActiveAt: cleanAccountText(item.lastActiveAt) || new Date().toISOString(),
+          });
+          this._saveBundle(ag, slotKey, {files: bundleFiles});
+          imported++;
+          lastImportedAgent = ag;
+          lastImportedKey = slotKey;
+        }
+      }
+      if (imported === 0) throw new Error("备份中未包含可导入的有效凭据槽位");
+      this._saveState(state);
+      const pools = {};
+      for (const ag of SUPPORTED_POOL_AGENTS) pools[ag] = this.reconcileAgent(ag);
+      return {ok: true, imported, pools};
+    }
+
+    // 单个原始凭据 JSON 直接导入为独立账号槽位
+    const targetAg = cleanAccountText(agentId).toLowerCase();
+    if (!SUPPORTED_POOL_AGENTS.includes(targetAg)) {
+      throw new Error("导入单个原始凭据时请指定目标 Agent（antigravity / claude / codex）");
+    }
+    let fileKey = "";
+    let email = "";
+    let tier = null;
+    let authMode = "oauth";
+    let rtSeed = "";
+    let tokenExpiresAt = null;
+    const rawJson = JSON.stringify(parsed, null, 2) + "\n";
+
+    if (targetAg === "antigravity") {
+      const tokObj = parsed.token && typeof parsed.token === "object"
+        ? parsed.token
+        : (typeof parsed.token === "string" && parsed.token.trim().startsWith("{") ? (() => { try { return JSON.parse(parsed.token); } catch { return parsed; } })() : parsed);
+      const rt = cleanAccountText(tokObj?.refresh_token || parsed?.refresh_token || tokObj?.access_token || parsed?.access_token);
+      if (!rt) throw new Error("未在 Antigravity 凭据 JSON 中找到有效的 refresh_token 或 access_token");
+      fileKey = parsed.auth_method || parsed.token ? "agy_cli_oauth" : "agy_oauth_creds";
+      authMode = cleanAccountText(parsed.auth_method || parsed.authMethod) || "oauth-personal";
+      const idJwt = decodeJwtPayload(tokObj?.id_token || parsed?.id_token || "");
+      email = cleanAccountText(parsed.id_token_email || parsed.email || parsed.account_email || idJwt?.email).toLowerCase();
+      tier = cleanNullableText(parsed.tier || parsed.planName);
+      rtSeed = rt;
+      tokenExpiresAt = parseExpiryMs(tokObj?.expiry ?? tokObj?.expiry_date ?? parsed?.expiry);
+    } else if (targetAg === "claude") {
+      const oauth = parsed.claudeAiOauth || parsed;
+      const tok = cleanAccountText(oauth?.refreshToken || oauth?.accessToken);
+      if (!tok) throw new Error("未在 Claude 凭据 JSON 中找到有效的 accessToken 或 refreshToken");
+      fileKey = "claude_credentials";
+      authMode = "claude.ai";
+      email = cleanAccountText(oauth.email || parsed.email).toLowerCase();
+      tier = cleanNullableText(oauth.subscriptionType || oauth.rateLimitTier);
+      rtSeed = tok;
+      tokenExpiresAt = parseExpiryMs(oauth.expiresAt ?? oauth.expires_at);
+    } else if (targetAg === "codex") {
+      const tokens = parsed.tokens || {};
+      if (tokens.refresh_token || tokens.access_token || tokens.id_token) {
+        fileKey = "codex_auth";
+        authMode = "chatgpt";
+        rtSeed = cleanAccountText(tokens.refresh_token || tokens.account_id || tokens.access_token);
+        const jwt = decodeJwtPayload(tokens.id_token || tokens.access_token || "");
+        if (jwt) {
+          email = cleanAccountText(jwt.email || jwt["https://api.openai.com/profile"]?.email).toLowerCase();
+          tier = cleanNullableText(jwt["https://api.openai.com/auth"]?.chatgpt_plan_type);
+          tokenExpiresAt = parseExpiryMs(jwt.exp);
+        }
+      } else if (cleanAccountText(parsed.OPENAI_API_KEY)) {
+        fileKey = "codex_auth";
+        authMode = "apiKey";
+        rtSeed = cleanAccountText(parsed.OPENAI_API_KEY);
+      } else {
+        throw new Error("未在 Codex 凭据中找到有效的 tokens 或 OPENAI_API_KEY");
+      }
+    }
+
+    const bundle = {files: {[fileKey]: rawJson}};
+    const credHash = sha256Hex(`${fileKey}:${rawJson.trim()}`);
+    const rtHash = rtSeed ? sha256Hex(`${targetAg}:rt:${rtSeed}`) : credHash;
+    const slotKey = (email || `${targetAg}-${rtHash.slice(0, 8)}`).toLowerCase();
+    const pool = state.agents[targetAg];
+    const existing = pool.accounts[slotKey] || {};
+    pool.accounts[slotKey] = this._sanitizeSlot(targetAg, slotKey, {
+      ...existing,
+      key: slotKey,
+      agentId: targetAg,
+      email: email || cleanNullableText(existing.email),
+      alias: cleanAccountText(alias) || cleanAccountText(existing.alias) || email || slotKey,
+      note: cleanAccountText(note) || cleanAccountText(existing.note),
+      tier: tier || cleanNullableText(existing.tier),
+      authMode,
+      credHash,
+      rtHash,
+      tokenExpiresAt,
+      disabled: false,
+      needsReauth: false,
+      addedAt: existing.addedAt || new Date().toISOString(),
+      lastActiveAt: new Date().toISOString(),
+    });
+    this._saveBundle(targetAg, slotKey, bundle);
+    this._saveState(state);
+    imported = 1;
+    lastImportedAgent = targetAg;
+    lastImportedKey = slotKey;
+    if (activate) {
+      return {...this.switchAccount(targetAg, slotKey), imported: 1};
+    }
+    return {ok: true, imported, key: lastImportedKey, agentId: lastImportedAgent, pool: this.reconcileAgent(targetAg)};
   }
 
   removeAccount(agentId, key) {
@@ -776,16 +1226,46 @@ export function parseAntigravityUsageJson(raw) {
   const fiveSum = summarize(fiveHourBuckets.length ? fiveHourBuckets : windows);
   const weekSum = summarize(weeklyBuckets);
 
+  const rawPlan = parsed?.command?.data?.plan_status || parsed?.command?.data?.planStatus || parsed?.planStatus || parsed?.plan_status || parsed?.credits || parsed?.command?.data?.credits || null;
+  const pickCredit = (obj, ...keys) => {
+    if (!obj || typeof obj !== "object") return null;
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === "number" && Number.isFinite(v)) return v;
+      if (typeof v === "string" && v.trim() && Number.isFinite(Number(v))) return Number(v);
+    }
+    return null;
+  };
+  const promptCredits = pickCredit(rawPlan, "available_prompt_credits", "availablePromptCredits", "prompt_credits", "promptCredits");
+  const flowCredits = pickCredit(rawPlan, "available_flow_credits", "availableFlowCredits", "flow_credits", "flowCredits");
+  const flexCredits = pickCredit(rawPlan, "available_flex_credits", "availableFlexCredits", "flex_credits", "flexCredits");
+  const usedPromptCredits = pickCredit(rawPlan, "used_prompt_credits", "usedPromptCredits");
+  const usedFlowCredits = pickCredit(rawPlan, "used_flow_credits", "usedFlowCredits");
+  const usedFlexCredits = pickCredit(rawPlan, "used_flex_credits", "usedFlexCredits");
+  const topUpStatus = typeof (rawPlan?.top_up_status ?? rawPlan?.topUpStatus) === "string"
+    ? String(rawPlan.top_up_status ?? rawPlan.topUpStatus).trim() || null
+    : null;
+  const hasG1Credits = promptCredits !== null || flowCredits !== null || flexCredits !== null;
+
   return {
     source: "agy-cli-live",
     updatedAt: new Date().toISOString(),
-    tier: parsed.tier || parsed.planName || null,
+    tier: parsed.tier || parsed.planName || parsed?.command?.data?.tier || null,
     description: typeof parsed?.command?.data?.description === "string" ? parsed.command.data.description : null,
     fiveHourUsedPercent: fiveSum.usedPercent,
     fiveHourResetAt: fiveSum.resetAt,
     weeklyUsedPercent: weekSum.usedPercent,
     weeklyResetAt: weekSum.resetAt,
     windows,
+    g1Credits: hasG1Credits ? {
+      availablePromptCredits: promptCredits,
+      availableFlowCredits: flowCredits,
+      availableFlexCredits: flexCredits,
+      usedPromptCredits,
+      usedFlowCredits,
+      usedFlexCredits,
+      topUpStatus,
+    } : null,
   };
 }
 
@@ -833,8 +1313,8 @@ export function normalizeRateLimitWindow(raw, source = "live") {
     source,
     updatedAt: new Date().toISOString(),
     fiveHourUsedPercent: toPct(primary),
-    fiveHourResetAt: primary?.resets_at || primary?.resetAt || primary?.reset_time || null,
+    fiveHourResetAt: primary?.resetsAt ?? primary?.resets_at ?? primary?.resetAt ?? primary?.reset_time ?? null,
     weeklyUsedPercent: toPct(secondary),
-    weeklyResetAt: secondary?.resets_at || secondary?.resetAt || secondary?.reset_time || null,
+    weeklyResetAt: secondary?.resetsAt ?? secondary?.resets_at ?? secondary?.resetAt ?? secondary?.reset_time ?? null,
   };
 }

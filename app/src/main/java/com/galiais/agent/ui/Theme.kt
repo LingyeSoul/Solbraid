@@ -100,6 +100,10 @@ data class GaliaisColors(
     val artifact: Color = Color(0xFF4F46E5),
     val artifactTint: Color = Color(0xFFEEF2FF),
     val chartSeries: List<Color> = LightChartSeries,
+    val link: Color = Color(0xFF0F8A68),
+    val inlineCodeBg: Color = Color(0xFFEFECE4),
+    val inlineCodeFg: Color = Color(0xFF181715),
+    val inlineCodeBorder: Color = Color(0xFFE3DFD6),
 )
 
 /** 暗底多媒体/相机/终端浮层专用语义令牌，避免业务文件散落硬编码色值。 */
@@ -164,6 +168,8 @@ data class GaliaisDesign(
     val codeFontScale: Float,
     val codeLineNumbers: Boolean,
     val code: CodePalette,
+    val inlineCodeStyle: String = "tinted_pill",
+    val linkStyle: String = "underline",
 ) {
     /** 把设计稿圆角映射到当前设计语言与圆角强度；≥100dp 表示胶囊。 */
     fun radius(base: Dp): Dp {
@@ -340,6 +346,8 @@ fun designOf(config: ThemeConfig, dark: Boolean): GaliaisDesign = GaliaisDesign(
     codeFontScale = config.codeFontScale,
     codeLineNumbers = config.codeLineNumbers,
     code = CodePalettes.resolve(config.codeTheme, config.isMaterial, dark),
+    inlineCodeStyle = config.inlineCodeStyle,
+    linkStyle = config.linkStyle,
 )
 
 /** 双设计语言共用的状态与引擎色（与背景解耦，保证在任意主题下语义一致）。 */
@@ -417,6 +425,73 @@ internal fun readableOn(bg: Color): Color {
     return if (lum > 0.30) Color(0xFF111114) else Color.White
 }
 
+/** 解析行内代码胶囊与超链接的用户自定义配色（含自动 OKLCH 对比度保护，浅/深色下始终清晰不刺眼）。 */
+internal data class InlineTextTokens(
+    val link: Color,
+    val codeBg: Color,
+    val codeFg: Color,
+    val codeBorder: Color,
+)
+
+internal fun resolveInlineTextTokens(
+    config: ThemeConfig,
+    dark: Boolean,
+    canvas: Color,
+    surface: Color,
+    surfaceSubtle: Color,
+    surfaceElevated: Color,
+    border: Color,
+    ink: Color,
+    defaultLink: Color,
+): InlineTextTokens {
+    val textBg = if (dark) surface else canvas
+    val resolvedLink = if (config.linkColor == 0L) {
+        ColorEngine.ensureTextContrast(defaultLink, textBg, minRatio = 4.5, preferDarker = !dark)
+    } else {
+        val raw = Color(config.linkColor.toInt())
+        val lch = ColorEngine.toOklch(config.linkColor)
+        val lum = ColorEngine.relativeLuminance(raw)
+        val calibrated = if (dark) {
+            if (lum >= 0.22) raw else ColorEngine.tone(lch.h, lch.c.coerceAtMost(0.20), 74.0)
+        } else {
+            if (lum <= 0.34) raw else ColorEngine.tone(lch.h, lch.c, 44.0)
+        }
+        ColorEngine.ensureTextContrast(calibrated, textBg, minRatio = 4.5, preferDarker = !dark)
+    }
+    if (config.inlineCodeColor == 0L) {
+        // 默认中性柔和质感：浅色略微通透偏纸底，深色轻抬层级，避免大块生硬灰块
+        val neutralBg = if (dark) {
+            lerp(surface, surfaceElevated, 0.72f)
+        } else {
+            lerp(canvas, surfaceSubtle, 0.78f)
+        }
+        val neutralBorder = border.copy(alpha = if (dark) 0.72f else 0.85f)
+        return InlineTextTokens(
+            link = resolvedLink,
+            codeBg = neutralBg,
+            codeFg = ink,
+            codeBorder = neutralBorder,
+        )
+    }
+    val rawCode = Color(config.inlineCodeColor.toInt())
+    val lch = ColorEngine.toOklch(config.inlineCodeColor)
+    val lum = ColorEngine.relativeLuminance(rawCode)
+    val calibratedFg = if (dark) {
+        if (lum >= 0.22) rawCode else ColorEngine.tone(lch.h, lch.c.coerceAtMost(0.19), 75.0)
+    } else {
+        if (lum <= 0.32) rawCode else ColorEngine.tone(lch.h, lch.c, 42.0)
+    }
+    val tintBg = lerp(textBg, calibratedFg, if (dark) 0.16f else 0.10f)
+    val fg = ColorEngine.ensureTextContrast(calibratedFg, tintBg, minRatio = 4.6, preferDarker = !dark)
+    val tintBorder = calibratedFg.copy(alpha = if (dark) 0.34f else 0.24f)
+    return InlineTextTokens(
+        link = resolvedLink,
+        codeBg = tintBg,
+        codeFg = fg,
+        codeBorder = tintBorder,
+    )
+}
+
 /** GALIAIS 编辑风：中性纸张/深色基调 + 可选强调色（默认墨色）。 */
 fun galiaisColors(config: ThemeConfig, dark: Boolean): GaliaisColors {
     val n = neutrals(config, dark)
@@ -452,6 +527,18 @@ fun galiaisColors(config: ThemeConfig, dark: Boolean): GaliaisColors {
     val accentBubble = config.bubbleStyle == "accent"
     val filledBg = lerp(n.surface, n.subtle, if (dark) 0.52f else 0.55f)
     val elevatedBg = if (dark) lerp(n.surface, n.subtle, 0.55f) else n.surface
+    val defaultLink = if (config.accent != 0L) accent else f.codex
+    val inlineTokens = resolveInlineTextTokens(
+        config = config,
+        dark = dark,
+        canvas = n.canvas,
+        surface = n.surface,
+        surfaceSubtle = n.subtle,
+        surfaceElevated = elevatedBg,
+        border = n.border,
+        ink = n.ink,
+        defaultLink = defaultLink,
+    )
     return GaliaisColors(
         dark = dark,
         canvas = n.canvas, surface = n.surface, surfaceSubtle = n.subtle,
@@ -478,6 +565,10 @@ fun galiaisColors(config: ThemeConfig, dark: Boolean): GaliaisColors {
         artifact = if (dark) Color(0xFF818CF8) else Color(0xFF4F46E5),
         artifactTint = if (dark) Color(0xFF1E2242) else Color(0xFFEEF2FF),
         chartSeries = if (dark) DarkChartSeries else LightChartSeries,
+        link = inlineTokens.link,
+        inlineCodeBg = inlineTokens.codeBg,
+        inlineCodeFg = inlineTokens.codeFg,
+        inlineCodeBorder = inlineTokens.codeBorder,
     )
 }
 
@@ -492,13 +583,25 @@ fun materialColors(scheme: ColorScheme, config: ThemeConfig, dark: Boolean): Gal
     ) { ink, background ->
         ColorEngine.ensureTextContrast(ink, background, 3.2, preferDarker = !dark)
     }
+    val elevatedBg = if (dark) scheme.surfaceContainerHigh else scheme.surfaceContainerLow
+    val inlineTokens = resolveInlineTextTokens(
+        config = config,
+        dark = dark,
+        canvas = scheme.surface,
+        surface = scheme.surfaceContainerLow,
+        surfaceSubtle = scheme.surfaceContainerHighest,
+        surfaceElevated = elevatedBg,
+        border = scheme.outlineVariant,
+        ink = scheme.onSurface,
+        defaultLink = scheme.primary,
+    )
     return GaliaisColors(
         dark = dark,
         canvas = scheme.surface,
         surface = scheme.surfaceContainerLow,
         surfaceSubtle = scheme.surfaceContainerHighest,
         surfaceFilled = scheme.surfaceContainer,
-        surfaceElevated = if (dark) scheme.surfaceContainerHigh else scheme.surfaceContainerLow,
+        surfaceElevated = elevatedBg,
         border = scheme.outlineVariant,
         borderStrong = scheme.outline,
         ink = scheme.onSurface,
@@ -526,6 +629,10 @@ fun materialColors(scheme: ColorScheme, config: ThemeConfig, dark: Boolean): Gal
         artifact = scheme.tertiary,
         artifactTint = scheme.tertiaryContainer,
         chartSeries = if (dark) DarkChartSeries else LightChartSeries,
+        link = inlineTokens.link,
+        inlineCodeBg = inlineTokens.codeBg,
+        inlineCodeFg = inlineTokens.codeFg,
+        inlineCodeBorder = inlineTokens.codeBorder,
     )
 }
 

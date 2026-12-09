@@ -26,6 +26,8 @@ data class TerminalSession(
     val sequence: Long,
     val exitCode: Int?,
     val error: String?,
+    val linuxEnvId: String = DEFAULT_LINUX_ENV_ID,
+    val linuxEnvLabel: String = "",
 ) {
     val running: Boolean get() = status == "running"
     companion object {
@@ -36,6 +38,8 @@ data class TerminalSession(
             cols = value.getInt("cols"), rows = value.getInt("rows"), status = value.getString("status"),
             sequence = value.optLong("sequence"), exitCode = value.optInt("exitCode").takeUnless { value.isNull("exitCode") },
             error = value.str("error"),
+            linuxEnvId = value.optString("linuxEnvId", DEFAULT_LINUX_ENV_ID).ifBlank { DEFAULT_LINUX_ENV_ID },
+            linuxEnvLabel = value.optString("linuxEnvLabel", ""),
         )
     }
 }
@@ -79,13 +83,26 @@ class TerminalRepository(
         sessionsFlow.value = response.arr("sessions").objects().map(TerminalSession::fromJson)
     }
 
-    suspend fun open(cwd: String, host: SshHostConfig? = null, cols: Int = 80, rows: Int = 24): String = scope.async {
+    suspend fun open(
+        cwd: String,
+        host: SshHostConfig? = null,
+        cols: Int = 80,
+        rows: Int = 24,
+        linuxEnvId: String = DEFAULT_LINUX_ENV_ID,
+        linuxEnvLabel: String = "",
+        linuxBridgePort: Int = 0,
+        linuxBridgeToken: String = "",
+    ): String = scope.async {
         prepare(host != null)
         val safeCols = cols.coerceIn(20, 500)
         val safeRows = rows.coerceIn(6, 300)
         val response = runtime.hubRequest("pty/open", jsonOf(
             "cwd" to cwd, "cols" to safeCols, "rows" to safeRows,
             "sshHostId" to host?.id, "sshAlias" to host?.alias, "remoteCwd" to host?.defaultPath,
+            "linuxEnvId" to linuxEnvId,
+            "linuxEnvLabel" to linuxEnvLabel,
+            "linuxBridgePort" to linuxBridgePort,
+            "linuxBridgeToken" to linuxBridgeToken,
         ), timeoutMs = 25_000)
         val session = TerminalSession.fromJson(response.getJSONObject("session"))
         sessionsFlow.value = sessionsFlow.value.filterNot { it.id == session.id } + session

@@ -40,9 +40,12 @@ data class SettingsState(
     val webSearchApi: String = "none",
     val webSearchUrl: String = "",
     val hasWebSearchKey: Boolean = false,
-    val claudeThinkingDisplay: String = "summarized",
+    val claudeThinkingDisplay: String = "auto",
     val claudePromptCacheTtl: String? = null,
     val claudeCommitAttribution: Boolean = true,
+    val claudeFallbackModel: String? = null,
+    val claudeMaxBudgetUsd: Double? = null,
+    val claudePrecomputeCompaction: Boolean = false,
     val claudeBaseUrl: String? = null,
     val hasClaudeKey: Boolean = false,
     val hasClaudeOauthToken: Boolean = false,
@@ -78,6 +81,8 @@ data class SettingsState(
     val delegationDefaultModel: String? = null,
     /** 默认子代理推理强度：null 表示继承父会话推理强度。 */
     val delegationDefaultEffort: String? = null,
+    /** 默认子代理速度档位（Codex）：null 表示继承父会话速度档位。 */
+    val delegationDefaultServiceTier: String? = null,
     /** 对话交互体验与常规编辑器/渲染设置。 */
     val autoScroll: Boolean = true,
     /** Claude 式「提问置顶 + 动态底部留白」流式阅读：发消息后提问平滑置顶，回复向下生长零追字。 */
@@ -88,6 +93,8 @@ data class SettingsState(
     val approvalSoundEnabled: Boolean = true,
     /** 流式输出逐字揭示时叠加极轻线性马达刻度反馈（对标 ChatGPT 触觉开关，默认关闭）。 */
     val streamingHaptics: Boolean = false,
+    /** 应用内轻量开发性能/电量角标 HUD（默认关闭，仅在应用前台显示，不申请系统悬浮窗权限）。 */
+    val debugHudEnabled: Boolean = false,
     val expandThinking: Boolean = false,
     val showTokenUsage: Boolean = true,
     val enterToSend: Boolean = false,
@@ -150,10 +157,26 @@ data class SettingsState(
     val mobileUse: MobileUseConfig = MobileUseConfig(),
     /** 灵动岛 / Android 16 实时更新 / 厂商实况通知与悬浮降级配置。 */
     val dynamicIsland: DynamicIslandConfig = DynamicIslandConfig(),
+    /** 基于默认三 Agent 派生的独立隔离克隆分身列表（绝不污染基础三 Agent）。 */
+    val agentProfiles: List<AgentProfile> = emptyList(),
+    /** 多 Linux 发行版环境列表（包含默认主环境与用户创建/导入的所有发行版环境）。 */
+    val linuxEnvs: List<LinuxEnvConfig> = listOf(LinuxEnvConfig.defaultPrimary()),
+    /** 主界面多环境切换交互形态："pills"（筛选胶囊+一键专注锁定）或 "switcher"（顶部全局上下文切换器）。 */
+    val workspaceUiMode: String = WORKSPACE_UI_MODE_PILLS,
+    /** 当前专注锁定或全局激活的过滤作用域（空表示全部，如 "base" / "group:<name>" / "profile:<id>" / "linux:<envId>"）。 */
+    val activeWorkspaceScope: String = "",
+    /** 用户自定义的扩展推理强度档位（叠加在模型默认档位之上，支持随时添加与删除）。 */
+    val customReasoningEfforts: List<String> = emptyList(),
+    /** 用户自定义的扩展速度 / 服务档位（叠加在 Fast / Ultrafast / Flex 等默认档位之上，支持随时添加与删除）。 */
+    val customServiceTiers: List<String> = emptyList(),
 ) {
     /** 兼容旧调用：明暗模式。 */
     val themeMode: String get() = theme.mode
     val effectiveRuntimeMode: String get() = runtimeMode ?: RUNTIME_MODE_ROOT
+    fun agentProfile(id: String?): AgentProfile? = id?.let { t -> agentProfiles.firstOrNull { it.id == t } }
+    fun linuxEnv(id: String?): LinuxEnvConfig? = id?.let { t -> linuxEnvs.firstOrNull { it.id == t } }
+    fun defaultLinuxEnv(): LinuxEnvConfig =
+        linuxEnvs.firstOrNull { it.isDefault } ?: linuxEnvs.firstOrNull() ?: LinuxEnvConfig.defaultPrimary(effectiveRuntimeMode)
     fun provider(id: String?): CustomProvider? = id?.let { target ->
         providers.firstOrNull { it.id == target }
             ?: routingGroups.firstOrNull { it.virtualProviderId == target }?.let { g ->
@@ -170,18 +193,30 @@ data class SettingsState(
     }
     fun allSelectableProviders(): List<CustomProvider> = providers.filter { it.enabled } +
         routingGroups.filter { it.targets.isNotEmpty() }.mapNotNull { provider(it.virtualProviderId) }
-    fun defaultProviderIdFor(agent: EngineKind): String? = when (agent.id) {
-        "codex" -> codexProviderId
-        "claude" -> claudeProviderId
-        else -> agentProviders[agent.id]
+    fun defaultProviderIdFor(agent: EngineKind): String? {
+        agentProfiles.firstOrNull { it.id == agent.id }?.let { return it.providerId }
+        return when (agent.id) {
+            "codex" -> codexProviderId
+            "claude" -> claudeProviderId
+            else -> agentProviders[agent.id]
+        }
     }
-    fun defaultModelFor(agent: EngineKind): String? = when (agent.id) {
-        "codex" -> codexModel
-        "claude" -> claudeModel
-        else -> agentModels[agent.id]
+    fun defaultModelFor(agent: EngineKind): String? {
+        agentProfiles.firstOrNull { it.id == agent.id }?.let { return it.model }
+        return when (agent.id) {
+            "codex" -> codexModel
+            "claude" -> claudeModel
+            else -> agentModels[agent.id]
+        }
     }
     fun defaultReasoningSummaryFor(agent: EngineKind): String =
-        if (agent == EngineKind.CLAUDE) { if (claudeThinkingDisplay == "omitted") "none" else "auto" } else reasoningSummary
+        if (agent.isClaudeFamily) {
+            when (claudeThinkingDisplay) {
+                "omitted" -> "none"
+                "summarized" -> "detailed"
+                else -> "auto"
+            }
+        } else reasoningSummary
 
     val shouldRenderUserMessages: Boolean
         get() = when (userMessageRenderMode) {
@@ -474,11 +509,11 @@ data class RoleRouteConfig(
     }
 }
 val CODEX_APPROVAL_POLICIES = setOf("untrusted", "on-request", "never")
-val CODEX_APPROVAL_REVIEWERS = setOf("user", "auto_review")
-val CLAUDE_PERMISSION_MODES = setOf("default", "acceptEdits", "plan", "auto", "bypassPermissions")
+val CODEX_APPROVAL_REVIEWERS = setOf("user", "auto_review", "guardian_subagent")
+val CLAUDE_PERMISSION_MODES = setOf("default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions")
 val REASONING_SUMMARIES = setOf("auto", "concise", "detailed", "none")
 val CODEX_COLLABORATION_MODES = setOf("default", "plan")
-val CODEX_WEB_SEARCH_MODES = setOf("disabled", "cached", "live")
+val CODEX_WEB_SEARCH_MODES = setOf("disabled", "cached", "indexed", "live")
 /** Claude Code has no cached web index: search is either hard-disabled or live. */
 val CLAUDE_WEB_SEARCH_MODES = setOf("disabled", "live")
 
@@ -498,10 +533,10 @@ val WEB_SEARCH_APIS = listOf(
     "searxng" to "SearXNG",
 )
 val WEB_SEARCH_API_IDS = WEB_SEARCH_APIS.map { it.first }.toSet()
-val CLAUDE_THINKING_DISPLAYS = setOf("summarized", "omitted")
+val CLAUDE_THINKING_DISPLAYS = setOf("auto", "summarized", "omitted")
 val CLAUDE_CACHE_TTLS = setOf("5m", "1h")
 val ANTIGRAVITY_PERMISSION_MODES = setOf("default", "accept-edits", "auto", "plan", "bypass")
-val ANTIGRAVITY_EFFORTS = setOf("low", "medium", "high", "xhigh", "max")
+val ANTIGRAVITY_EFFORTS = setOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 /** 应用设置：普通项存 SharedPreferences，密钥（含所有自定义服务商 API Key）均用 Android Keystore AES-GCM 加密后保存。 */
 class AppSettings(context: Context) {
@@ -526,7 +561,7 @@ class AppSettings(context: Context) {
             }.apply()
         }
         if (!prefs.contains("claude.thinkingDisplay")) {
-            val display = if (prefs.getString("chat.reasoningSummary", "auto") == "none") "omitted" else "summarized"
+            val display = if (prefs.getString("chat.reasoningSummary", "auto") == "none") "omitted" else "auto"
             prefs.edit().putString("claude.thinkingDisplay", display).apply()
         }
         load()
@@ -612,6 +647,8 @@ class AppSettings(context: Context) {
         val routingGroups = loadRoutingGroups()
         val ids = providers.map { it.id }.toSet() + routingGroups.map { it.virtualProviderId }
         val customAgents = loadCustomAgents()
+        val agentProfiles = loadAgentProfiles().also { AgentCatalog.setClonedProfiles(it) }
+        val profileIds = agentProfiles.map { it.id }.toSet()
         val defaultCwd = prefs.getString("defaultCwd", DEFAULT_WORKSPACE)!!
         return SettingsState(
             codexProviderId = prefs.getString("codex.providerId", null)?.takeIf { it in ids },
@@ -629,15 +666,18 @@ class AppSettings(context: Context) {
             webSearchApi = prefs.getString("webSearch.api", "none")?.takeIf { it == "none" || it in WEB_SEARCH_API_IDS } ?: "none",
             webSearchUrl = prefs.getString("webSearch.url", null).orEmpty(),
             hasWebSearchKey = prefs.contains(SECRET_PREFIX + "webSearch.apiKey"),
-            claudeThinkingDisplay = prefs.getString("claude.thinkingDisplay", "summarized")?.takeIf { it in CLAUDE_THINKING_DISPLAYS } ?: "summarized",
+            claudeThinkingDisplay = prefs.getString("claude.thinkingDisplay", "auto")?.takeIf { it in CLAUDE_THINKING_DISPLAYS } ?: "auto",
             claudePromptCacheTtl = prefs.getString("claude.promptCacheTtl", null)?.takeIf { it in CLAUDE_CACHE_TTLS },
             claudeCommitAttribution = prefs.getBoolean("claude.commitAttribution", true),
+            claudeFallbackModel = prefs.getString("claude.fallbackModel", null)?.takeIf { it.isNotBlank() },
+            claudeMaxBudgetUsd = prefs.getString("claude.maxBudgetUsd", null)?.toDoubleOrNull()?.takeIf { it > 0.0 },
+            claudePrecomputeCompaction = prefs.getBoolean("claude.precomputeCompaction", false),
             claudeBaseUrl = prefs.getString("claude.baseUrl", null),
             hasClaudeKey = prefs.contains(SECRET_PREFIX + "claude.apiKey"),
             hasClaudeOauthToken = prefs.contains(SECRET_PREFIX + "claude.oauthToken"),
             hasAntigravityKey = prefs.contains(SECRET_PREFIX + "antigravity.apiKey"),
             antigravityPermissionMode = prefs.getString("antigravity.permissionMode", "default")?.takeIf { it in ANTIGRAVITY_PERMISSION_MODES } ?: "default",
-            antigravityEffort = prefs.getString("antigravity.effort", null)?.takeIf { it in ANTIGRAVITY_EFFORTS },
+            antigravityEffort = prefs.getString("antigravity.effort", null)?.takeIf(::isValidModelOptionToken),
             antigravitySandbox = prefs.getBoolean("antigravity.sandbox", false),
             antigravityAgent = prefs.getString("antigravity.agent", null)?.takeIf { it.isNotBlank() },
             antigravityTransport = prefs.getString("antigravity.transport", "acp")?.takeIf { it in setOf("acp", "stream-json") } ?: "acp",
@@ -664,11 +704,13 @@ class AppSettings(context: Context) {
             } else null,
             delegationDefaultModel = prefs.getString("delegation.defaultModel", null)?.trim()?.takeIf { it.isNotEmpty() },
             delegationDefaultEffort = prefs.getString("delegation.defaultEffort", null)?.trim()?.takeIf { it.isNotEmpty() },
+            delegationDefaultServiceTier = prefs.getString("delegation.defaultServiceTier", null)?.trim()?.takeIf { it.isNotEmpty() },
             autoScroll = prefs.getBoolean("chat.autoScroll", true),
             anchorTopStreaming = prefs.getBoolean("chat.anchorTopStreaming", true),
             progressiveGlassChrome = prefs.getBoolean("ui.progressiveGlassChrome", true),
             approvalSoundEnabled = prefs.getBoolean("chat.approvalSoundEnabled", true),
             streamingHaptics = prefs.getBoolean("chat.streamingHaptics", false),
+            debugHudEnabled = prefs.getBoolean("debug.hudEnabled", false),
             expandThinking = prefs.getBoolean("chat.expandThinking", false),
             showTokenUsage = prefs.getBoolean("chat.showTokenUsage", true),
             enterToSend = prefs.getBoolean("chat.enterToSend", false),
@@ -708,7 +750,7 @@ class AppSettings(context: Context) {
             agentProviders = loadStringMap("agents.providers").filterValues { it in ids },
             agentModels = loadStringMap("agents.models"),
             maxParallelWorkers = prefs.getInt("superagent.maxWorkers", 2).coerceIn(1, 3),
-            roleRoutes = loadRoleRoutes(ids),
+            roleRoutes = loadRoleRoutes(ids, profileIds),
             downloadNetwork = prefs.getString("runtime.downloadNetwork", null).let { raw ->
                 memoizedParse("runtime.downloadNetwork", raw) { DownloadNetworkConfig.fromJson(raw) }
             },
@@ -729,7 +771,185 @@ class AppSettings(context: Context) {
                 overlayOffsetYDp = prefs.getInt("island.overlayOffsetYDp", 0).coerceIn(0, 96),
                 bubblesEnabled = prefs.getBoolean("island.bubblesEnabled", false),
             ),
+            agentProfiles = agentProfiles,
+            linuxEnvs = loadLinuxEnvs(prefs.getString("runtime.mode", null) ?: RUNTIME_MODE_ROOT),
+            workspaceUiMode = prefs.getString(WORKSPACE_UI_MODE_KEY, WORKSPACE_UI_MODE_PILLS)
+                ?.takeIf { it in setOf(WORKSPACE_UI_MODE_PILLS, WORKSPACE_UI_MODE_SWITCHER) }
+                ?: WORKSPACE_UI_MODE_PILLS,
+            activeWorkspaceScope = prefs.getString(ACTIVE_WORKSPACE_SCOPE_KEY, "") ?: "",
+            customReasoningEfforts = loadCustomOptionList("model.customEfforts", reserved = REASONING_EFFORT_VALUES),
+            customServiceTiers = loadCustomOptionList("model.customServiceTiers", reserved = SERVICE_TIER_VALUES),
         )
+    }
+
+    private fun loadCustomOptionList(prefKey: String, reserved: List<String>): List<String> {
+        val raw = prefs.getString(prefKey, null) ?: return emptyList()
+        return memoizedParse(prefKey, raw) {
+            runCatching {
+                val arr = JSONArray(raw)
+                val reservedLower = reserved.map { it.lowercase() }.toSet()
+                buildList<String> {
+                    for (i in 0 until arr.length()) {
+                        val tok = normalizeModelOptionToken(arr.optString(i)) ?: continue
+                        if (tok.lowercase() in reservedLower) continue
+                        if (none { it.equals(tok, ignoreCase = true) }) add(tok)
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    private fun loadAgentProfiles(): List<AgentProfile> {
+        val raw = prefs.getString(AGENT_PROFILES_KEY, null) ?: return emptyList()
+        return memoizedParse(AGENT_PROFILES_KEY, raw) {
+            runCatching {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        AgentProfile.fromJson(arr.optJSONObject(i))?.let(::add)
+                    }
+                }.distinctBy { it.id }
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    private fun loadLinuxEnvs(fallbackBackend: String): List<LinuxEnvConfig> {
+        val raw = prefs.getString(LINUX_ENVS_KEY, null)
+        val parsed = if (raw != null) {
+            memoizedParse(LINUX_ENVS_KEY, raw) {
+                runCatching {
+                    val arr = JSONArray(raw)
+                    buildList {
+                        for (i in 0 until arr.length()) {
+                            LinuxEnvConfig.fromJson(arr.optJSONObject(i))?.let(::add)
+                        }
+                    }.distinctBy { it.id }
+                }.getOrDefault(emptyList())
+            }
+        } else emptyList()
+        val hasPrimary = parsed.any { it.id == DEFAULT_LINUX_ENV_ID }
+        val baseList = if (hasPrimary) parsed else listOf(LinuxEnvConfig.defaultPrimary(fallbackBackend)) + parsed
+        return if (baseList.any { it.isDefault }) baseList else baseList.mapIndexed { idx, e -> e.copy(isDefault = idx == 0) }
+    }
+
+    fun saveAgentProfile(profile: AgentProfile) {
+        val clean = profile.normalized()
+        require(!clean.isBase) { "默认三 Agent 不可覆盖为克隆分身" }
+        val next = stateFlow.value.agentProfiles.filterNot { it.id == clean.id } + clean
+        val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
+        edit { putString(AGENT_PROFILES_KEY, arr.toString()) }
+    }
+
+    /** 删除克隆分身并彻底清理其 Android 侧所有残留偏好键（不影响默认三 Agent）。 */
+    fun deleteAgentProfile(profileId: String) {
+        if (profileId in setOf("codex", "claude", "antigravity")) return
+        val next = stateFlow.value.agentProfiles.filterNot { it.id == profileId }
+        val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
+        val staleKeys = prefs.all.keys.filter { k ->
+            k.contains(".$profileId.") ||
+                k.startsWith("$PROFILE_EXT_PREFIX$profileId") ||
+                k.startsWith("${EXT_SECRET_PREFIX}prof_$profileId.") ||
+                k.startsWith("${CHAT_DRAFT_PREFIX}$profileId:") ||
+                k.startsWith("$CONV_LINUX_ENV_PREFIX$profileId.")
+        }
+        val resetScope = stateFlow.value.activeWorkspaceScope == "profile:$profileId"
+        edit {
+            putString(AGENT_PROFILES_KEY, arr.toString())
+            staleKeys.forEach(::remove)
+            if (resetScope) putString(ACTIVE_WORKSPACE_SCOPE_KEY, "")
+        }
+    }
+
+    fun profileExtensionsRegistryJson(profileId: String): String? =
+        prefs.getString("$PROFILE_EXT_PREFIX$profileId", null)
+
+    fun setProfileExtensionsRegistryJson(profileId: String, raw: String) {
+        prefs.edit().putString("$PROFILE_EXT_PREFIX$profileId", raw).apply()
+    }
+
+    fun saveLinuxEnv(env: LinuxEnvConfig) {
+        val clean = env.normalized()
+        val current = stateFlow.value.linuxEnvs.filterNot { it.id == clean.id }
+        val merged = if (clean.isDefault) current.map { it.copy(isDefault = false) } + clean else current + clean
+        val normalized = if (merged.any { it.isDefault }) merged else merged.mapIndexed { i, e -> e.copy(isDefault = i == 0) }
+        val arr = JSONArray().apply { normalized.forEach { put(it.toJson()) } }
+        edit { putString(LINUX_ENVS_KEY, arr.toString()) }
+    }
+
+    fun setDefaultLinuxEnv(envId: String) {
+        val current = stateFlow.value.linuxEnvs
+        if (current.none { it.id == envId }) return
+        val next = current.map { it.copy(isDefault = it.id == envId) }
+        val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
+        edit { putString(LINUX_ENVS_KEY, arr.toString()) }
+    }
+
+    /** 删除指定 Linux 环境配置并清理关联偏好键；克隆分身指向该环境时自动回退至默认主环境（绝不误删克隆分身）。 */
+    fun deleteLinuxEnv(envId: String) {
+        if (envId == DEFAULT_LINUX_ENV_ID) return
+        val nextEnvs = stateFlow.value.linuxEnvs.filterNot { it.id == envId }.let { list ->
+            if (list.any { it.isDefault }) list else list.mapIndexed { i, e -> e.copy(isDefault = i == 0) }
+        }
+        val nextProfiles = stateFlow.value.agentProfiles.map { p ->
+            if (p.defaultLinuxEnvId == envId) p.copy(defaultLinuxEnvId = DEFAULT_LINUX_ENV_ID) else p
+        }
+        val staleKeys = prefs.all.keys.filter { k ->
+            k.startsWith("conversation.options.$envId.") ||
+                k.startsWith("conversation.question.$envId.") ||
+                (k.startsWith(CONV_LINUX_ENV_PREFIX) && prefs.getString(k, null) == envId)
+        }
+        val resetScope = stateFlow.value.activeWorkspaceScope == "linux:$envId"
+        edit {
+            putString(LINUX_ENVS_KEY, JSONArray().apply { nextEnvs.forEach { put(it.toJson()) } }.toString())
+            putString(AGENT_PROFILES_KEY, JSONArray().apply { nextProfiles.forEach { put(it.toJson()) } }.toString())
+            staleKeys.forEach(::remove)
+            if (resetScope) putString(ACTIVE_WORKSPACE_SCOPE_KEY, "")
+        }
+    }
+
+    fun setWorkspaceUiMode(mode: String) {
+        val clean = if (mode == WORKSPACE_UI_MODE_SWITCHER) WORKSPACE_UI_MODE_SWITCHER else WORKSPACE_UI_MODE_PILLS
+        edit { putString(WORKSPACE_UI_MODE_KEY, clean) }
+    }
+
+    fun setActiveWorkspaceScope(scope: String) {
+        edit { putString(ACTIVE_WORKSPACE_SCOPE_KEY, scope.trim().take(96)) }
+    }
+
+    private fun convEnvPrefKey(route: String): String {
+        val slash = route.indexOf('/')
+        return if (slash > 0) "$CONV_LINUX_ENV_PREFIX${route.substring(0, slash)}.${route.substring(slash + 1)}"
+        else "$CONV_LINUX_ENV_PREFIX$route"
+    }
+
+    fun conversationLinuxEnvId(key: ConversationKey): String =
+        prefs.getString("$CONV_LINUX_ENV_PREFIX${key.engine.id}.${key.id}", null)
+            ?.takeIf { id -> stateFlow.value.linuxEnvs.any { it.id == id } }
+            ?: AgentCatalog.profileOf(key.engine.id)?.defaultLinuxEnvId
+            ?: stateFlow.value.defaultLinuxEnv().id
+
+    fun conversationLinuxEnvId(route: String): String {
+        val engineId = route.substringBefore('/')
+        return prefs.getString(convEnvPrefKey(route), null)
+            ?.takeIf { id -> stateFlow.value.linuxEnvs.any { it.id == id } }
+            ?: AgentCatalog.profileOf(engineId)?.defaultLinuxEnvId
+            ?: stateFlow.value.defaultLinuxEnv().id
+    }
+
+    fun setConversationLinuxEnvId(key: ConversationKey, envId: String) {
+        prefs.edit().putString("$CONV_LINUX_ENV_PREFIX${key.engine.id}.${key.id}", envId).apply()
+    }
+
+    fun setConversationLinuxEnvId(route: String, envId: String) {
+        prefs.edit().putString(convEnvPrefKey(route), envId).apply()
+    }
+
+    fun removeConversationLinuxEnvId(key: ConversationKey) {
+        prefs.edit().remove("$CONV_LINUX_ENV_PREFIX${key.engine.id}.${key.id}").apply()
+    }
+
+    fun removeConversationLinuxEnvId(route: String) {
+        prefs.edit().remove(convEnvPrefKey(route)).apply()
     }
 
     fun setDownloadNetwork(config: DownloadNetworkConfig) {
@@ -763,9 +983,9 @@ class AppSettings(context: Context) {
         }
     }
 
-    private fun loadRoleRoutes(validProviderIds: Set<String>): Map<String, RoleRouteConfig> {
+    private fun loadRoleRoutes(validProviderIds: Set<String>, validProfileIds: Set<String> = emptySet()): Map<String, RoleRouteConfig> {
         val raw = prefs.getString("superagent.roleRoutes", null) ?: return RoleRouteConfig.defaults()
-        val cacheKey = "$raw\u0000${validProviderIds.sorted().joinToString(",")}"
+        val cacheKey = "$raw\u0000${validProviderIds.sorted().joinToString(",")}\u0000${validProfileIds.sorted().joinToString(",")}"
         return memoizedParse("superagent.roleRoutes", cacheKey) {
             val defaults = RoleRouteConfig.defaults().toMutableMap()
             try {
@@ -773,7 +993,7 @@ class AppSettings(context: Context) {
                 obj.keys().forEach { role ->
                     val item = obj.optJSONObject(role) ?: return@forEach
                     val parsed = RoleRouteConfig.fromJson(item, defaults[role]?.engineId ?: "codex")
-                    if (AgentCatalog.find(parsed.engineId) == null) return@forEach
+                    if (AgentCatalog.find(parsed.engineId) == null && parsed.engineId !in validProfileIds) return@forEach
                     defaults[role] = parsed.copy(providerId = parsed.providerId?.takeIf { it.isEmpty() || it in validProviderIds })
                 }
             } catch (_: Exception) {}
@@ -809,6 +1029,54 @@ class AppSettings(context: Context) {
     }
     fun setCodexEffort(value: String?) = edit { putOrRemove("codex.effort", value?.takeIf { it.isNotBlank() }) }
     fun setCodexServiceTier(value: String?) = edit { putOrRemove("codex.serviceTier", value?.takeIf { it.isNotBlank() }) }
+
+    /** 添加自定义推理强度档位；若已存在或为内置档位，返回规范化值供直接选中。 */
+    fun addCustomReasoningEffort(raw: String): String {
+        val token = normalizeModelOptionToken(raw) ?: error("档位名称仅支持字母、数字及 . _ -（最多 48 字符）")
+        if (REASONING_EFFORT_VALUES.any { it.equals(token, ignoreCase = true) }) {
+            return REASONING_EFFORT_VALUES.first { it.equals(token, ignoreCase = true) }
+        }
+        val current = stateFlow.value.customReasoningEfforts
+        val existing = current.firstOrNull { it.equals(token, ignoreCase = true) }
+        if (existing != null) return existing
+        require(current.size < 24) { "自定义推理强度最多支持 24 项，请先删除旧项" }
+        val next = current + token
+        edit { putString("model.customEfforts", JSONArray(next).toString()) }
+        return token
+    }
+
+    fun removeCustomReasoningEffort(value: String) {
+        val next = stateFlow.value.customReasoningEfforts.filterNot { it.equals(value, ignoreCase = true) }
+        edit {
+            putString("model.customEfforts", JSONArray(next).toString())
+            if (stateFlow.value.codexEffort?.equals(value, ignoreCase = true) == true) remove("codex.effort")
+            if (stateFlow.value.claudeEffort?.equals(value, ignoreCase = true) == true) remove("claude.effort")
+            if (stateFlow.value.antigravityEffort?.equals(value, ignoreCase = true) == true) remove("antigravity.effort")
+        }
+    }
+
+    /** 添加自定义速度 / 服务档位（如 ultrafast 之外的自定义服务商档位）；返回规范化值供直接选中。 */
+    fun addCustomServiceTier(raw: String): String {
+        val token = normalizeModelOptionToken(raw) ?: error("速度名称仅支持字母、数字及 . _ -（最多 48 字符）")
+        if (SERVICE_TIER_VALUES.any { it.equals(token, ignoreCase = true) }) {
+            return SERVICE_TIER_VALUES.first { it.equals(token, ignoreCase = true) }
+        }
+        val current = stateFlow.value.customServiceTiers
+        val existing = current.firstOrNull { it.equals(token, ignoreCase = true) }
+        if (existing != null) return existing
+        require(current.size < 24) { "自定义速度档位最多支持 24 项，请先删除旧项" }
+        val next = current + token
+        edit { putString("model.customServiceTiers", JSONArray(next).toString()) }
+        return token
+    }
+
+    fun removeCustomServiceTier(value: String) {
+        val next = stateFlow.value.customServiceTiers.filterNot { it.equals(value, ignoreCase = true) }
+        edit {
+            putString("model.customServiceTiers", JSONArray(next).toString())
+            if (stateFlow.value.codexServiceTier?.equals(value, ignoreCase = true) == true) remove("codex.serviceTier")
+        }
+    }
     fun setCodexCollaborationMode(value: String) { require(value in CODEX_COLLABORATION_MODES); edit { putString("codex.collaborationMode", value) } }
     fun setCodexWebSearch(value: String?) { require(value == null || value in CODEX_WEB_SEARCH_MODES); edit { putOrRemove("codex.webSearch", value) } }
     fun setClaudeProvider(id: String?) {
@@ -848,8 +1116,14 @@ class AppSettings(context: Context) {
     fun setClaudeThinkingDisplay(value: String) { require(value in CLAUDE_THINKING_DISPLAYS); edit { putString("claude.thinkingDisplay", value) } }
     fun setClaudePromptCacheTtl(value: String?) { require(value == null || value in CLAUDE_CACHE_TTLS); edit { putOrRemove("claude.promptCacheTtl", value) } }
     fun setClaudeCommitAttribution(value: Boolean) = edit { putBoolean("claude.commitAttribution", value) }
+    fun setClaudeFallbackModel(value: String?) = edit { putOrRemove("claude.fallbackModel", value?.trim()?.takeIf { it.isNotEmpty() }) }
+    fun setClaudeMaxBudgetUsd(value: Double?) = edit {
+        if (value == null || !value.isFinite() || value <= 0.0) remove("claude.maxBudgetUsd")
+        else putString("claude.maxBudgetUsd", value.toString())
+    }
+    fun setClaudePrecomputeCompaction(value: Boolean) = edit { putBoolean("claude.precomputeCompaction", value) }
     fun setAntigravityPermissionMode(value: String) { require(value in ANTIGRAVITY_PERMISSION_MODES); edit { putString("antigravity.permissionMode", value) } }
-    fun setAntigravityEffort(value: String?) { require(value == null || value in ANTIGRAVITY_EFFORTS); edit { putOrRemove("antigravity.effort", value) } }
+    fun setAntigravityEffort(value: String?) { require(value == null || isValidModelOptionToken(value)); edit { putOrRemove("antigravity.effort", value?.trim()) } }
     fun setAntigravitySandbox(value: Boolean) = edit { putBoolean("antigravity.sandbox", value) }
     fun setAntigravityAgent(value: String?) = edit { putOrRemove("antigravity.agent", value?.trim()?.takeIf { it.isNotEmpty() }) }
     fun setAntigravityTransport(value: String) { require(value in setOf("acp", "stream-json")); edit { putString("antigravity.transport", value) } }
@@ -936,21 +1210,25 @@ class AppSettings(context: Context) {
         providerId: String? = null,
         model: String? = null,
         effort: String? = null,
+        serviceTier: String? = null,
     ) = edit {
         val cleanAgent = agentId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "inherit" }
         val cleanModel = model?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanEffort = effort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "inherit" }
+        val cleanEffort = effort?.trim()?.takeIf { it.isNotEmpty() && !it.equals("inherit", ignoreCase = true) }
+        val cleanTier = serviceTier?.trim()?.takeIf { it.isNotEmpty() && !it.equals("inherit", ignoreCase = true) }
         if (cleanAgent == null) remove("delegation.defaultAgent") else putString("delegation.defaultAgent", cleanAgent)
         if (providerId == null) remove("delegation.defaultProviderId") else putString("delegation.defaultProviderId", providerId)
         if (cleanModel == null) remove("delegation.defaultModel") else putString("delegation.defaultModel", cleanModel)
         if (cleanEffort == null) remove("delegation.defaultEffort") else putString("delegation.defaultEffort", cleanEffort)
+        if (cleanTier == null) remove("delegation.defaultServiceTier") else putString("delegation.defaultServiceTier", cleanTier)
     }
-    fun resetDelegationDefaults() = setDelegationDefaults(null, null, null, null)
+    fun resetDelegationDefaults() = setDelegationDefaults(null, null, null, null, null)
     fun setAutoScroll(value: Boolean) = edit { putBoolean("chat.autoScroll", value) }
     fun setAnchorTopStreaming(value: Boolean) = edit { putBoolean("chat.anchorTopStreaming", value) }
     fun setProgressiveGlassChrome(value: Boolean) = edit { putBoolean("ui.progressiveGlassChrome", value) }
     fun setApprovalSoundEnabled(value: Boolean) = edit { putBoolean("chat.approvalSoundEnabled", value) }
     fun setStreamingHaptics(value: Boolean) = edit { putBoolean("chat.streamingHaptics", value) }
+    fun setDebugHudEnabled(value: Boolean) = edit { putBoolean("debug.hudEnabled", value) }
     fun setExpandThinking(value: Boolean) = edit { putBoolean("chat.expandThinking", value) }
     fun setShowTokenUsage(value: Boolean) = edit { putBoolean("chat.showTokenUsage", value) }
     fun setEnterToSend(value: Boolean) = edit { putBoolean("chat.enterToSend", value) }
@@ -1016,6 +1294,7 @@ class AppSettings(context: Context) {
             "ui.progressiveGlassChrome",
             "chat.approvalSoundEnabled",
             "chat.streamingHaptics",
+            "debug.hudEnabled",
             "chat.expandThinking",
             "chat.showTokenUsage",
             "chat.enterToSend",
@@ -1111,6 +1390,18 @@ class AppSettings(context: Context) {
             mergedSinglePool != null -> mergedSinglePool.size
             else -> providerApiKeys(provider.id).size
         }
+        val cleanedProxy = validateProviderProxyUrl(provider.proxyUrl)
+        val cleanedBalUrl = if (provider.balanceConfig.isCustom && provider.balanceConfig.url.isNotBlank()) {
+            validateProviderBaseUrl(provider.balanceConfig.url)
+        } else provider.balanceConfig.url.trim()
+        val cleanedKeyMeta = provider.keyMeta.map { meta ->
+            meta.copy(
+                label = meta.label.trim().take(48),
+                weight = meta.weight.coerceIn(1, 100),
+                proxyUrl = validateProviderProxyUrl(meta.proxyUrl),
+                models = meta.models.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            )
+        }
         val cleaned = provider.copy(
             name = provider.name.trim(),
             baseUrl = normalizedUrl,
@@ -1120,6 +1411,13 @@ class AppSettings(context: Context) {
             geminiUrl = validateOptionalEndpointUrl(provider.geminiUrl),
             models = provider.models.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
             keyPoolCount = effectiveCount,
+            proxyUrl = cleanedProxy,
+            timeoutSec = provider.timeoutSec.coerceIn(0, 600),
+            maxImages = provider.maxImages.coerceIn(0, 200),
+            customUserAgent = provider.customUserAgent.trim().replace("\r", "").replace("\n", " "),
+            passReplyHeaders = provider.passReplyHeaders.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct(),
+            keyMeta = cleanedKeyMeta,
+            balanceConfig = provider.balanceConfig.copy(url = cleanedBalUrl),
         )
         val existingList = stateFlow.value.providers
         val existingIdx = existingList.indexOfFirst { it.id == cleaned.id }
@@ -1404,5 +1702,11 @@ class AppSettings(context: Context) {
         const val CHAT_DRAFT_PREFIX = "chat.draft."
         const val SELF_BUILD_CONFIG_KEY = "selfbuild.config.v1"
         const val MOBILE_USE_CONFIG_KEY = "mobileuse.config.v1"
+        const val AGENT_PROFILES_KEY = "agent.profiles.v1"
+        const val LINUX_ENVS_KEY = "linux.envs.v1"
+        const val WORKSPACE_UI_MODE_KEY = "ui.workspaceMode"
+        const val ACTIVE_WORKSPACE_SCOPE_KEY = "ui.activeWorkspaceScope"
+        const val PROFILE_EXT_PREFIX = "profile.ext."
+        const val CONV_LINUX_ENV_PREFIX = "conv.linuxEnv."
     }
 }

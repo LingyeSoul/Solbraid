@@ -74,10 +74,13 @@ export async function detectProviderEndpoint(provider, request, {timeoutMs = 180
     const data = await readProbeJson(response);
     return {response, data};
   };
+  const discovered = new Map(); // protocol -> {protocol, baseUrl, authMode, models, rawRoot}
   for (const root of roots) {
     if (totalSignal.aborted) break;
+    const remaining = ordered.filter(p => !discovered.has(p));
+    if (remaining.length === 0) break;
     // At most four protocol checks at once; no key-pool cooldown or usage state is changed.
-    const results = await Promise.all(ordered.map(async protocol => {
+    const results = await Promise.all(remaining.map(async protocol => {
       const defaults = protocol === "anthropic_messages" ? ["x-api-key", "bearer"]
         : protocol === "google_gemini" ? ["x-goog-api-key"] : ["bearer"];
       const authModes = provider.apiKey ? [...new Set([provider.authMode, ...defaults])].filter(mode => mode !== "none") : ["none"];
@@ -103,23 +106,167 @@ export async function detectProviderEndpoint(provider, request, {timeoutMs = 180
       }
       return null;
     }));
-    const found = results.find(Boolean);
-    if (found) {
-      // Preserve root endpoints that genuinely work without an API version prefix.
-      let models = found.models;
-      if (!models.length && !totalSignal.aborted) {
+    for (const item of results) {
+      if (item && !discovered.has(item.protocol)) discovered.set(item.protocol, item);
+    }
+    // If primary root already matched (e.g. exact user path), don't duplicate on added /v1 if all non-gemini matched
+    if (discovered.size > 0 && hasVersion) break;
+  }
+  if (discovered.size > 0) {
+    const primary = ordered.map(p => discovered.get(p)).find(Boolean);
+    let models = primary.models;
+    if (!models.length && !totalSignal.aborted) {
+      for (const cand of [primary, ...discovered.values()]) {
+        if (models.length || totalSignal.aborted) break;
+        if (cand.models?.length) { models = cand.models; break; }
         try {
-          const {response, data} = await get(found, endpoint(found.baseUrl, found.protocol, true), "GET");
-          if (response.ok) models = modelIds(data, found.protocol) || [];
+          const {response, data} = await get(cand, endpoint(cand.baseUrl, cand.protocol, true), "GET");
+          if (response.ok) models = modelIds(data, cand.protocol) || [];
         } catch { /* Some services do not expose a model list. */ }
       }
-      const baseUrl = new URL(found.baseUrl).pathname.replace(/\/+$/, "") ? found.baseUrl
-        : endpoint(found.baseUrl, found.protocol, found.protocol === "google_gemini");
-      return {protocol: found.protocol, baseUrl, authMode: found.authMode, models, latencyMs: Date.now() - started};
     }
+    const formatBase = cand => new URL(cand.baseUrl).pathname.replace(/\/+$/, "") ? cand.baseUrl
+      : endpoint(cand.baseUrl, cand.protocol, cand.protocol === "google_gemini");
+    const discoveredEndpoints = {};
+    const authByProtocol = {};
+    for (const [proto, cand] of discovered.entries()) {
+      discoveredEndpoints[proto] = formatBase(cand);
+      authByProtocol[proto] = cand.authMode;
+    }
+    return {
+      protocol: primary.protocol,
+      baseUrl: formatBase(primary),
+      authMode: primary.authMode,
+      models,
+      latencyMs: Date.now() - started,
+      supportedProtocols: [...discovered.keys()],
+      discoveredEndpoints,
+      authByProtocol,
+    };
   }
   if (observed.has(401) || observed.has(403)) throw new Error("自动识别未通过认证，请检查 API Key 或认证方式");
   if (observed.has(429)) throw new Error("服务商限制了检测请求，请稍后重试");
   if (totalSignal.aborted || outcomes.includes("TimeoutError")) throw new Error("服务商自动识别超时，请检查地址和网络连接");
   throw new Error("未识别到可用的模型接口，请检查 API 地址，或手动选择协议并填写服务商提供的接口路径");
+}
+
+export function pickCheapestProbeModel(models = [], protocol = "openai_chat") {
+  const list = Array.isArray(models) ? models.filter(Boolean) : [];
+  if (list.length === 0) return "";
+  const cheapRe = /nano|mini|haiku|flash|lite|small|fast|turbo|air|8b|7b|4b|3b/i;
+  const protoMatch = id => {
+    const s = id.toLowerCase();
+    if (protocol === "anthropic_messages") return s.includes("claude");
+    if (protocol === "google_gemini") return s.includes("gemini");
+    if (protocol === "openai_responses") return /^(?:gpt|o[134]|codex)/.test(s);
+    return true;
+  };
+  return list.find(m => protoMatch(m) && cheapRe.test(m))
+    || list.find(m => protoMatch(m))
+    || list.find(m => cheapRe.test(m))
+    || list[0];
+}
+
+function protocolBaseForMatrix(provider, proto) {
+  if (proto === "openai_responses" && provider.responsesUrl) return providerApiRoot(provider.responsesUrl);
+  if (proto === "openai_chat" && provider.chatUrl) return providerApiRoot(provider.chatUrl);
+  if (proto === "anthropic_messages" && provider.anthropicUrl) return providerApiRoot(provider.anthropicUrl);
+  if (proto === "google_gemini" && provider.geminiUrl) return providerApiRoot(provider.geminiUrl);
+  const root = providerApiRoot(provider.baseUrl);
+  if (proto === "google_gemini") {
+    const u = new URL(root);
+    if (!u.pathname || u.pathname === "/" || u.pathname === "/v1") u.pathname = "/v1beta";
+    return u.toString().replace(/\/+$/, "");
+  }
+  if (proto === "anthropic_messages") {
+    return root.replace(/\/v1$/i, "");
+  }
+  const u = new URL(root);
+  if (!u.pathname || u.pathname === "/") u.pathname = "/v1";
+  return u.toString().replace(/\/+$/, "");
+}
+
+/**
+ * Concurrently probe up to 16 models across all 4 protocols using minimal max_tokens: 1 requests.
+ * Returns per-model supported protocols, latencies, errors, and recommended modelProtocols overrides.
+ */
+export async function probeModelProtocolMatrix(provider, request, {
+  models = [],
+  targetProtocols = protocols,
+  concurrency = 4,
+  attemptTimeoutMs = 9000,
+} = {}) {
+  const uniqueModels = [...new Set((models || []).map(m => String(m || "").trim()).filter(Boolean))].slice(0, 16);
+  const activeProtos = targetProtocols.filter(p => protocols.includes(p));
+  const jobs = [];
+  for (const model of uniqueModels) {
+    for (const proto of activeProtos) jobs.push({model, proto});
+  }
+  const matrix = new Map();
+  for (const m of uniqueModels) matrix.set(m, {model: m, results: {}, supported: [], recommended: ""});
+
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < jobs.length) {
+      const {model, proto} = jobs[cursor++];
+      const base = protocolBaseForMatrix(provider, proto);
+      const started = Date.now();
+      let url, body;
+      if (proto === "anthropic_messages") {
+        url = endpoint(base, proto, false);
+        body = {model, max_tokens: 1, messages: [{role: "user", content: "hi"}]};
+      } else if (proto === "openai_responses") {
+        url = endpoint(base, proto, false);
+        body = {model, input: "hi", max_output_tokens: 16};
+      } else if (proto === "google_gemini") {
+        url = `${base}/models/${encodeURIComponent(model.replace(/^models\//, ""))}:generateContent`;
+        body = {contents: [{role: "user", parts: [{text: "hi"}]}], generationConfig: {maxOutputTokens: 1}};
+      } else {
+        url = endpoint(base, proto, false);
+        body = {model, max_tokens: 1, messages: [{role: "user", content: "hi"}]};
+      }
+      const parsed = new URL(url);
+      for (const [k, v] of Object.entries(provider.queryParams || {})) parsed.searchParams.set(k, String(v));
+      const candidate = {...provider, protocol: proto, baseUrl: base};
+      try {
+        const resp = await request(candidate, parsed.toString(), {
+          method: "POST",
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(attemptTimeoutMs),
+        });
+        const ms = Date.now() - started;
+        const ok = resp.ok;
+        let err = "";
+        if (!ok) {
+          const data = await readProbeJson(resp);
+          err = String(data?.error?.message || data?.msg || `HTTP ${resp.status}`).slice(0, 120);
+        } else {
+          resp.body?.cancel?.().catch(() => {});
+        }
+        const entry = matrix.get(model);
+        entry.results[proto] = {ok, status: resp.status, ms, ...(err ? {error: err} : {})};
+        if (ok) entry.supported.push(proto);
+      } catch (e) {
+        const entry = matrix.get(model);
+        entry.results[proto] = {ok: false, status: 0, ms: Date.now() - started, error: String(e?.message || e).slice(0, 120)};
+      }
+    }
+  };
+  await Promise.all(Array.from({length: Math.min(concurrency, Math.max(1, jobs.length))}, runWorker));
+
+  const recommendedMap = {};
+  const rows = [];
+  for (const entry of matrix.values()) {
+    const preferredOrder = /claude/i.test(entry.model)
+      ? ["anthropic_messages", "openai_chat", "openai_responses", "google_gemini"]
+      : /gemini/i.test(entry.model)
+        ? ["google_gemini", "openai_chat", "openai_responses", "anthropic_messages"]
+        : ["openai_responses", "openai_chat", "anthropic_messages", "google_gemini"];
+    entry.recommended = preferredOrder.find(p => entry.supported.includes(p)) || entry.supported[0] || "";
+    if (entry.recommended && entry.recommended !== provider.protocol) {
+      recommendedMap[entry.model] = entry.recommended;
+    }
+    rows.push(entry);
+  }
+  return {rows, recommendedMap};
 }

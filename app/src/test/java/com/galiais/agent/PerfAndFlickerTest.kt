@@ -1,8 +1,15 @@
 package com.galiais.agent
 
+import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.ConversationSnapshotCache
+import com.galiais.agent.engine.ConversationState
+import com.galiais.agent.engine.ConversationSummary
+import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.TimelineItem
+import com.galiais.agent.engine.mergeHistoryItems
+import java.nio.file.Files
 import com.galiais.agent.ui.SyntaxHighlight
 import com.galiais.agent.ui.TurnBlockIncrementalCache
 import com.galiais.agent.ui.UiTimeFormat
@@ -161,5 +168,67 @@ class PerfAndFlickerTest {
         assertTrue(UiTimeFormat.formatTimeSec(millis).count { it == ':' } == 2)
         assertTrue(UiTimeFormat.formatFullDateTime(millis).startsWith(sampleDay))
         assertEquals(null, UiTimeFormat.parseDateIso("not-a-date"))
+    }
+
+    @Test
+    fun snapshotCacheAlignsToTurnBoundariesAndPreservesDurationsAndCursor() {
+        val dir = Files.createTempDirectory("solbraid-snap-align").toFile()
+        try {
+            val cache = ConversationSnapshotCache(dir, maxItemsPerSnapshot = 6)
+            val key = ConversationKey(EngineKind.of("antigravity"), "sess-align-1")
+            // 构造 3 个轮次（每轮 1 User + 3 Body = 4 条，共 12 条）；maxItems=6 落在第 2 轮中间，必须对齐到第 3 轮起点，不腰斩轮次
+            val items = listOf(
+                TimelineItem.UserMessage("u1", "第一轮"),
+                TimelineItem.ToolCall("t1a", "read", "{}", "ok", ItemStatus.COMPLETED),
+                TimelineItem.ToolCall("t1b", "read", "{}", "ok", ItemStatus.COMPLETED),
+                TimelineItem.AgentMessage("a1", "答复1", streaming = false),
+                TimelineItem.UserMessage("u2", "第二轮"),
+                TimelineItem.ToolCall("t2a", "read", "{}", "ok", ItemStatus.COMPLETED),
+                TimelineItem.ToolCall("t2b", "read", "{}", "ok", ItemStatus.COMPLETED),
+                TimelineItem.AgentMessage("a2", "答复2", streaming = false),
+                TimelineItem.UserMessage("u3", "第三轮"),
+                TimelineItem.ToolCall("t3a", "read", "{}", "ok", ItemStatus.COMPLETED),
+                TimelineItem.ToolCall("t3b", "read", "{}", "ok", ItemStatus.COMPLETED),
+                TimelineItem.AgentMessage("a3", "答复3", streaming = false),
+            )
+            val aligned = ConversationSnapshotCache.alignSnapshotSlice(items, maxItems = 6)
+            assertEquals("u3", (aligned.first() as TimelineItem.UserMessage).id)
+            assertEquals(4, aligned.size)
+
+            // 单轮超长（1 User + 10 Tool + 1 Agent = 12 条 > maxItems=6）时，向前追溯保住末轮 UserMessage
+            val hugeSingleTurn = buildList {
+                add(TimelineItem.UserMessage("u-big", "超长末轮"))
+                repeat(10) { i -> add(TimelineItem.ToolCall("tb-$i", "cmd", "{}", "out", ItemStatus.COMPLETED)) }
+                add(TimelineItem.AgentMessage("a-big", "完成", streaming = false))
+            }
+            val hugeAligned = ConversationSnapshotCache.alignSnapshotSlice(hugeSingleTurn, maxItems = 6)
+            assertEquals("u-big", (hugeAligned.first() as TimelineItem.UserMessage).id)
+            assertEquals(12, hugeAligned.size)
+
+            val state = ConversationState(
+                summary = ConversationSummary(key, "测试", "", "/tmp", 1000L),
+                items = items,
+                loaded = true,
+                model = "gemini-4-neon",
+                historyCursor = "cursor-page-2",
+                turnDurations = mapOf("u1" to 1200L, "u3" to 4500L),
+            )
+            assertTrue(cache.save(key, state))
+            val loaded = requireNotNull(cache.load(key))
+            assertEquals("u3", (loaded.items.first() as TimelineItem.UserMessage).id)
+            assertEquals("cursor-page-2", loaded.historyCursor)
+            assertEquals(mapOf("u3" to 4500L), loaded.turnDurations)
+
+            // 权威加载返回相同内容时，mergeHistoryItems 必须复用原列表引用，避免无谓重组与闪跳
+            val hydrated = ConversationState(
+                summary = ConversationSummary(key, "测试", "", "/tmp", 1000L),
+                items = loaded.items,
+                loaded = false,
+            )
+            val identicalPage = loaded.items.map { it }
+            assertSame(hydrated.items, hydrated.mergeHistoryItems(hydrated, identicalPage))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

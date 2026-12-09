@@ -84,6 +84,7 @@ fun ProjectGroupHeader(
     runtimeReady: Boolean,
     onToggle: () -> Unit,
     onNewChat: () -> Unit,
+    onOrchestrate: (() -> Unit)? = null,
     onBrowseFiles: (() -> Unit)?,
     onExportZip: (() -> Unit)? = null,
     onSetDefault: (() -> Unit)?,
@@ -174,6 +175,9 @@ fun ProjectGroupHeader(
                     Hairline()
                     if (runtimeReady) {
                         GaliaisMenuRow(title = "在此项目新建会话", icon = GaliaisIcons.Add, onClick = { menu = false; onNewChat() })
+                        if (onOrchestrate != null) {
+                            GaliaisMenuRow(title = "多工单并行编排", icon = GaliaisIcons.GitBranch, onClick = { menu = false; onOrchestrate() })
+                        }
                     }
                     if (onBrowseFiles != null) {
                         GaliaisMenuRow(title = "在文件页浏览目录", icon = GaliaisIcons.Folder, onClick = { menu = false; onBrowseFiles() })

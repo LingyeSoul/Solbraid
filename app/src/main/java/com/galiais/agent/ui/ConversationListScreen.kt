@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import android.content.ClipData
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -61,7 +62,9 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -100,6 +103,7 @@ fun ConversationListScreen(
     pendingAddProject: Boolean = false,
     onConsumePendingAddProject: () -> Unit = {},
     onOpenDirectory: (String) -> Unit = {},
+    onOpenSuperAgentSettings: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val environment by app.runtime.environment.collectAsState()
@@ -117,6 +121,7 @@ fun ConversationListScreen(
     var addingProject by remember { mutableStateOf(false) }
     var showArchived by remember { mutableStateOf(false) }
     var showSuperAgentBoard by remember { mutableStateOf(false) }
+    var superAgentBoardCwd by remember { mutableStateOf<String?>(null) }
     var openingPluginSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
     var openingPluginPanel by remember { mutableStateOf<Pair<String, com.galiais.agent.engine.ChatArtifact>?>(null) }
     val homeBannerSlots = remember(hostPlugins) { app.extensions.activePluginUiSlots("home.banner") }
@@ -155,21 +160,60 @@ fun ConversationListScreen(
             .map { it.trim().trimEnd('/').ifEmpty { "/" } }.distinct()
             .groupingBy(::projectDisplayName).eachCount().filterValues { it > 1 }.keys
     }
+    var fullTextHits by remember { mutableStateOf<List<com.galiais.agent.engine.HistorySearchHit>>(emptyList()) }
+    var historySearchTruncated by remember { mutableStateOf(false) }
     var codexSearchHits by remember { mutableStateOf<List<ConversationSummary>>(emptyList()) }
-    var searchingCodex by remember { mutableStateOf(false) }
+    var searchingHistory by remember { mutableStateOf(false) }
+    var searchGeneration by remember { mutableStateOf(0) }
     var syncingAgy by remember { mutableStateOf(false) }
-    val allowsCodexSearch = !selectedFilter.startsWith("engine:") || selectedFilter == engineFilterKey(EngineKind.CODEX.id)
-    LaunchedEffect(query, runtime.ready, allowsCodexSearch) {
+    val searchTargetEngines = remember(selectedFilter) {
+        if (!selectedFilter.startsWith("engine:")) {
+            listOf("antigravity", "claude", "codex")
+        } else {
+            val eng = EngineKind.of(selectedFilter.removePrefix("engine:"))
+            when {
+                eng.isCodexFamily -> listOf("codex")
+                eng.isClaudeFamily -> listOf("claude")
+                eng.isAntigravityFamily -> listOf("antigravity")
+                else -> emptyList()
+            }
+        }
+    }
+    val allowsHistorySearch = searchTargetEngines.isNotEmpty()
+    LaunchedEffect(query, runtime.ready, searchTargetEngines) {
+        val gen = ++searchGeneration
         val clean = query.trim()
+        fullTextHits = emptyList()
+        historySearchTruncated = false
         codexSearchHits = emptyList()
-        if (!runtime.ready || clean.length < 2 || !allowsCodexSearch) {
-            searchingCodex = false
+        if (!runtime.ready || clean.length < 2 || !allowsHistorySearch) {
+            searchingHistory = false
             return@LaunchedEffect
         }
-        searchingCodex = true
+        searchingHistory = true
         delay(260L)
-        codexSearchHits = runCatching { app.conversations.codex.searchThreads(clean, limit = 25) }.getOrDefault(emptyList())
-        searchingCodex = false
+        val hubRes = try {
+            app.remoteConnections.searchHistoryDetailed(clean, engines = searchTargetEngines, limit = 30)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            com.galiais.agent.engine.HistorySearchResponse()
+        }
+        val codexExtra = if ("codex" in searchTargetEngines) {
+            try {
+                app.conversations.codex.searchThreads(clean, limit = 20)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else emptyList()
+        if (gen == searchGeneration) {
+            fullTextHits = hubRes.hits
+            historySearchTruncated = hubRes.truncated
+            codexSearchHits = codexExtra
+            searchingHistory = false
+        }
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -188,31 +232,63 @@ fun ConversationListScreen(
         }
     }
     val pendingKeys = remember(requests) { requests.mapNotNull { it.conversation }.toSet() }
-    val filterChips = remember(summaries, pendingKeys, selectedFilter) {
-        ensureSelectedFilterChip(buildConversationFilterChips(summaries, pendingKeys, selectedFilter), selectedFilter)
+    val scopedSummaries = remember(summaries, settings.activeWorkspaceScope, settings.agentProfiles, settings.linuxEnvs) {
+        filterSummariesByWorkspaceScope(summaries, settings.activeWorkspaceScope, settings, app.settings)
     }
-    val syncFiltered = remember(summaries, selectedFilter, query, pendingKeys) {
-        if (summaries.size <= 300) filterConversations(summaries, selectedFilter, query, pendingKeys) else null
+    val filterChips = remember(scopedSummaries, pendingKeys, selectedFilter) {
+        ensureSelectedFilterChip(buildConversationFilterChips(scopedSummaries, pendingKeys, selectedFilter), selectedFilter)
+    }
+    val syncFiltered = remember(scopedSummaries, selectedFilter, query, pendingKeys) {
+        if (scopedSummaries.size <= 300) filterConversations(scopedSummaries, selectedFilter, query, pendingKeys) else null
     }
     val filtered = syncFiltered ?: rememberRetainedBackgroundValue(
-        emptyList<ConversationSummary>(), Unit, summaries, selectedFilter, query, pendingKeys,
+        emptyList<ConversationSummary>(), Unit, scopedSummaries, selectedFilter, query, pendingKeys,
     ) {
-        filterConversations(summaries, selectedFilter, query, pendingKeys)
+        filterConversations(scopedSummaries, selectedFilter, query, pendingKeys)
     }.value
-    val extraCodexSearchHits by rememberRetainedBackgroundValue(
-        emptyList<ConversationSummary>(), Unit, codexSearchHits, summaries, filtered, selectedFilter, pendingKeys, query,
+    val extraHistorySearchHits by rememberRetainedBackgroundValue(
+        emptyList<Pair<ConversationSummary, com.galiais.agent.engine.HistorySearchHit?>>(),
+        Unit,
+        fullTextHits,
+        codexSearchHits,
+        summaries,
+        filtered,
+        selectedFilter,
+        pendingKeys,
+        query,
     ) {
         if (query.trim().length < 2) emptyList()
         else {
             val localRoutes = filtered.map { it.key.route }.toSet()
             val currentByRoute = summaries.distinctBy { it.key.route }.associateBy { it.key.route }
-            // Search responses omit running state; use the live list while keeping the history snippet.
-            val hits = codexSearchHits.map { hit ->
-                currentByRoute[hit.key.route]?.let { hit.copy(running = it.running) } ?: hit
+            val merged = linkedMapOf<String, Pair<ConversationSummary, com.galiais.agent.engine.HistorySearchHit?>>()
+            for (hit in fullTextHits) {
+                val key = ConversationKey(EngineKind.of(hit.engine), hit.sessionId)
+                if (key.route in localRoutes || key.route in merged) continue
+                val live = currentByRoute[key.route]
+                val summary = live?.copy(
+                    preview = hit.snippet.ifBlank { live.preview },
+                ) ?: ConversationSummary(
+                    key = key,
+                    title = hit.title.ifBlank { hit.sessionId },
+                    preview = hit.snippet,
+                    cwd = hit.cwd.ifBlank { null },
+                    updatedAt = hit.updatedAt,
+                )
+                merged[key.route] = summary to hit
             }
-            // The server already matched message history; a metadata query would discard those hits.
-            filterConversations(hits, selectedFilter, query = "", pendingKeys = pendingKeys)
-                .filterNot { it.key.route in localRoutes }
+            for (hit in codexSearchHits) {
+                if (hit.key.route in localRoutes || hit.key.route in merged) continue
+                val enriched = currentByRoute[hit.key.route]?.let { hit.copy(running = it.running) } ?: hit
+                merged[hit.key.route] = enriched to null
+            }
+            val allowedRoutes = filterConversations(
+                merged.values.map { it.first },
+                selectedFilter,
+                query = "",
+                pendingKeys = pendingKeys,
+            ).map { it.key.route }.toSet()
+            merged.values.filter { it.first.key.route in allowedRoutes }
         }
     }
     val syncProjectGroups = remember(filtered, settings.projects, activeFilterOrSearch) {
@@ -280,7 +356,7 @@ fun ConversationListScreen(
                     if (activeTickets > 0 || needsAct) {
                         CompactActionButton(
                             text = "编排 $activeTickets",
-                            onClick = { showSuperAgentBoard = true },
+                            onClick = { superAgentBoardCwd = settings.defaultCwd; showSuperAgentBoard = true },
                             danger = needsAct,
                         )
                     }
@@ -297,7 +373,7 @@ fun ConversationListScreen(
                 }
                 ConversationOverflowMenu("更多", showHomeMenu, { showHomeMenu = it }) {
                     if (runtime.ready) {
-                        GaliaisMenuRow("Super-Agent 编排看板", icon = GaliaisIcons.GitBranch, onClick = { showHomeMenu = false; showSuperAgentBoard = true })
+                        GaliaisMenuRow("Super-Agent 编排看板", icon = GaliaisIcons.GitBranch, onClick = { showHomeMenu = false; superAgentBoardCwd = settings.defaultCwd; showSuperAgentBoard = true })
                         GaliaisMenuRow("已归档会话", icon = GaliaisIcons.Archive, onClick = { showHomeMenu = false; showArchived = true })
                         GaliaisMenuRow(
                             title = if (syncingAgy) "同步 Antigravity 中…" else "同步原生 Antigravity 会话",
@@ -329,6 +405,7 @@ fun ConversationListScreen(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 )
             }
+            WorkspaceScopeSelectorBar(settings = settings, appSettings = app.settings)
             if (shouldShowConversationFilterBar(filterChips.first().count, filterChips, selectedFilter)) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth().selectableGroup(),
@@ -371,7 +448,7 @@ fun ConversationListScreen(
                             requests = requests,
                             tickets = tickets,
                             onOpenConversation = open,
-                            onOpenBoard = { showSuperAgentBoard = true },
+                            onOpenBoard = { superAgentBoardCwd = settings.defaultCwd; showSuperAgentBoard = true },
                         )
                     }
                 }
@@ -431,34 +508,63 @@ fun ConversationListScreen(
                     RequestCard(request, onConfigureDelegation = { configureDelegation = it }) { decision -> app.conversations.resolve(request, decision) }
                 }
 
-                if (allowsCodexSearch && query.isNotBlank() && (searchingCodex || extraCodexSearchHits.isNotEmpty())) {
-                    item(key = "codex-fulltext-header", contentType = "search_header") {
-                        Row(
+                if (allowsHistorySearch && query.isNotBlank() && (searchingHistory || extraHistorySearchHits.isNotEmpty())) {
+                    item(key = "history-fulltext-header", contentType = "search_header") {
+                        Column(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Text(
-                                if (searchingCodex) "正在检索 Codex 全历史消息…" else "Codex 全历史消息匹配（${extraCodexSearchHits.size}）",
+                                if (searchingHistory) "正在检索三引擎全历史消息…" else "全历史消息匹配 · ${extraHistorySearchHits.size}",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = G.codex,
+                                color = G.accent,
                                 fontWeight = FontWeight.SemiBold,
                             )
+                            if (!searchingHistory && historySearchTruncated) {
+                                Text(
+                                    "历史记录较多，已优先扫描最近会话；可细化关键词或筛选单个引擎",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = G.inkMuted,
+                                )
+                            }
                         }
                     }
-                    items(extraCodexSearchHits, key = { "codex-hit-${it.key.route}" }, contentType = { "conversation_row" }) { hit ->
+                    items(extraHistorySearchHits, key = { "history-hit-${it.first.key.route}" }, contentType = { "conversation_row" }) { (hitSummary, rawHit) ->
                         ConversationRow(
                             app = app,
-                            summary = hit,
-                            hasPendingRequest = hit.key in pendingKeys,
-                            open = open,
+                            summary = hitSummary,
+                            hasPendingRequest = hitSummary.key in pendingKeys,
+                            open = { targetKey ->
+                                if (rawHit != null && rawHit.engine == "antigravity" && !rawHit.localMatched) {
+                                    scope.launch {
+                                        app.conversations.notify("正在同步该原生 Antigravity 会话…")
+                                        runCatching {
+                                            app.conversations.hub.syncAgyNativeSessions(rawHit.cwd.ifBlank { settings.defaultCwd })
+                                            app.conversations.refresh()
+                                            val refreshed = app.remoteConnections.searchHistory(query.trim(), engines = listOf("antigravity"), limit = 20)
+                                            val resolved = refreshed.firstOrNull {
+                                                it.localMatched && (it.remoteSessionId == rawHit.remoteSessionId || it.sessionId == rawHit.sessionId)
+                                            }
+                                            if (resolved != null) {
+                                                open(ConversationKey(EngineKind.of("antigravity"), resolved.sessionId))
+                                            } else {
+                                                app.conversations.notify("已同步原生列表，请在会话列表中查看该记录")
+                                            }
+                                        }.onFailure { err ->
+                                            app.conversations.notify("打开原生会话失败：${err.message}")
+                                        }
+                                    }
+                                } else {
+                                    open(targetKey)
+                                }
+                            },
                             showCwd = true,
                             searchQuery = query,
                         )
                     }
                 }
 
-                if (activeFilterOrSearch && projectGroups.isEmpty() && extraCodexSearchHits.isEmpty() && !searchingCodex) {
+                if (activeFilterOrSearch && projectGroups.isEmpty() && extraHistorySearchHits.isEmpty() && !searchingHistory) {
                     item(key = "conversation-filter-empty") {
                         CrispCard(padding = PaddingValues(D.space(20.dp))) {
                             Column(
@@ -536,6 +642,7 @@ fun ConversationListScreen(
                             runtimeReady = runtime.ready,
                             onToggle = { app.settings.toggleProjectCollapsed(dir) },
                             onNewChat = { creating = PendingCreate(dir) },
+                            onOrchestrate = if (dir != UNASSIGNED_PROJECT) ({ superAgentBoardCwd = dir; showSuperAgentBoard = true }) else null,
                             onBrowseFiles = if (dir != UNASSIGNED_PROJECT) ({ onOpenDirectory(dir) }) else null,
                             onExportZip = if (dir != UNASSIGNED_PROJECT) ({
                                 exportingDir = dir
@@ -709,9 +816,10 @@ fun ConversationListScreen(
     if (showSuperAgentBoard) {
         SuperAgentBoardSheet(
             app = app,
-            defaultCwd = settings.defaultCwd,
+            defaultCwd = superAgentBoardCwd ?: settings.defaultCwd,
             onOpenConversation = open,
             onDismiss = { showSuperAgentBoard = false },
+            onOpenSettings = onOpenSuperAgentSettings,
         )
     }
     openingPluginSurface?.let { (pid, sid) ->
@@ -1002,7 +1110,10 @@ private fun ConversationRow(
     var renaming by remember { mutableStateOf(false) }
     var tagging by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
+    var copyingCrossEnv by remember { mutableStateOf(false) }
+    val rowSettings by app.settings.state.collectAsState()
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboard.current
 
     CrispCard(
         modifier = modifier,
@@ -1073,10 +1184,23 @@ private fun ConversationRow(
                         )
                     }
                 }
-                if (summary.parent != null || !summary.tag.isNullOrBlank() || !summary.gitBranch.isNullOrBlank() || hasPendingRequest) {
+                val isClonedAgent = remember(summary.key.engine.id) { AgentCatalog.isClonedProfile(summary.key.engine.id) }
+                val convLinuxEnvId = remember(summary.key.route) { app.settings.conversationLinuxEnvId(summary.key.route) }
+                val nonDefaultEnvName = remember(convLinuxEnvId, rowSettings.linuxEnvs) {
+                    if (convLinuxEnvId == com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID) null
+                    else rowSettings.linuxEnvs.firstOrNull { it.id == convLinuxEnvId }?.name ?: convLinuxEnvId
+                }
+                if (summary.parent != null || !summary.tag.isNullOrBlank() || !summary.gitBranch.isNullOrBlank() || hasPendingRequest || isClonedAgent || nonDefaultEnvName != null) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(D.space(6.dp)), verticalArrangement = Arrangement.spacedBy(D.space(2.dp))) {
+                        if (isClonedAgent) {
+                            TagPill(summary.key.engine.label, fg = G.onAccentContainer, bg = G.accentContainer)
+                        }
+                        nonDefaultEnvName?.let { envLabel ->
+                            TagPill(envLabel, fg = G.codex, bg = G.codexTint)
+                        }
                         when (summary.resolvedParentKind()) {
-                            ConversationParentKind.DELEGATION -> TagPill("子代理", fg = G.onAccentContainer, bg = G.accentContainer)
+                            ConversationParentKind.DELEGATION -> TagPill("委派", fg = G.onAccentContainer, bg = G.accentContainer)
+                            ConversationParentKind.SUBAGENT -> TagPill("子代理", fg = G.codex, bg = G.codexTint)
                             ConversationParentKind.FORK -> TagPill("分支", fg = G.inkMuted, bg = G.surfaceSubtle)
                             null -> Unit
                         }
@@ -1099,6 +1223,22 @@ private fun ConversationRow(
             Text(relativeTime(summary.updatedAt), style = MaterialTheme.typography.labelSmall, color = G.inkSubtle, maxLines = 1)
             ConversationOverflowMenu("「${summary.title}」的会话操作", menu, { menu = it }) {
                 GaliaisMenuRow(title = "重命名", icon = GaliaisIcons.Edit, onClick = { menu = false; renaming = true })
+                GaliaisMenuRow(
+                    title = "复制会话到其他环境",
+                    icon = GaliaisIcons.Copy,
+                    onClick = { menu = false; copyingCrossEnv = true },
+                )
+                GaliaisMenuRow(
+                    title = "复制会话链接",
+                    icon = GaliaisIcons.Link,
+                    onClick = {
+                        menu = false
+                        scope.launch {
+                            clipboard.setClipEntry(ClipData.newPlainText("session-link", summary.key.shortSessionLink).toClipEntry())
+                            app.conversations.notify("已复制会话短链：${summary.key.shortSessionLink}")
+                        }
+                    },
+                )
                 if (summary.key.engine == EngineKind.CLAUDE) {
                     GaliaisMenuRow(
                         title = if (summary.tag.isNullOrBlank()) "设置标签" else "编辑标签 (#${summary.tag})",
@@ -1139,6 +1279,17 @@ private fun ConversationRow(
         }
     }
 
+    if (copyingCrossEnv) {
+        SessionCopyDialog(
+            app = app,
+            source = summary,
+            onDismiss = { copyingCrossEnv = false },
+            onCopied = { copiedKey ->
+                copyingCrossEnv = false
+                open(copiedKey)
+            },
+        )
+    }
     if (renaming) {
         TextInputDialog("重命名会话", summary.title, onDismiss = { renaming = false }) {
             app.conversations.rename(summary.key, it)
@@ -1219,8 +1370,8 @@ private fun NewConversationSheet(
     val settings by app.settings.state.collectAsState()
     val hubStatuses by app.conversations.hub.statuses.collectAsState()
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
-    val installedAgents = remember(settings.customAgents, hubStatuses, hostPlugins, initial.engine) {
-        val builtins = AgentCatalog.all().filter { it.preinstalled || hubStatuses[it.id]?.installed == true }.map { it.engineKind }
+    val installedAgents = remember(settings.customAgents, settings.agentProfiles, hubStatuses, hostPlugins, initial.engine) {
+        val builtins = AgentCatalog.all().filter { it.preinstalled || AgentCatalog.isClonedProfile(it.id) || hubStatuses[it.id]?.installed == true }.map { it.engineKind }
         val pluginDrivers = if (hostPlugins.safeMode) emptyList() else hostPlugins.drivers
             .filter { it.executable && builtins.none { b -> b.id == it.id } }
             .map { EngineKind(it.id, it.name) }
@@ -1243,6 +1394,10 @@ private fun NewConversationSheet(
         mutableStateOf(initModel ?: settings.provider(initProvider)?.models?.firstOrNull() ?: "")
     }
     var providerMenu by remember { mutableStateOf(false) }
+    var selectedLinuxEnvId by remember(startEngine, settings.linuxEnvs, settings.agentProfiles) {
+        val prof = settings.agentProfiles.firstOrNull { it.id == startEngine.id }
+        mutableStateOf(prof?.defaultLinuxEnvId ?: settings.linuxEnvs.firstOrNull { it.isDefault }?.id ?: com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID)
+    }
     var cwd by remember { mutableStateOf(initial.cwd) }
     var trust by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -1323,6 +1478,9 @@ private fun NewConversationSheet(
                             val nextProvider = settings.defaultProviderIdFor(item)
                             providerId = nextProvider
                             model = settings.defaultModelFor(item) ?: settings.provider(nextProvider)?.models?.firstOrNull() ?: ""
+                            settings.agentProfiles.firstOrNull { it.id == item.id }?.let { prof ->
+                                selectedLinuxEnvId = prof.defaultLinuxEnvId
+                            }
                         },
                     )
                 }
@@ -1407,6 +1565,21 @@ private fun NewConversationSheet(
                     }
                 }
             }
+            }
+
+            if (settings.linuxEnvs.size > 1) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("运行 Linux 环境", style = MaterialTheme.typography.labelMedium, color = G.inkMuted)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        settings.linuxEnvs.forEach { env ->
+                            SelectableChip(
+                                text = env.name,
+                                selected = selectedLinuxEnvId == env.id,
+                                onClick = { selectedLinuxEnvId = env.id },
+                            )
+                        }
+                    }
+                }
             }
 
             // 项目工作目录（支持快捷切换已添加项目）
@@ -1506,16 +1679,16 @@ private fun NewConversationSheet(
                                     val keys = app.conversations.createArena(ordered, path, arenaPrompt)
                                     onCreated(keys.first())
                                 } else {
-                                    onCreated(
-                                        app.conversations.create(
-                                            engine,
-                                            path,
-                                            CreateOptions(
-                                                providerId = providerId ?: "",
-                                                model = model.trim().ifBlank { null },
-                                            ),
+                                    val created = app.conversations.create(
+                                        engine,
+                                        path,
+                                        CreateOptions(
+                                            providerId = providerId ?: "",
+                                            model = model.trim().ifBlank { null },
                                         ),
                                     )
+                                    app.settings.setConversationLinuxEnvId(created.route, selectedLinuxEnvId)
+                                    onCreated(created)
                                 }
                             } catch (error: Exception) {
                                 app.conversations.notify("新建会话失败：${error.message}")

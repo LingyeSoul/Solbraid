@@ -25,7 +25,8 @@ internal fun isValidRpcTimeoutMs(timeoutMs: Long): Boolean =
 
 class CliRpcConnection(private val context: Context, private val event: (JSONObject) -> Unit,
     private val stopped: (String) -> Unit, private val launcher: String = "launch-engine.sh",
-    private val mode: String = RUNTIME_MODE_ROOT) : AutoCloseable {
+    private val mode: String = RUNTIME_MODE_ROOT,
+    private val arguments: List<String> = emptyList()) : AutoCloseable {
     companion object {
         const val NO_TIMEOUT_MS = 0L
         const val MAX_TIMEOUT_MS = 1_800_000L
@@ -54,8 +55,9 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
         require(launcher in setOf(
             "launch-engine.sh", "launch-claude.sh", "launch-gateway.sh", "launch-agent-hub.sh",
             "launch-engine-proot.sh", "launch-claude-proot.sh", "launch-gateway-proot.sh", "launch-agent-hub-proot.sh",
+            "run-linux.sh", "run-proot.sh",
         )) { "未知引擎启动器" }
-        val managed = launchPlatformProcess(context, mode, File(context.filesDir, "vm-runtime/$launcher"))
+        val managed = launchPlatformProcess(context, mode, File(context.filesDir, "vm-runtime/$launcher"), arguments)
         ownedProcess = managed
         val child = managed.process
         process = child
