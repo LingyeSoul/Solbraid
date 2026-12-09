@@ -1497,6 +1497,19 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         persistOptions(key)
     }
 
+    fun setWebSearch(key: ConversationKey, mode: String?) = launchOperation("切换网页搜索失败") {
+        when (key.engine) {
+            // Codex 只在 thread/start 时读取 web_search，会话进行中仅更新状态供续跑/分叉使用。
+            EngineKind.CODEX -> {
+                require(mode == null || mode in CODEX_WEB_SEARCH_MODES) { "Codex 网页搜索仅支持默认、关闭、缓存或实时" }
+                update(key) { it.copy(webSearch = mode) }
+            }
+            EngineKind.CLAUDE -> claude.setWebSearch(key, mode)
+            else -> throw IllegalArgumentException("当前引擎暂不支持网页搜索配置")
+        }
+        persistOptions(key)
+    }
+
     /**
      * 按目标引擎与服务商解析模型列表（供子代理委派、设置与审批卡复用）：
      * - [providerId] == null：遵循该引擎在设置中的默认服务商；

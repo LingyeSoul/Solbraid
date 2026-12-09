@@ -300,8 +300,11 @@ internal fun resolveDelegationLaunchConfig(
             else settings.claudeFastMode.takeIf { useTargetModelDefaults },
         collaborationMode = if (target == EngineKind.CODEX) (if (sameEngineAsParent) parentState?.collaborationMode else null)
             ?: settings.codexCollaborationMode else null,
-        webSearch = if (target == EngineKind.CODEX) (if (sameEngineAsParent) parentState?.webSearch else null)
-            ?: settings.codexWebSearch else null,
+        webSearch = when (target) {
+            EngineKind.CODEX -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.codexWebSearch
+            EngineKind.CLAUDE -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.claudeWebSearch
+            else -> null
+        },
         // 已解析的 null 也是快照的一部分，创建时不能再次混入后来改变的全局默认。
         inheritConfiguration = true,
     )

@@ -709,6 +709,9 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             return ToolCallMeta("手机文件", str("hostPath", "guestPath", "operation") ?: "list", "codex", ToolCallKind.MOBILE)
         lower.endsWith("solbraid_mobile_host") ->
             return ToolCallMeta("宿主底层", str("command", "service", "operation") ?: "host", "warning", ToolCallKind.TERMINAL)
+        // The host-side search proxy runs locally; render it as a native web search card.
+        lower.endsWith("mcp__websearch__web_search") ->
+            return ToolCallMeta("网页搜索", str("query") ?: plainFallback ?: "搜索网页", "claude", ToolCallKind.WEB_SEARCH)
     }
     val isTrueMcp = lower.startsWith("mcp__") ||
         lower.startsWith("mcp_") ||

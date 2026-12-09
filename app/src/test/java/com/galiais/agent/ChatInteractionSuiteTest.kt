@@ -268,6 +268,14 @@ class ChatInteractionSuiteTest {
     }
 
     @Test
+    fun `describeToolCall renders the host web-search proxy as a web search, not MCP`() {
+        val proxied = describeToolCall("mcp__websearch__web_search", """{"query":"kotlin 2.2 release"}""")
+        assertEquals(ToolCallKind.WEB_SEARCH, proxied.kind)
+        assertEquals("网页搜索", proxied.badge)
+        assertEquals("kotlin 2.2 release", proxied.summary)
+    }
+
+    @Test
     fun `normalizeAcpMetaToolName strips Run prefix for Antigravity steps and focus`() {
         assertEquals("update_steps", normalizeAcpMetaToolName("Run update_steps"))
         assertEquals("update_focus", normalizeAcpMetaToolName("Run update_focus"))

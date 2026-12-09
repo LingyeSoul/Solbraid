@@ -207,6 +207,7 @@
     "plugin-worker-host.mjs",
     "ai-reviewer.mjs",
     "download-network.mjs",
+    "web-search-proxy.mjs",
     "env-ssh-hub.mjs",
     "computer-use-hub.mjs",
     "computer-use-builder.mjs",

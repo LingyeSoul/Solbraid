@@ -70,6 +70,7 @@ import com.galiais.agent.engine.RateLimitSummary
 import com.galiais.agent.engine.RoutingGroup
 import com.galiais.agent.engine.RoutingTarget
 import com.galiais.agent.engine.SkillSummary
+import com.galiais.agent.engine.WEB_SEARCH_APIS
 import com.galiais.agent.engine.exportProvidersBundleJson
 import com.galiais.agent.engine.newProviderId
 import com.galiais.agent.engine.parseProvidersBundleJson
@@ -1234,6 +1235,8 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
     var claudeOauthInput by remember { mutableStateOf("") }
     var claudeUrl by remember(settings.claudeBaseUrl) { mutableStateOf(settings.claudeBaseUrl ?: "") }
     var claudeModel by remember(settings.claudeModel) { mutableStateOf(settings.claudeModel ?: "") }
+    var webSearchKey by remember { mutableStateOf("") }
+    var webSearchUrl by remember(settings.webSearchUrl) { mutableStateOf(settings.webSearchUrl) }
     var addingProject by remember { mutableStateOf(false) }
 
     fun report(action: String, block: suspend () -> Unit) = scope.launch {
@@ -1497,6 +1500,8 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                         app.settings.setClaudeFastMode(it?.toBooleanStrict())
                     }
                 }
+                AgentOptionChips("网页搜索", listOf(null to "默认", "disabled" to "关闭", "live" to "实时"),
+                    settings.claudeWebSearch, app.settings::setClaudeWebSearch)
                 Hairline()
                 AgentOptionChips(
                     title = "Prompt 缓存窗口",
@@ -1509,6 +1514,70 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                     subtitle = "在提交信息中附带 Co-Authored-By",
                     checked = settings.claudeCommitAttribution,
                     onCheckedChange = { app.settings.setClaudeCommitAttribution(it) },
+                )
+            }
+        }
+
+        SectionLabel("网页搜索代搜")
+        CrispCard {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsToggleRow(
+                    title = "由本机代搜",
+                    subtitle = "自定义服务商的上游无法联网时，由本机调用搜索 API，把找到的网页交给模型",
+                    checked = settings.webSearchEnabled,
+                    onCheckedChange = app.settings::setWebSearchEnabled,
+                )
+                AgentOptionChips(
+                    "搜索 API",
+                    listOf("none" to "关闭") + WEB_SEARCH_APIS,
+                    settings.webSearchApi,
+                ) { app.settings.setWebSearchApi(it ?: "none") }
+                GaliaisTextField(
+                    value = webSearchUrl,
+                    onValueChange = { webSearchUrl = it.trim() },
+                    label = { Text("完整 API 地址（自定义服务填写，官方留空）") },
+                    singleLine = true,
+                    shape = D.fieldShape,
+                    colors = galiaisTextFieldColors(),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    if (settings.hasWebSearchKey) "已保存搜索 API Key" else "输入搜索 API Key（SearXNG 可留空）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (settings.hasWebSearchKey) G.success else G.inkMuted,
+                )
+                GaliaisTextField(
+                    value = webSearchKey,
+                    onValueChange = { webSearchKey = it.trim() },
+                    label = { Text("搜索 API Key") },
+                    singleLine = true,
+                    shape = D.fieldShape,
+                    colors = galiaisTextFieldColors(),
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PrimaryPillButton(
+                        text = "保存代搜设置",
+                        enabled = webSearchKey.isNotBlank() || webSearchUrl != settings.webSearchUrl,
+                        onClick = {
+                            report("保存失败") {
+                                app.settings.setWebSearchUrl(webSearchUrl)
+                                if (webSearchKey.isNotBlank()) app.settings.setWebSearchApiKey(webSearchKey)
+                                webSearchKey = ""
+                                app.conversations.notify("已保存，新会话生效")
+                            }
+                        },
+                    )
+                    if (settings.hasWebSearchKey) {
+                        SecondaryPillButton("删除密钥", danger = true, onClick = { app.settings.setWebSearchApiKey(null) })
+                    }
+                }
+                Text(
+                    "Tavily / Brave / Exa / Firecrawl / DeepSeek / 火山豆包等填写 Key；搜索记录不会进入对话上下文。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = G.inkSubtle,
                 )
             }
         }

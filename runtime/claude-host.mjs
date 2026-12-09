@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import {randomUUID} from "node:crypto";
+import {randomUUID, createHash} from "node:crypto";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
 import {loadMcpServersForClaude} from "./extension-sync.mjs";
@@ -17,6 +17,7 @@ import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {createDelegateMcpHandler} from "./delegate-mcp.mjs";
 import {createPluginControlMcpHandler} from "./plugin-mcp.mjs";
 import {callHostControl} from "./solbraid-ctl-client.mjs";
+import {normalizeWebSearchConfig, webSearchConfigured, createWebSearchMcpHandler, WEB_SEARCH_TOOL_NAME} from "./web-search-proxy.mjs";
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
 let installation = await resolveCliInstallation("claude");
 let sdkDirectory = installation.sdkDirectory;
@@ -87,6 +88,23 @@ const ARTIFACTS_APPEND_PROMPT = [
   "Supported MIME_TYPE values: text/html (offline single-file HTML/CSS/JS, zero external CDN links), image/svg+xml (clean standalone SVG with viewBox), application/vnd.ant.mermaid (Mermaid flowchart/sequence/state/class/er/pie/gantt/mindmap/xychart-beta), text/latex (complete LaTeX document or formula sheet), application/vnd.ant.react (self-contained JSX component), text/markdown, text/csv.",
   "Reuse the same identifier when revising an existing artifact so Solbraid tracks versions cleanly. For normal code edits in the repository, continue using file tools as usual.",
 ].join("\n");
+
+/**
+ * The custom provider's backend can't search by itself, so the CLI gets a
+ * plain function tool and the host searches. Claude Code's own WebSearch is
+ * disallowed at open, since it would send a server tool the backend rejects.
+ */
+const PROXIED_WEB_SEARCH_APPEND_PROMPT = [
+  ARTIFACTS_APPEND_PROMPT,
+  "",
+  "Web search is available through the `web_search` tool, which runs in the host and answers with the pages it found, each with its URL. Never claim you searched without calling it, and cite the URLs you use.",
+].join("\n");
+
+/** The search tool's in-process MCP server; its config is held for the session's life. */
+function webSearchToolServer(searchConfig, configError) {
+  return createInProcessSdkMcpServer("websearch", createWebSearchMcpHandler(searchConfig, configError), {alwaysLoad: true, timeout: 2 * 60 * 1000});
+}
+
 const maximumFrame = 8 * 1024 * 1024 - 1024;
 const sessions = new Map(), prompts = new Map(), opening = new Set(), operations = new Set();
 const prewarmedSpares = new Map(); // cwd -> {spare, createdAt, cwd}
@@ -526,6 +544,55 @@ function withStderrContext(message, stderrTail) {
   return `${message}（stderr: ${tail}）`;
 }
 
+// null means "follow the CLI defaults"; only an explicit "disabled" is normalized.
+const CLAUDE_WEB_SEARCH_MODES = new Set(["disabled", "live"]);
+const WEB_SEARCH_TOOLS = new Set(["WebSearch", "WebFetch"]);
+
+function webSearchMode(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!CLAUDE_WEB_SEARCH_MODES.has(raw)) throw new Error(`Invalid web search mode: ${JSON.stringify(raw)}`);
+  return raw;
+}
+
+/**
+ * Apply a live web-search switch to a connected session without reopening it.
+ * A proxied session's search is the host's own tool, whose calls are refused
+ * by canUseTool while search is off; the CLI's tool set stays as it opened.
+ */
+async function applyWebSearchMode(session, mode) {
+  if (!session.hostWebSearch) {
+    const options = mode === "disabled"
+      ? {disallowedTools: [...WEB_SEARCH_TOOLS]}
+      : {disallowedTools: [], allowedTools: ["WebSearch"]};
+    await session.query.applyFlagSettings(options);
+  }
+  session.webSearch = mode;
+}
+
+/**
+ * The web-search config the app sent with the session, and why it is unusable.
+ * A damaged config doesn't block the conversation: the search tool answers
+ * with the error, which names what to fix.
+ */
+function resolveWebSearchConfig(params) {
+  try {
+    return {config: normalizeWebSearchConfig(params.webSearchConfig ?? {}), error: ""};
+  } catch (error) {
+    return {config: null, error: `网页搜索配置无效：${error?.message || error}`};
+  }
+}
+
+/** Whether the host searches in place of the CLI: a custom provider, a search API set up, and search not turned off. */
+function proxiedWebSearchFor(params) {
+  if (params.customProvider !== true || webSearchMode(params.webSearch) === "disabled") return false;
+  return params.webSearchError !== "" || webSearchConfigured(params.webSearchConfig);
+}
+
+/** Short digest of a config's key for the session fingerprint; the key itself is never put there. */
+function webSearchKeyDigest(config) {
+  return config.key ? createHash("sha256").update(config.key).digest("hex").slice(0, 16) : "";
+}
+
 function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay) {
   return JSON.stringify({
     cwd,
@@ -536,6 +603,12 @@ function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDispl
     effort: params.effort ?? null,
     thinkingDisplay,
     fastMode: params.fastMode ?? null,
+    webSearch: webSearchMode(params.webSearch),
+    proxiedWebSearch: proxiedWebSearchFor(params),
+    webSearchApi: params.webSearchConfig?.api ?? "",
+    webSearchUrl: params.webSearchConfig?.url ?? "",
+    webSearchKey: webSearchKeyDigest(params.webSearchConfig ?? {}),
+    webSearchConfigError: params.webSearchError !== "",
     allowDelegation: params.allowDelegation === true,
     promptCacheTtl: params.promptCacheTtl ?? "",
     commitAttribution: params.commitAttribution !== false,
@@ -667,6 +740,14 @@ async function openSession(params) {
   if (thinkingDisplay !== null && !["summarized","omitted","highlights"].includes(thinkingDisplay)) throw new Error("Invalid thinking display mode");
   if (params.fastMode !== undefined && params.fastMode !== null && typeof params.fastMode !== "boolean") throw new Error("Invalid fast mode setting");
 
+  // Reattach paths that omit webSearch (e.g. rehydration) reuse the live session's mode, so the fingerprint cannot silently re-enable search.
+  const liveExisting = sessions.get(id);
+  if (params.webSearch === undefined && liveExisting && !liveExisting.closed && liveExisting.query && liveExisting.webSearch !== undefined) {
+    params.webSearch = liveExisting.webSearch;
+  }
+  const webSearchConfig = resolveWebSearchConfig(params);
+  params.webSearchConfig = webSearchConfig.config;
+  params.webSearchError = webSearchConfig.error;
   const configFingerprint = buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay);
 
   // 幂等重连：Android UI 重启或从后台恢复连接时，若常驻守护进程仍持有同一会话且配置未变，直接平滑复接而不报错。
@@ -701,7 +782,7 @@ async function openSession(params) {
   opening.add(id);
   let session;
   try {
-    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint};
+    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint,webSearch:webSearchMode(params.webSearch)};
     if (closing) throw new Error("Claude Code startup was cancelled");
     sessions.set(id,session);
     const mcpServers = {};
@@ -731,9 +812,19 @@ async function openSession(params) {
     } else {
       env.SOLBRAID_DELEGATE_DISABLED = "1";
     }
-    const systemPrompt = params.artifactsEnabled === false
-      ? {type:"preset",preset:"claude_code"}
-      : {type:"preset",preset:"claude_code",append:ARTIFACTS_APPEND_PROMPT};
+    const proxiedSearch = proxiedWebSearchFor(params);
+    const systemPrompt = proxiedSearch
+      ? {type:"preset",preset:"claude_code",append:PROXIED_WEB_SEARCH_APPEND_PROMPT}
+      : params.artifactsEnabled === false
+        ? {type:"preset",preset:"claude_code"}
+        : {type:"preset",preset:"claude_code",append:ARTIFACTS_APPEND_PROMPT};
+    if (proxiedSearch) {
+      // The CLI calls this tool as mcp__<server>__<tool>; canUseTool sees that name.
+      const searchServer = webSearchToolServer(params.webSearchConfig, params.webSearchError);
+      session.inProcessSdkServers.push(searchServer);
+      mcpServers.websearch = searchServer;
+      session.hostWebSearch = `mcp__websearch__${WEB_SEARCH_TOOL_NAME}`;
+    }
     if (!env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS) {
       env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS = "1";
     }
@@ -769,6 +860,7 @@ async function openSession(params) {
       mcpServersDelivery:"initialize",
       promptSuggestions:params.promptSuggestions === true,
       ...(additionalDirs.length ? {additionalDirectories:additionalDirs} : {}),
+      ...(proxiedSearch ? {disallowedTools: ["WebSearch"]} : {}),
       ...(typeof params.fallbackModel === "string" && params.fallbackModel.trim() ? {fallbackModel:string(params.fallbackModel,"fallback model",256)} : {}),
       ...(typeof params.maxBudgetUsd === "number" && Number.isFinite(params.maxBudgetUsd) && params.maxBudgetUsd > 0 ? {maxBudgetUsd:params.maxBudgetUsd} : {}),
       stderr:chunk=>appendStderrTail(session, chunk),
@@ -792,6 +884,15 @@ async function openSession(params) {
         }
         // 委派工具本身会再向用户发起确认，这里不重复询问。
         if (delegateTools.has(toolName) && session.delegation) return {behavior:"allow"};
+        // Web search is gated before any permission prompt so "disabled" needs no user interaction.
+        if (WEB_SEARCH_TOOLS.has(toolName) && session.webSearch === "disabled") {
+          return {behavior:"deny", message:"Web search is disabled for this session. Enable it in the session options to use WebSearch or WebFetch."};
+        }
+        // The host-side search is always available unless the session turned search off.
+        if (toolName === session.hostWebSearch) {
+          if (session.webSearch === "disabled") return {behavior:"deny", message:"Web search is disabled for this session. Enable it in the session options to search the web."};
+          return {behavior:"allow"};
+        }
         return ask(session,"permission",{toolName,input,...details},signal);
       },
       onElicitation:(request,{signal})=>ask(session,"elicitation",{request},signal),
@@ -1353,6 +1454,14 @@ async function dispatch(method, params) {
       const sess = getSession(params);
       if (sess.query) await sess.query.applyFlagSettings({fastMode:params.enabled});
       return {};
+    }
+    case "session/setWebSearch": {
+      const sess = getSession(params);
+      if (!sess.query) throw new Error("会话尚未就绪，无法切换网页搜索");
+      if (sess.isRemote) throw new Error("远端 Claude 会话不支持在线切换网页搜索，请新建会话后设置");
+      const mode = webSearchMode(params.mode);
+      await applyWebSearchMode(sess, mode);
+      return {webSearch: mode};
     }
     case "model/list": {
       const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);

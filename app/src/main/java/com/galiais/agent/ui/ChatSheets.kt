@@ -575,8 +575,15 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
             ) {
                 if (it != null) repo.setCollaborationMode(key, it)
             }
-        } else if (key.engine == EngineKind.CLAUDE && (model?.supportsFastMode == true || !state?.fastModeDisabledReason.isNullOrBlank())) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            AgentOptionChips(
+                "网页搜索",
+                listOf(null to "默认", "disabled" to "关闭", "cached" to "缓存", "live" to "实时"),
+                state?.webSearch ?: settings.codexWebSearch,
+                enabled = true,
+                compact = compact,
+            ) { repo.setWebSearch(key, it) }
+        } else if (key.engine == EngineKind.CLAUDE) {
+            Column(verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
                 if (model?.supportsFastMode == true) {
                     AgentOptionChips(
                         "快速模式",
@@ -591,6 +598,13 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                 state?.fastModeDisabledReason?.takeIf { it.isNotBlank() }?.let { reason ->
                     Text("Fast Mode 不可用原因：$reason", style = MaterialTheme.typography.labelSmall, color = G.warning)
                 }
+                AgentOptionChips(
+                    "网页搜索",
+                    listOf(null to "默认", "disabled" to "关闭", "live" to "实时"),
+                    state?.webSearch ?: settings.claudeWebSearch,
+                    enabled = true,
+                    compact = compact,
+                ) { repo.setWebSearch(key, it) }
             }
         } else if (!builtin) {
             if (!isAgy && thoughtOpt != null && thoughtOpt.options.isNotEmpty()) {

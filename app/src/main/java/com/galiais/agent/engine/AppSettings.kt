@@ -34,6 +34,12 @@ data class SettingsState(
     val claudeModel: String? = null,
     val claudeEffort: String? = null,
     val claudeFastMode: Boolean? = null,
+    val claudeWebSearch: String? = null,
+    /** Host-side web search for a custom Claude provider whose upstream cannot search. */
+    val webSearchEnabled: Boolean = true,
+    val webSearchApi: String = "none",
+    val webSearchUrl: String = "",
+    val hasWebSearchKey: Boolean = false,
     val claudeThinkingDisplay: String = "summarized",
     val claudePromptCacheTtl: String? = null,
     val claudeCommitAttribution: Boolean = true,
@@ -473,6 +479,25 @@ val CLAUDE_PERMISSION_MODES = setOf("default", "acceptEdits", "plan", "auto", "b
 val REASONING_SUMMARIES = setOf("auto", "concise", "detailed", "none")
 val CODEX_COLLABORATION_MODES = setOf("default", "plan")
 val CODEX_WEB_SEARCH_MODES = setOf("disabled", "cached", "live")
+/** Claude Code has no cached web index: search is either hard-disabled or live. */
+val CLAUDE_WEB_SEARCH_MODES = setOf("disabled", "live")
+
+/** Search APIs for the host-side search; ids match BASE_VENDORS in runtime/web-search-proxy.mjs. */
+val WEB_SEARCH_APIS = listOf(
+    "tavily" to "Tavily",
+    "brave" to "Brave",
+    "exa" to "Exa",
+    "firecrawl" to "Firecrawl",
+    "deepseek" to "DeepSeek",
+    "ollama" to "Ollama",
+    "volcengine" to "火山豆包",
+    "jina" to "Jina",
+    "contextdev" to "Context.dev",
+    "you" to "You.com",
+    "tinyfish" to "TinyFish",
+    "searxng" to "SearXNG",
+)
+val WEB_SEARCH_API_IDS = WEB_SEARCH_APIS.map { it.first }.toSet()
 val CLAUDE_THINKING_DISPLAYS = setOf("summarized", "omitted")
 val CLAUDE_CACHE_TTLS = setOf("5m", "1h")
 val ANTIGRAVITY_PERMISSION_MODES = setOf("default", "accept-edits", "auto", "plan", "bypass")
@@ -599,6 +624,11 @@ class AppSettings(context: Context) {
             claudeModel = prefs.getString("claude.model", null),
             claudeEffort = prefs.getString("claude.effort", null),
             claudeFastMode = if (prefs.contains("claude.fastMode")) prefs.getBoolean("claude.fastMode", false) else null,
+            claudeWebSearch = prefs.getString("claude.webSearch", null)?.takeIf { it in CLAUDE_WEB_SEARCH_MODES },
+            webSearchEnabled = prefs.getBoolean("webSearch.enabled", true),
+            webSearchApi = prefs.getString("webSearch.api", "none")?.takeIf { it == "none" || it in WEB_SEARCH_API_IDS } ?: "none",
+            webSearchUrl = prefs.getString("webSearch.url", null).orEmpty(),
+            hasWebSearchKey = prefs.contains(SECRET_PREFIX + "webSearch.apiKey"),
             claudeThinkingDisplay = prefs.getString("claude.thinkingDisplay", "summarized")?.takeIf { it in CLAUDE_THINKING_DISPLAYS } ?: "summarized",
             claudePromptCacheTtl = prefs.getString("claude.promptCacheTtl", null)?.takeIf { it in CLAUDE_CACHE_TTLS },
             claudeCommitAttribution = prefs.getBoolean("claude.commitAttribution", true),
@@ -800,6 +830,21 @@ class AppSettings(context: Context) {
     }
     fun setClaudeEffort(value: String?) = edit { putOrRemove("claude.effort", value?.takeIf { it.isNotBlank() }) }
     fun setClaudeFastMode(value: Boolean?) = edit { if (value == null) remove("claude.fastMode") else putBoolean("claude.fastMode", value) }
+    fun setClaudeWebSearch(value: String?) { require(value == null || value in CLAUDE_WEB_SEARCH_MODES); edit { putOrRemove("claude.webSearch", value) } }
+    fun setWebSearchEnabled(value: Boolean) = edit { putBoolean("webSearch.enabled", value) }
+    fun setWebSearchApi(value: String) {
+        require(value == "none" || value in WEB_SEARCH_API_IDS) { "未知的网页搜索 API" }
+        edit { putString("webSearch.api", value) }
+    }
+    fun setWebSearchUrl(value: String?) = edit {
+        putOrRemove("webSearch.url", value?.trim()?.takeIf { it.isNotEmpty() })
+    }
+    fun webSearchApiKey(): String? = prefs.getString(SECRET_PREFIX + "webSearch.apiKey", null)?.let(::decrypt)
+    fun setWebSearchApiKey(value: String?) {
+        val key = value?.trim()?.takeIf { it.isNotEmpty() }
+        require(key == null || (key.length <= 4096 && !key.contains('\n') && !key.contains('\r'))) { "搜索 API Key 格式无效" }
+        edit { putOrRemove(SECRET_PREFIX + "webSearch.apiKey", key?.let(::encrypt)) }
+    }
     fun setClaudeThinkingDisplay(value: String) { require(value in CLAUDE_THINKING_DISPLAYS); edit { putString("claude.thinkingDisplay", value) } }
     fun setClaudePromptCacheTtl(value: String?) { require(value == null || value in CLAUDE_CACHE_TTLS); edit { putOrRemove("claude.promptCacheTtl", value) } }
     fun setClaudeCommitAttribution(value: Boolean) = edit { putBoolean("claude.commitAttribution", value) }
