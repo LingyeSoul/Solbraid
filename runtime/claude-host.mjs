@@ -18,6 +18,7 @@ import {createDelegateMcpHandler} from "./delegate-mcp.mjs";
 import {createPluginControlMcpHandler} from "./plugin-mcp.mjs";
 import {callHostControl} from "./solbraid-ctl-client.mjs";
 import {normalizeWebSearchConfig, webSearchConfigured, createWebSearchMcpHandler, WEB_SEARCH_TOOL_NAME} from "./web-search-proxy.mjs";
+import {WEB_FETCH_TOOL_NAME} from "./web-fetch-proxy.mjs";
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
 let installation = await resolveCliInstallation("claude");
 let sdkDirectory = installation.sdkDirectory;
@@ -99,6 +100,7 @@ const PROXIED_WEB_SEARCH_APPEND_PROMPT = [
   ARTIFACTS_APPEND_PROMPT,
   "",
   "Web search is available through the `web_search` tool, which runs in the host and answers with the pages it found, each with its URL. Never claim you searched without calling it, and cite the URLs you use.",
+  "A page can be read with the `web_fetch` tool, which runs in the host and returns the page's text (HTML as Markdown). A long page comes in parts: call it again with `offset` to read on.",
 ].join("\n");
 
 /** The search tool's in-process MCP server; its config is held for the session's life. */
@@ -860,6 +862,7 @@ async function openSession(params) {
       session.inProcessSdkServers.push(searchServer);
       mcpServers.websearch = searchServer;
       session.hostWebSearch = `mcp__websearch__${WEB_SEARCH_TOOL_NAME}`;
+      session.hostWebFetch = `mcp__websearch__${WEB_FETCH_TOOL_NAME}`;
     }
     if (!env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS) {
       env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS = "1";
@@ -897,7 +900,7 @@ async function openSession(params) {
       mcpServersDelivery:"initialize",
       promptSuggestions:params.promptSuggestions === true,
       ...(additionalDirs.length ? {additionalDirectories:additionalDirs} : {}),
-      ...(proxiedSearch ? {disallowedTools: ["WebSearch"]} : {}),
+      ...(proxiedSearch ? {disallowedTools: [...WEB_SEARCH_TOOLS]} : {}),
       ...(typeof params.fallbackModel === "string" && params.fallbackModel.trim() ? {fallbackModel:string(params.fallbackModel,"fallback model",256)} : {}),
       ...(typeof params.maxBudgetUsd === "number" && Number.isFinite(params.maxBudgetUsd) && params.maxBudgetUsd > 0 ? {maxBudgetUsd:params.maxBudgetUsd} : {}),
       stderr:chunk=>appendStderrTail(session, chunk),
@@ -925,9 +928,9 @@ async function openSession(params) {
         if (WEB_SEARCH_TOOLS.has(toolName) && session.webSearch === "disabled") {
           return {behavior:"deny", message:"Web search is disabled for this session. Enable it in the session options to use WebSearch or WebFetch."};
         }
-        // The host-side search is always available unless the session turned search off.
-        if (toolName === session.hostWebSearch) {
-          if (session.webSearch === "disabled") return {behavior:"deny", message:"Web search is disabled for this session. Enable it in the session options to search the web."};
+        // The host-side web tools are always available unless the session turned search off.
+        if (toolName === session.hostWebSearch || toolName === session.hostWebFetch) {
+          if (session.webSearch === "disabled") return {behavior:"deny", message:"Web access is disabled for this session. Enable web search in the session options to search or fetch pages."};
           return {behavior:"allow"};
         }
         return ask(session,"permission",{toolName,input,...details},signal);

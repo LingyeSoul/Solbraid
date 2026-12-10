@@ -1,18 +1,24 @@
 /**
- * Server-side web search for models reached through a custom provider whose
- * backend can't search by itself (magpie's old "web_search 代搜", #419).
+ * Server-side web tools for models reached through a custom provider whose
+ * backend can't search or fetch by itself (magpie's old "web_search 代搜",
+ * #419).
  *
- * The Claude CLI is given a plain `web_search` function tool instead of
- * Anthropic's server tool (`web_search_20250305`), whose calls a third-party
- * Anthropic-compatible endpoint would reject. This module runs the searches
- * in the host and hands the pages back to the model as the tool's ordinary
- * output. Each page's title, address and what it says go to the model as the
- * search API returned them; no model is asked to read a page first.
+ * The Claude CLI is given plain `web_search` and `web_fetch` function tools
+ * instead of Anthropic's server tools (`web_search_20250305`,
+ * `web_fetch_20250910`), whose calls a third-party Anthropic-compatible
+ * endpoint would reject. This module runs the searches in the host and hands
+ * the pages back to the model as the tool's ordinary output. Each page's
+ * title, address and what it says go to the model as the search API returned
+ * them; no model is asked to read a page first.
  *
- * Only the search *result* reaches the model, never the query: the query is
- * the tool's JSON argument, so a provider that can't see it can't search for
- * it.
+ * `web_fetch` reads the page the agent names with the host's own fetch
+ * (web-fetch-proxy.mjs), from public addresses only. Only the tool *result*
+ * reaches the model, never the query or URL on the provider's side: both are
+ * the tool's JSON arguments, so a provider that can't see them can't search
+ * or fetch for them.
  */
+
+import {webFetch, WEB_FETCH_TOOL_NAME, WEB_FETCH_TOOL_SPEC} from "./web-fetch-proxy.mjs";
 
 /** How many pages a search is asked for when the tool names no count. */
 export const DEFAULT_SEARCH_COUNT = 6;
@@ -27,6 +33,10 @@ const REFUSAL_STATUSES = new Set([401, 402, 403, 429, 432, 433]);
 const QUERY_MAX_CHARS = {deepseek: 128, volcengine: 100, contextdev: 500};
 /** How long one search API may take; the MCP tool's own timeout is longer. */
 const SEARCH_TIMEOUT_MS = 20_000;
+/** How many same-host redirects one search request may follow. */
+const MAX_SEARCH_REDIRECTS = 3;
+/** The statuses a search API's redirect may carry. */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /**
  * Validates a saved search configuration. Keys must be plain, non-empty
@@ -230,6 +240,48 @@ function apiErrorText(api, status, bodyText, key) {
 }
 
 /**
+ * Sends one search request and follows same-host redirects by hand. Fetch
+ * would drop the Authorization header when it follows a redirect, and the key
+ * must never reach a host the user didn't name: cross-host redirects and
+ * HTTPS-to-HTTP downgrades are refused, while the configured host's own
+ * canonical redirects (for example `/` to `/search`) keep the request and key.
+ */
+async function sendSearchRequest(apiConfig, requestUrl, init, fetchImpl) {
+  let target = requestUrl;
+  for (let hop = 0; ; hop += 1) {
+    let response;
+    try {
+      response = await fetchImpl(target.toString(), init);
+    } catch (error) {
+      const why = error?.name === "TimeoutError" ? `超过 ${SEARCH_TIMEOUT_MS / 1000} 秒未响应` : (error?.message || error);
+      throw new Error(`${apiConfig.api} 搜索请求失败（${init.method} ${target.origin}${target.pathname}）：${why}`);
+    }
+    if (!REDIRECT_STATUSES.has(response.status)) return response;
+    const location = response.headers.get("location");
+    if (!location) return response;
+    // Drain the redirect's body so its connection can be reused.
+    await response.text();
+    if (hop >= MAX_SEARCH_REDIRECTS) {
+      throw new Error(`${apiConfig.api} 连续重定向超过 ${MAX_SEARCH_REDIRECTS} 次，停在 ${target.origin}${target.pathname}；请把“API 地址”改为最终地址`);
+    }
+    const next = new URL(location, target);
+    if (!["http:", "https:"].includes(next.protocol)) {
+      throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）到非 HTTP 地址；请把“API 地址”改为最终地址`);
+    }
+    if (next.hostname !== requestUrl.hostname) {
+      throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）到 ${next.origin}；为避免把 API Key 发往填写地址以外的主机，拒绝跨主机跳转，请把“API 地址”改为最终地址`);
+    }
+    if (requestUrl.protocol === "https:" && next.protocol === "http:") {
+      throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）从 HTTPS 降级到 ${next.origin}；请把“API 地址”改为最终地址`);
+    }
+    if (init.method !== "GET" && init.method !== "HEAD" && response.status !== 307 && response.status !== 308) {
+      throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}），非 GET 请求只跟随 307/308；请把“API 地址”改为最终地址`);
+    }
+    target = next;
+  }
+}
+
+/**
  * Asks one search API. Returns its pages (possibly none) or throws an error
  * naming the API, the query parameters that were sent and the status —
  * never the type of failure the caller can't act on.
@@ -243,8 +295,8 @@ async function askSearchApi(apiConfig, query, n, fetchImpl) {
   const init = {
     method: req.method,
     headers: {Accept: "application/json", "User-Agent": "Solbraid-WebSearch/1.0", ...(req.headers || {}), ...authHeader(apiConfig.api, apiConfig.key)},
-    // Never follow a redirect: fetch drops only Authorization, so a vendor's own
-    // key header could reach a host the user didn't set as the API address.
+    // Redirects are followed by hand in sendSearchRequest: fetch drops the
+    // Authorization header, and only the configured host may receive the key.
     redirect: "manual",
     signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
   };
@@ -252,13 +304,7 @@ async function askSearchApi(apiConfig, query, n, fetchImpl) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(req.body);
   }
-  let response;
-  try {
-    response = await fetchImpl(url.toString(), init);
-  } catch (error) {
-    const why = error?.name === "TimeoutError" ? `超过 ${SEARCH_TIMEOUT_MS / 1000} 秒未响应` : (error?.message || error);
-    throw new Error(`${apiConfig.api} 搜索请求失败（${req.method} ${url.origin}${req.path}）：${why}`);
-  }
+  const response = await sendSearchRequest(apiConfig, url, init, fetchImpl);
   if (response.status >= 300 && response.status < 400) {
     const location = response.headers.get("location");
     throw new Error(`${apiConfig.api} 返回重定向（HTTP ${response.status}）${location ? `到 ${new URL(location, url).origin}` : ""}；请把“API 地址”改为最终地址`);
@@ -346,9 +392,9 @@ export const WEB_SEARCH_TOOL_SPEC = {
 };
 
 /**
- * The search tool's MCP server, spoken directly over the SDK transport: the
- * CLI wants a raw JSON schema, and the SDK's own tool helper wants a zod
- * shape the host doesn't carry. `searchConfig` is held for the session's life.
+ * The web tools' MCP server, spoken directly over the SDK transport: the CLI
+ * wants a raw JSON schema, and the SDK's own tool helper wants a zod shape
+ * the host doesn't carry. `searchConfig` is held for the session's life.
  */
 export function createWebSearchMcpHandler(searchConfig, configError) {
   return async function handleMessage(message) {
@@ -364,11 +410,19 @@ export function createWebSearchMcpHandler(searchConfig, configError) {
         }};
       }
       if (method === "ping") return {jsonrpc: "2.0", id, result: {}};
-      if (method === "tools/list") return {jsonrpc: "2.0", id, result: {tools: [WEB_SEARCH_TOOL_SPEC]}};
+      if (method === "tools/list") return {jsonrpc: "2.0", id, result: {tools: [WEB_SEARCH_TOOL_SPEC, WEB_FETCH_TOOL_SPEC]}};
       if (method === "tools/call") {
         const name = String(params?.name || "");
-        if (name !== WEB_SEARCH_TOOL_NAME) throw Object.assign(new Error(`未知工具：${name}`), {code: -32602});
         const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
+        if (name === WEB_FETCH_TOOL_NAME) {
+          try {
+            const text = await webFetch(args.url, {maxChars: args.max_chars ?? null, offset: args.offset ?? null});
+            return {jsonrpc: "2.0", id, result: {content: [{type: "text", text}]}};
+          } catch (error) {
+            return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: `web fetch failed: ${error?.message || error}`}], isError: true}};
+          }
+        }
+        if (name !== WEB_SEARCH_TOOL_NAME) throw Object.assign(new Error(`未知工具：${name}`), {code: -32602});
         if (configError) {
           return {jsonrpc: "2.0", id, result: {content: [{type: "text", text: `web search failed: ${configError}`}], isError: true}};
         }

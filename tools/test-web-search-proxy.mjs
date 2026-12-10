@@ -39,6 +39,12 @@ const server = http.createServer((req, res) => {
       res.end("{}");
       return;
     }
+    if (url.pathname === "/same-host-redirect") {
+      res.statusCode = 308;
+      res.setHeader("location", `/search${url.search}`);
+      res.end("{}");
+      return;
+    }
     if (url.pathname === "/badkey") {
       res.statusCode = 401;
       res.end(JSON.stringify({error: {message: "the key sk-secret-123 is not valid"}}));
@@ -121,6 +127,13 @@ try {
     "a redirect is refused so the key is never sent to a host the user didn't name",
   );
 
+  const sameHostConfig = normalizeWebSearchConfig({api: "tavily", key: "good-key", url: `${base}/same-host-redirect`});
+  const followed = await webSearch("followed", {n: 3, config: sameHostConfig, fetchImpl: fetch});
+  assert(followed.includes("https://example.com/a"), "a same-host redirect is followed so the key keeps working");
+  const followedCall = received.at(-1);
+  assert.equal(followedCall.method, "POST", "a 308 keeps the request method");
+  assert.equal(followedCall.headers.authorization, "Bearer good-key", "the key is re-sent to the configured host");
+
   const broken = createWebSearchMcpHandler(null, "网页搜索配置无效：API 地址格式无效");
   const brokenCall = await broken({jsonrpc: "2.0", id: 9, method: "tools/call", params: {name: "web_search", arguments: {query: "x"}}});
   assert.equal(brokenCall.result.isError, true);
@@ -131,9 +144,14 @@ try {
   assert.equal(init.result.serverInfo.name, "solbraid-websearch");
   assert.equal(init.result.protocolVersion, "2025-03-26");
   const listed = await handle({jsonrpc: "2.0", id: 2, method: "tools/list"});
-  assert.equal(listed.result.tools.length, 1);
+  assert.equal(listed.result.tools.length, 2);
   assert.equal(listed.result.tools[0].name, "web_search");
   assert.equal(listed.result.tools[0].inputSchema.required[0], "query");
+  assert.equal(listed.result.tools[1].name, "web_fetch");
+  assert.equal(listed.result.tools[1].inputSchema.required[0], "url");
+  const fetched = await handle({jsonrpc: "2.0", id: 6, method: "tools/call", params: {name: "web_fetch", arguments: {url: "file:///etc/passwd"}}});
+  assert.equal(fetched.result.isError, true);
+  assert(fetched.result.content[0].text.includes("web fetch failed") && fetched.result.content[0].text.includes("only http"), "the fetch tool answers its own errors");
   const called = await handle({jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "web_search", arguments: {query: "mcp search", count: 2}}});
   assert.equal(called.result.isError, undefined);
   assert(called.result.content[0].text.includes("Release notes"));
