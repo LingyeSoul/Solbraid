@@ -4,6 +4,11 @@ set -eu
 base="${GALIAIS_APP_FILES:-/data/user/0/com.galiais.agent/files}"
 cache="${GALIAIS_APP_CACHE:-/data/user/0/com.galiais.agent/cache}"
 nlib="${GALIAIS_NATIVE_LIB:?missing GALIAIS_NATIVE_LIB}"
+runtime_generation="$nlib"
+if test -f "$base/vm-runtime/runtime-generation"; then
+    IFS= read -r runtime_hash < "$base/vm-runtime/runtime-generation" || runtime_hash=""
+    if test -n "$runtime_hash"; then runtime_generation="$nlib:$runtime_hash"; fi
+fi
 env_id="${GALIAIS_ENV_ID:-default}"
 root="${GALIAIS_ENV_ROOT:-$base/linux-proot}"
 mode_root=0
@@ -44,7 +49,7 @@ write_musl_aware_wrapper() {
 if [ ! -e /lib/ld-linux-aarch64.so.1 ] && [ ! -e /usr/lib/ld-linux-aarch64.so.1 ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ] && [ ! -e /lib/ld-linux-x86-64.so.2 ] && [ -d /opt/galiais-glibc/lib ]; then
     for _ld in /opt/galiais-glibc/lib/ld-linux-*.so.*; do
         if [ -x "\$_ld" ]; then
-            exec "\$_ld" --library-path /opt/galiais-glibc/lib "$native_bin" "\$@"
+            exec "\$_ld" --library-path "/opt/galiais-glibc/lib:/opt/galiais-install-tools/current/node-libs" "$native_bin" "\$@"
         fi
     done
 fi
@@ -87,12 +92,13 @@ if test -n "${GALIAIS_USER_ENV_FILE:-}" && test -f "$GALIAIS_USER_ENV_FILE"; the
     done < "$GALIAIS_USER_ENV_FILE"
 fi
 
+# Bundled Node 26 links libatomic.so.1 from the installer tools payload.
 if test "$mode_root" = 1; then
-    set -- -w / "$env_bin" -i HOME=/root PATH=/opt/galiais-codex/usr/lib/chatgpt/resources:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 SSL_CERT_FILE="$ca_cert" GALIAIS_RUNTIME_MODE=proot GALIAIS_ENV_ID="$env_id" GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" GALIAIS_RUNTIME_GENERATION="$nlib" HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" "$@"
+    set -- -w / "$env_bin" -i HOME=/root PATH=/opt/galiais-codex/usr/lib/chatgpt/resources:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 SSL_CERT_FILE="$ca_cert" LD_LIBRARY_PATH="/opt/galiais-install-tools/current/node-libs" GALIAIS_RUNTIME_MODE=proot GALIAIS_ENV_ID="$env_id" GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" GALIAIS_RUNTIME_GENERATION="$runtime_generation" HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" "$@"
     set -- -0 "$@"
 else
     run_home="/home/$run_user"
-    set -- -w "$run_home/workspace" "$env_bin" -i HOME="$run_home" USER="$run_user" LOGNAME="$run_user" PATH="/opt/galiais-codex/usr/lib/chatgpt/resources:$run_home/.local/bin:$run_home/.galiais/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" LANG=C.UTF-8 SSL_CERT_FILE="$ca_cert" GALIAIS_RUNTIME_MODE=proot GALIAIS_ENV_ID="$env_id" GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" GALIAIS_RUNTIME_GENERATION="$nlib" HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" "$@"
+    set -- -w "$run_home/workspace" "$env_bin" -i HOME="$run_home" USER="$run_user" LOGNAME="$run_user" PATH="/opt/galiais-codex/usr/lib/chatgpt/resources:$run_home/.local/bin:$run_home/.galiais/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" LANG=C.UTF-8 SSL_CERT_FILE="$ca_cert" LD_LIBRARY_PATH="/opt/galiais-install-tools/current/node-libs" GALIAIS_RUNTIME_MODE=proot GALIAIS_ENV_ID="$env_id" GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" GALIAIS_RUNTIME_GENERATION="$runtime_generation" HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" "$@"
     set -- -i 60000:60000 "$@"
 fi
 

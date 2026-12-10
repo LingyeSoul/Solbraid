@@ -16,6 +16,11 @@ test -f "$base/native-lib.path"
 IFS= read -r nlib < "$base/native-lib.path"
 test -d "$nlib" && test -f "$nlib/libbin_codex.so"
 test -f "$nlib/libbin_codex_code_mode_host.so"
+runtime_generation="$nlib"
+if test -f "$base/vm-runtime/runtime-generation"; then
+    IFS= read -r runtime_hash < "$base/vm-runtime/runtime-generation" || runtime_hash=""
+    if test -n "$runtime_hash"; then runtime_generation="$nlib:$runtime_hash"; fi
+fi
 
 uid=$(stat -c %u "$base")
 # 允许主用户及工作资料/多用户（appId = uid % 100000 位于 10000..99999）
@@ -74,7 +79,7 @@ write_musl_aware_wrapper() {
 if [ ! -e /lib/ld-linux-aarch64.so.1 ] && [ ! -e /usr/lib/ld-linux-aarch64.so.1 ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ] && [ ! -e /lib/ld-linux-x86-64.so.2 ] && [ -d /opt/galiais-glibc/lib ]; then
     for _ld in /opt/galiais-glibc/lib/ld-linux-*.so.*; do
         if [ -x "\$_ld" ]; then
-            exec "\$_ld" --library-path /opt/galiais-glibc/lib "$native_bin" "\$@"
+            exec "\$_ld" --library-path "/opt/galiais-glibc/lib:/opt/galiais-install-tools/current/node-libs" "$native_bin" "\$@"
         fi
     done
 fi
@@ -327,15 +332,17 @@ if test -n "${GALIAIS_USER_ENV_FILE:-}" && test -f "$GALIAIS_USER_ENV_FILE"; the
         esac
     done < "$GALIAIS_USER_ENV_FILE"
 fi
+# Bundled Node 26 links libatomic.so.1 from the installer tools payload.
 set -- \
     HOME="$run_home" USER="$run_user" LOGNAME="$run_user" LANG=C.UTF-8 \
     GALIAIS_START_CWD="$start_cwd" \
     SSL_CERT_FILE="$ca_cert" \
     PATH="$run_path" \
+    LD_LIBRARY_PATH="/opt/galiais-install-tools/current/node-libs" \
     GALIAIS_RUNTIME_MODE=root \
     GALIAIS_ENV_ID="$env_id" \
     GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" \
-    GALIAIS_RUNTIME_GENERATION="$nlib" \
+    GALIAIS_RUNTIME_GENERATION="$runtime_generation" \
     HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" \
     ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" \
     "$@"

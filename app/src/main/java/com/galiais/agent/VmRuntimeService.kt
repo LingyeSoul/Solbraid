@@ -26,6 +26,7 @@ import com.galiais.agent.engine.WorkspaceArchive
 import org.json.JSONObject
 import java.io.File
 import java.io.Reader
+import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
@@ -62,6 +63,7 @@ class VmRuntimeService : Service() {
         private const val CHANNEL = "linux-runtime"
         private const val NOTIFICATION = 2
         private const val RUNTIME_ASSETS = "galiais/runtime"
+        private const val RUNTIME_GENERATION_FILE = "runtime-generation"
         private const val MAXIMUM_EVENTS = 8192
         private const val MAXIMUM_EVENT_BYTES = 16 * 1024 * 1024
         private const val GUEST_NODE = "/opt/galiais-codex/usr/lib/chatgpt/resources/node"
@@ -629,7 +631,7 @@ class VmRuntimeService : Service() {
         linux.syncResolvConf(installControl)
         if (linux.ready && linux.vmProvisioned && (daemonPresent(mode) || linux.hasAnyMuxArtifacts())) {
             syncHotRuntimeScripts(mode)
-            if (daemonPresent(mode) && linux.daemonGenerationMatches(RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath)) {
+            if (daemonPresent(mode) && linux.daemonGenerationMatches(runtimeGeneration(mode))) {
                 reattached = true
                 update("starting-engine", "正在重新连接后台引擎", progress = 0.68f, step = 2, label = "连接引擎")
                 startEngine(mode, recovered = recovered)
@@ -876,6 +878,29 @@ class VmRuntimeService : Service() {
             partial.outputStream().use { output -> output.write(assetBytes); output.fd.sync() }
             check(partial.renameTo(target)) { "无法更新平台程序：$name" }
         }
+        File(directory, RUNTIME_GENERATION_FILE).writeText(runtimeAssetsHash(runtimeAssets) + "\n", Charsets.US_ASCII)
+    }
+
+    /** Content hash of every packaged platform script, so daemons restart when scripts change. */
+    private fun runtimeAssetsHash(runtimeAssets: List<String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        for (name in runtimeAssets) {
+            val bytes = assets.open("$RUNTIME_ASSETS/$name").use { it.readBytes() }
+            digest.update(name.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+            digest.update(bytes)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    private fun runtimeGeneration(mode: String): String {
+        val native = RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath
+        // Fallback baselines predate the content hash and only record the native directory.
+        val script = File(filesDir, "vm-runtime/${runScript(mode)}")
+        val hashAware = runCatching { script.readText(Charsets.UTF_8).contains(RUNTIME_GENERATION_FILE) }.getOrDefault(false)
+        if (!hashAware) return native
+        val hash = runCatching { File(filesDir, "vm-runtime/$RUNTIME_GENERATION_FILE").readText(Charsets.US_ASCII).trim() }.getOrDefault("")
+        return if (hash.isEmpty()) native else "$native:$hash"
     }
 
     private fun prepare(linux: LinuxRuntime) {
