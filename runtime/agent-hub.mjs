@@ -126,6 +126,15 @@ const MAXIMUM_FRAME = 8 * 1024 * 1024 - 1024;
 const SESSION_MUTATIONS = new Set(["sessions/prompt", "sessions/revertBefore", "sessions/delete", "sessions/rename", "sessions/setModel", "sessions/setMode", "sessions/setConfigOption", "sessions/setProvider"]);
 const NPM_PACKAGE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._~^+*-]+)?$/;
 
+// npm uninstall matches a pinned spec against installed versions and silently
+// reports "up to date" when it does not match, leaving the package and its
+// binaries behind. Uninstall must always target the bare package name.
+function npmPackageName(spec) {
+  const raw = String(spec || "").trim();
+  const at = raw.indexOf("@", raw.startsWith("@") ? 1 : 0);
+  return at > 0 ? raw.slice(0, at) : raw;
+}
+
 if (typeof process.getuid === "function" && process.getuid() === 0) throw new Error("Agent Hub must not run as root");
 
 let initialized = false;
@@ -874,7 +883,8 @@ async function runUninstall(manifest) {
     const packages = (Array.isArray(spec.packages) && spec.packages.length ? spec.packages : [spec.package])
       .map(item => String(item || "").trim()).filter(Boolean);
     if (!packages.length || packages.some(pkg => !NPM_PACKAGE.test(pkg))) throw new Error("无效的 npm 包名");
-    await runInstallCommand(manifest, "npm", ["uninstall", "--prefix", NPM_PREFIX, "--global", "--", ...packages]);
+    const names = packages.map(npmPackageName);
+    await runInstallCommand(manifest, "npm", ["uninstall", "--prefix", NPM_PREFIX, "--global", "--", ...names]);
   }
   const allowedPrefixes = [
     path.join(HOME, ".local", "bin"),
@@ -899,7 +909,7 @@ async function runUninstall(manifest) {
     await fs.rm(full, {recursive: true, force: true});
   }
   const status = await probeAgent(manifest);
-  if (status.installed) throw new Error("卸载后仍能找到 Agent，请检查清单中的卸载路径");
+  if (status.installed) throw new Error(`卸载后仍能找到 Agent（${status.binaryPath}），请检查卸载路径或 PATH`);
   installationFailures.delete(id);
   installationStates.delete(id);
   return {...status, installing:false, installError:null, installation:null};

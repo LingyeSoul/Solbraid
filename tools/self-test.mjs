@@ -5204,9 +5204,75 @@ async function testThreeAgentRetryAndThoughtAlignment() {
   assert.equal(parsed?.retryIn, "500ms");
 }
 
+async function testDownloadableAgentNpmUninstall() {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-npm-uninstall-"));
+  const fixture = "solbraid-uninstall-fixture";
+  const prefix = path.join(tmpHome, ".galiais", "npm-global");
+  const packageDir = path.join(prefix, "lib", "node_modules", fixture);
+  const binPath = path.join(prefix, "bin", fixture);
+  fs.mkdirSync(packageDir, {recursive: true});
+  fs.mkdirSync(path.dirname(binPath), {recursive: true});
+  fs.writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({name: fixture, version: "1.0.0", bin: {[fixture]: "cli.js"}}));
+  fs.writeFileSync(path.join(packageDir, "cli.js"), "#!/usr/bin/env node\nconsole.log('1.0.0');\n", {mode: 0o700});
+  fs.symlinkSync(`../lib/node_modules/${fixture}/cli.js`, binPath);
+
+  const hub = spawn(process.execPath, [path.join(rootDir, "runtime", "agent-hub.mjs")], {
+    env: {...process.env, HOME: tmpHome, USERPROFILE: tmpHome},
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const hubRl = createInterface({input: hub.stdout, crlfDelay: Infinity});
+  const hubPending = new Map();
+  let hubSeq = 1;
+  hubRl.on("line", line => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && hubPending.has(msg.id)) {
+      const p = hubPending.get(msg.id);
+      hubPending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error.message)); else p.resolve(msg.result);
+    }
+  });
+  const hubRpc = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = hubSeq++;
+    const timer = setTimeout(() => { hubPending.delete(id); reject(new Error(`hub RPC timeout: ${method}`)); }, 60_000);
+    hubPending.set(id, {
+      resolve: v => { clearTimeout(timer); resolve(v); },
+      reject: e => { clearTimeout(timer); reject(e); },
+    });
+    hub.stdin.write(JSON.stringify({id, method, params}) + "\n");
+  });
+  try {
+    await hubRpc("initialize");
+    const manifest = {
+      id: "pi",
+      name: "Uninstall Fixture",
+      protocol: "acp",
+      install: {strategy: "npm", packages: [`${fixture}@1.0.0`], binaryPath: fixture, versionArgs: ["--version"]},
+      launch: {command: fixture, args: []},
+    };
+    await hubRpc("hub/configure", {manifests: [manifest]});
+    const before = await hubRpc("agents/status", {agentId: "pi"});
+    assert.equal(before.statuses[0].installed, true, "fixture agent must be installed before uninstall");
+    // npm uninstall silently no-ops on a pinned spec, so uninstall must target the bare package name.
+    const removed = await hubRpc("agents/uninstall", {agentId: "pi", manifest});
+    assert.equal(removed.installed, false, "uninstall must remove the agent when the manifest pins a package version");
+    assert.equal(fs.existsSync(binPath), false, "uninstall must remove the npm bin link");
+    assert.equal(fs.existsSync(packageDir), false, "uninstall must remove the npm package");
+  } finally {
+    hub.kill("SIGTERM");
+    await new Promise(resolve => {
+      if (hub.exitCode !== null) return resolve();
+      hub.once("close", resolve);
+      setTimeout(resolve, 5000).unref();
+    });
+    fs.rmSync(tmpHome, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
+  }
+}
+
 await testLatestThreeAgentProtocolAdaptations();
 await testLiveUsageAndTelemetryRealtime();
 await testThreeAgentRetryAndThoughtAlignment();
+await testDownloadableAgentNpmUninstall();
 const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();
 await testDesktopParity();
