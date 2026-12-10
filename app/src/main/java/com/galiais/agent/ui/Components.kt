@@ -445,7 +445,17 @@ fun PulsingDot(color: Color, size: Dp = 7.dp) {
 fun agentAccent(engine: EngineKind): Color = when (engine.id) {
     "codex" -> G.codex
     "claude" -> G.claude
-    else -> AgentCatalog.find(engine.id)?.let { Color(it.accentHex) } ?: G.accent
+    else -> AgentCatalog.find(engine.id)?.let { readableBrandAccent(it.accentHex, G.dark, G.surface) } ?: G.accent
+}
+
+// Near-black brand colors (OpenCode) disappear on dark surfaces; lift the tone
+// while keeping the brand hue, and calibrate against the tinted label background.
+internal fun readableBrandAccent(accentHex: Long, dark: Boolean, surface: Color): Color {
+    val raw = Color(accentHex)
+    if (!dark || ColorEngine.relativeLuminance(raw) >= 0.16) return raw
+    var fg = ColorEngine.ensureTextContrast(raw, surface, minRatio = 4.6, preferDarker = false)
+    repeat(2) { fg = ColorEngine.ensureTextContrast(fg, lerp(surface, fg, 0.22f), minRatio = 4.6, preferDarker = false) }
+    return fg
 }
 
 @Composable

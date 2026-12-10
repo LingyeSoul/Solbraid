@@ -2,6 +2,7 @@ package com.galiais.agent
 
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
@@ -15,6 +16,7 @@ import com.galiais.agent.ui.galiaisColors
 import com.galiais.agent.ui.materialColors
 import com.galiais.agent.ui.parseHexColor
 import com.galiais.agent.ui.popoverVerticalPlacement
+import com.galiais.agent.ui.readableBrandAccent
 import com.galiais.agent.ui.readableOn
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
@@ -63,6 +65,16 @@ class ThemeContrastAndDesignTest {
     fun contrastAdjustmentTriesTheOtherDirectionWhenNecessary() {
         val adjusted = ColorEngine.ensureTextContrast(Color(0xFF999999), Color.White, preferDarker = false)
         assertContrast("Fallback direction", adjusted, Color.White, 4.55)
+    }
+
+    @Test
+    fun darkModeBrandAccentsStayReadableOnDarkSurfaces() {
+        val opencode = 0xFF131010
+        val darkSurface = Color(0xFF151515)
+        val lifted = readableBrandAccent(opencode, dark = true, surface = darkSurface)
+        assertContrast("Dark brand accent", lifted, darkSurface, 4.5)
+        assertContrast("Dark brand accent on tinted label", lifted, lerp(darkSurface, lifted, 0.22f), 4.5)
+        assertEquals("Light surfaces keep the exact brand color", Color(opencode), readableBrandAccent(opencode, dark = false, surface = Color.White))
     }
 
     @Test

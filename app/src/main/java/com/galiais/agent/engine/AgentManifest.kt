@@ -458,7 +458,7 @@ object BuiltInAgents {
 
     val OPENCODE2 = AgentManifest(
         id = "opencode2",
-        name = "OpenCode 2",
+        name = "OpenCode",
         vendor = "OpenCode",
         description = "支持多模型、计划模式、会话分支与 ACP 权限确认。",
         accentHex = 0xFF131010,
@@ -472,9 +472,9 @@ object BuiltInAgents {
             versionArgs = listOf("--version"),
         ),
         launch = AgentLaunchSpec(
-            command = "opencode2",
+            command = "opencode",
             args = listOf("acp"),
-            authLoginCommand = "opencode2 auth login",
+            authLoginCommand = "opencode auth login",
         ),
         providerBridge = UNIFIED_GATEWAY,
         capabilities = AgentCapabilities(

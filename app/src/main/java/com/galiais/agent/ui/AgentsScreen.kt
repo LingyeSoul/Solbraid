@@ -110,7 +110,7 @@ fun AgentsScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("本地运行环境未就绪", style = MaterialTheme.typography.titleSmall, color = G.ink)
-                        Text("启动后可安装并运行 Codex、Claude Code、Antigravity、OpenCode 2、Pi 与 OMP。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                        Text("启动后可安装并运行 Codex、Claude Code、Antigravity、OpenCode、Pi 与 OMP。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                     }
                     PrimaryPillButton("启动", onClick = app.runtime::start, enabled = runtime.bound && !runtime.busy)
                 }
