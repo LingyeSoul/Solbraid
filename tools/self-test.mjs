@@ -2690,10 +2690,67 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     cliComponentsSrc.includes("compareCliVersions(active.version, fallback.version) <= 0"),
     "cli-components must prefer bundled default when active.version <= bundled version (including equal)",
   );
-  const {applyClaudeProviderEnv, bundledCliInstallation} = await import(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href);
+  const {applyClaudeProviderEnv, bundledCliInstallation, publishCliPayload} = await import(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href);
   assert.ok(bundledCliInstallation("codex"), "Codex must remain bundled with the APK");
   assert.equal(bundledCliInstallation("claude"), null, "Claude Code must be downloaded in-app");
   assert.equal(bundledCliInstallation("antigravity"), null, "Antigravity must be downloaded in-app");
+  // Downloaded CLIs must be independent copies: PRoot --link2symlink rewrites
+  // link(2) into a symlink into the download cache, which is pruned afterwards.
+  assert.ok(!cliComponentsSrc.includes("fs.link(res.path"), "CLI payloads must not be published through link(2)");
+  const payloadHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-cli-payload-"));
+  try {
+    const payload = "#!/bin/sh\necho 1.2.3\n";
+    const cacheFile = path.join(payloadHome, ".cache", "1.2.3", "claude.deadbeef.ready");
+    const publishedFile = path.join(payloadHome, "versions", "1.2.3-deadbeef", "claude");
+    fs.mkdirSync(path.dirname(cacheFile), {recursive: true});
+    fs.mkdirSync(path.dirname(publishedFile), {recursive: true});
+    fs.writeFileSync(cacheFile, payload, {mode: 0o700});
+    await publishCliPayload(cacheFile, publishedFile);
+    assert.ok(fs.lstatSync(publishedFile).isFile(), "published CLI must be a regular file");
+    assert.notEqual(fs.statSync(cacheFile).ino, fs.statSync(publishedFile).ino, "published CLI must not share the download cache inode");
+    fs.rmSync(path.dirname(path.dirname(cacheFile)), {recursive: true, force: true});
+    assert.equal(fs.readFileSync(publishedFile, "utf8"), payload, "published CLI must survive download cache cleanup");
+  } finally {
+    fs.rmSync(payloadHome, {recursive: true, force: true});
+  }
+  // An override whose published binary dangled with the pruned download cache
+  // must self-heal to "not installed" instead of reporting a dead installation.
+  const brokenHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-cli-broken-"));
+  try {
+    const brokenRelease = "9.9.9-deadbeef";
+    const brokenCliDir = path.join(brokenHome, ".galiais", "cli", "claude");
+    const brokenReleaseDir = path.join(brokenCliDir, "versions", brokenRelease);
+    fs.mkdirSync(brokenReleaseDir, {recursive: true});
+    fs.writeFileSync(path.join(brokenCliDir, "active.json"), JSON.stringify({version: "9.9.9", release: brokenRelease}));
+    fs.writeFileSync(path.join(brokenReleaseDir, "release.json"), JSON.stringify({id: "claude", version: "9.9.9", sdkVersion: "1.0.0"}));
+    fs.symlinkSync(path.join(brokenCliDir, ".cache", "claude.ready"), path.join(brokenReleaseDir, "claude"));
+    const brokenScript = `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import {resolveCliInstallation, createCliUpdater} from ${JSON.stringify(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href)};
+      const broken = await resolveCliInstallation("claude");
+      assert.equal(broken.installed, false, "dangling override must not be reported as installed");
+      assert.match(broken.warning || "", /执行文件缺失/);
+      const updater = createCliUpdater({notify: () => {}, getNetwork: () => ({}), baseEnv: () => ({})});
+      const status = await updater.status();
+      const claude = status.updates.find(item => item.id === "claude");
+      assert.equal(claude.installedVersion, "", "broken override must fall back to not installed");
+      assert.equal(claude.error, null, "stale override must not keep reporting an error");
+      assert.ok(!fs.existsSync(process.env.HOME + "/.galiais/cli/claude/active.json"), "stale active.json must be removed");
+      assert.ok(!fs.existsSync(process.env.HOME + "/.galiais/cli/claude/versions/9.9.9-deadbeef"), "dead release directory must be pruned");
+    `;
+    await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", brokenScript], {
+        env: {...process.env, HOME: brokenHome, USERPROFILE: brokenHome},
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let err = "";
+      child.stderr.on("data", d => { err += d.toString("utf8"); });
+      child.on("close", code => code === 0 ? resolve() : reject(new Error(err || `exit ${code}`)));
+    });
+  } finally {
+    fs.rmSync(brokenHome, {recursive: true, force: true});
+  }
   const customProviderEnv = {CLAUDE_CODE_OAUTH_TOKEN: "host-oauth"};
   applyClaudeProviderEnv(customProviderEnv, {customProvider: true}, "session");
   assert.ok(!("CLAUDE_CODE_OAUTH_TOKEN" in customProviderEnv), "claude-host must strip OAuth token for custom providers");
@@ -2704,6 +2761,9 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   assert.ok(claudeHostSrc.includes("reattached: true"), "claude-host must support idempotent session reattach");
   assert.ok(claudeHostSrc.includes("activeSessions: listActiveSessionsSnapshot()"), "claude-host must include activeSessions in session/list");
   assert.ok(claudeHostSrc.includes("alreadyGone: true"), "claude-host must tolerate deleting unmaterialized empty sessions");
+
+  const envSshSrc = fs.readFileSync(path.join(rootDir, "runtime", "env-ssh-hub.mjs"), "utf8");
+  assert.ok(!envSshSrc.includes("fs.link(staged, localTarget)"), "SFTP downloads must not publish through link(2)");
 
   const guestMuxSrc = fs.readFileSync(path.join(rootDir, "runtime", "guest-mux.mjs"), "utf8");
   assert.ok(guestMuxSrc.includes("resolveCodexBinaryWithFallback"), "guest-mux must fallback to bundled codex if updated binary is unusable");

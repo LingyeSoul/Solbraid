@@ -62,6 +62,16 @@ async function writeJson(file, value) {
   finally { await fs.rm(temporary, {force: true}); }
 }
 function activeFile(id) { return path.join(CLI_ROOT, assertId(id), "active.json"); }
+// A broken override can never become usable again. Only the states that are
+// provably dead (malformed record, or a published binary that is missing or not
+// a regular file) are repaired, so transient I/O errors stay untouched.
+async function overrideBinaryUnusable(id) {
+  const active = await readJson(activeFile(id)).catch(error => error instanceof SyntaxError ? {} : null);
+  if (!active) return false;
+  if (!RELEASE_DIR.test(active.release || "")) return true;
+  const binary = path.join(CLI_ROOT, id, "versions", active.release, BIN_NAMES[id]);
+  return await fs.lstat(binary).then(entry => !entry.isFile(), error => error.code === "ENOENT");
+}
 
 export async function resolveCliInstallation(id) {
   const fallback = bundled(id);
@@ -167,6 +177,19 @@ async function hashFile(file, algorithm, encoding = "hex") {
   return digest.digest(encoding);
 }
 
+/**
+ * Publish a downloaded payload as an independent file.
+ *
+ * Android SELinux denies link(2) for untrusted apps, and PRoot's
+ * --link2symlink emulates it with a symlink into the download cache. Such a
+ * "hardlink" dangles as soon as the cache is pruned, so the published binary
+ * must be a real copy that does not share the download cache entry.
+ */
+export async function publishCliPayload(source, target) {
+  await fs.copyFile(source, target);
+  if (!(await fs.lstat(target)).isFile()) throw new Error("CLI 可执行文件写入失败");
+}
+
 export function createCliUpdater({notify, getNetwork, baseEnv}) {
   const statuses = new Map(), candidates = new Map(), children = new Set(), checks = new Map();
   const boot = Promise.all(IDS.map(resolveCliInstallation)).then(items => new Map(items.map(item => [item.id, item])));
@@ -225,7 +248,18 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
   function initialize() {
     if (!initialization) initialization = boot.then(async running => {
       for (const id of IDS) {
-        const current = running.get(id);
+        let current = running.get(id);
+        // A dead override (for example a binary that was pruned together with the
+        // download cache) can never become usable again. Drop the stale record so
+        // the agent returns to a clean "not installed" state instead of reporting
+        // an unusable installation forever.
+        if (current.warning && !current.installed && await overrideBinaryUnusable(id)) {
+          await fs.rm(activeFile(id), {force: true}).catch(error => {
+            throw new Error("无法清理失效的 CLI 更新记录：" + error.message, {cause: error});
+          });
+          current = await resolveCliInstallation(id);
+          running.set(id, current);
+        }
         if (!statuses.has(id)) publish(id, {currentVersion: current.version || "", installedVersion: current.version || "", bundled: current.bundled, canRestore: Boolean(current.bundled),
           latestVersion: null, phase: "idle", checkedAt: null, updateAvailable: false, pendingRestart: false, error: current.warning || null});
         if (current.warning) continue;
@@ -489,6 +523,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
   }
 
   async function verifyBinary(file) {
+    if (!(await fs.lstat(file)).isFile()) throw new Error("CLI 执行文件必须是普通文件");
     const handle = await fs.open(file, "r");
     try {
       const bytes = Buffer.alloc(20);
@@ -597,10 +632,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
         publish(id, {downloadedBytes: completedBytes, totalBytes: knownTotalBytes, speedBytesPerSec: 0, detail: `${fileLabel}正在解包与校验`});
         if (file.sdk) await extractSdk(res.path, path.join(stage, "sdk"), release);
         else if (file.archive) await extractNative(res.path, path.join(stage, file.name), file.name, owned);
-        else {
-          const target = path.join(stage, file.name);
-          await fs.link(res.path, target).catch(() => fs.copyFile(res.path, target));
-        }
+        else await publishCliPayload(res.path, path.join(stage, file.name));
       }
       cancelled();
       publish(id, {phase: "verifying", speedBytesPerSec: 0, detail: "正在校验可执行文件与版本号"});

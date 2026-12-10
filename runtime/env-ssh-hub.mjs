@@ -1118,11 +1118,12 @@ export async function sftpDownload({hostId, alias, remotePath, localDir, env: ba
       if (job) updateTransfer(job, {phase: "publishing"});
       const stat = await fs.lstat(staged);
       if (stat.isFile()) {
-        try {
-          await fs.link(staged, localTarget);
-        } catch (linkErr) {
-          if (linkErr?.code === "EEXIST") throw new Error("下载期间本地已出现同名文件，请检查后重试");
-          await fs.copyFile(staged, localTarget, constants.COPYFILE_EXCL);
+        // PRoot's --link2symlink turns link(2) into a symlink into the staging
+        // directory, which is deleted below; always publish an independent copy.
+        try { await fs.copyFile(staged, localTarget, constants.COPYFILE_EXCL); }
+        catch (copyErr) {
+          if (copyErr?.code === "EEXIST") throw new Error("下载期间本地已出现同名文件，请检查后重试");
+          throw copyErr;
         }
       } else if (stat.isDirectory()) {
         if (await exists(localTarget)) throw new Error("下载期间本地已出现同名目录，请检查后重试");
