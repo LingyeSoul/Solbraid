@@ -637,6 +637,7 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
     val thoughtOpt = acpConfigs.firstOrNull { it.id == "thought_level" || it.category == "thought_level" }
     val modelId = state?.model ?: model?.id ?: customProvider?.models?.firstOrNull().orEmpty()
     val baseEfforts = when {
+        customProvider != null && !isAgy && thoughtOpt != null -> thoughtOpt.options.map { it.value }
         customProvider != null -> customProvider.modelOption(
             modelId,
             listOfNotNull(model),

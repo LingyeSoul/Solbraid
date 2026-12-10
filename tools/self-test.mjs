@@ -2682,7 +2682,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
 
   // 2. Claude / Codex / Antigravity 及 PRoot 关键根因修复点源码契约校验
   const claudeHostSrc = fs.readFileSync(path.join(rootDir, "runtime", "claude-host.mjs"), "utf8");
-  assert.ok(claudeHostSrc.includes("bundledCliInstallation"), "claude-host must fallback to bundled CLI/SDK");
+  assert.ok(claudeHostSrc.includes("Claude Code 未安装"), "claude-host must explain how to install a missing Claude CLI");
   // 自定义服务商的环境隔离已抽到 cli-components.mjs，claude-host 与原生终端共用同一实现。
   assert.ok(claudeHostSrc.includes("applyClaudeProviderEnv(env, params, id)"), "claude-host must apply the shared provider environment");
   const cliComponentsSrc = fs.readFileSync(path.join(rootDir, "runtime", "cli-components.mjs"), "utf8");
@@ -2690,14 +2690,10 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     cliComponentsSrc.includes("compareCliVersions(active.version, fallback.version) <= 0"),
     "cli-components must prefer bundled default when active.version <= bundled version (including equal)",
   );
-  const {applyClaudeProviderEnv, resolveCliInstallation, bundledCliInstallation} = await import(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href);
-  for (const id of ["codex", "claude", "antigravity"]) {
-    const resolved = await resolveCliInstallation(id);
-    const bundledInfo = bundledCliInstallation(id);
-    if (resolved.version === bundledInfo.version) {
-      assert.equal(resolved.bundled, true, `${id} should default to bundled installation when version equals bundled (${bundledInfo.version})`);
-    }
-  }
+  const {applyClaudeProviderEnv, bundledCliInstallation} = await import(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href);
+  assert.ok(bundledCliInstallation("codex"), "Codex must remain bundled with the APK");
+  assert.equal(bundledCliInstallation("claude"), null, "Claude Code must be downloaded in-app");
+  assert.equal(bundledCliInstallation("antigravity"), null, "Antigravity must be downloaded in-app");
   const customProviderEnv = {CLAUDE_CODE_OAUTH_TOKEN: "host-oauth"};
   applyClaudeProviderEnv(customProviderEnv, {customProvider: true}, "session");
   assert.ok(!("CLAUDE_CODE_OAUTH_TOKEN" in customProviderEnv), "claude-host must strip OAuth token for custom providers");
@@ -4953,13 +4949,13 @@ async function testLatestThreeAgentProtocolAdaptations() {
   assert.equal(cost5m, 3.75);
   assert.equal(cost1h, 6.0);
 
-  // 4. runtime/components.json 三 Agent 默认版本同步检查
+  // 4. runtime/components.json 版本与内置 Node LTS 同步检查
   const manifest = JSON.parse(fs.readFileSync(path.resolve("runtime/components.json"), "utf8"));
   assert.equal(manifest.engines.codex, "0.174.0");
   assert.equal(manifest.engines.claude, "2.1.336");
-  assert.equal(manifest.sdk.version, "0.3.336");
-  assert.equal(manifest.sdk.archive, "claude-agent-sdk-0.3.336.tgz");
   assert.equal(manifest.engines.antigravity, "1.5.24");
+  assert.equal(manifest.buildComponents["arm64-v8a"]["libbin_node.so"].version, "26.15.0");
+  assert.equal(manifest.native["x86_64"].find(item => item.name === "libbin_node.so")?.sha256, "8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6");
 }
 
 async function testLiveUsageAndTelemetryRealtime() {

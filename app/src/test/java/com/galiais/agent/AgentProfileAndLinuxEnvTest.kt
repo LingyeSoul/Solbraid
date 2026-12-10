@@ -61,8 +61,8 @@ class AgentProfileAndLinuxEnvTest {
         // AgentCatalog 动态挂载克隆同时保持基础三 Agent 不可变
         AgentCatalog.setClonedProfiles(listOf(original))
         try {
-            assertEquals(3, AgentCatalog.baseOnly().size)
-            assertEquals(4, AgentCatalog.all().size)
+            assertEquals(6, AgentCatalog.baseOnly().size)
+            assertEquals(7, AgentCatalog.all().size)
             assertTrue(AgentCatalog.isClonedProfile(original.id))
             assertFalse(AgentCatalog.isClonedProfile("codex"))
             assertEquals("claude", AgentCatalog.baseEngineOf(original.id))

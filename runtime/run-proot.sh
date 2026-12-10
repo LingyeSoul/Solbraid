@@ -57,7 +57,6 @@ if test "$env_id" != "default"; then
     mkdir -p "$root/opt/galiais-codex/android"
     write_musl_aware_wrapper "$resources/node" "/opt/galiais-native/libbin_node.so"
     test -f "$nlib/libbin_rg.so" && write_musl_aware_wrapper "$resources/rg" "/opt/galiais-native/libbin_rg.so"
-    test -f "$nlib/libbin_antigravity.so" && write_musl_aware_wrapper "$resources/agy" "/opt/galiais-native/libbin_antigravity.so"
     cat > "$resources/solbraid" <<'EOF'
 #!/bin/sh
 exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"

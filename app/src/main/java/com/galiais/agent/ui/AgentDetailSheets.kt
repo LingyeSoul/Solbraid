@@ -85,6 +85,7 @@ fun UniversalAgentDetailScreen(
     val logsMap by app.conversations.hub.installLogs.collectAsState()
     val authMap by app.conversations.hub.authStates.collectAsState()
     val authCompletedVersion by app.conversations.hub.authCompletedVersion.collectAsState()
+    val cliStates by app.conversations.cliUpdates.states.collectAsState()
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
     val context = LocalContext.current
@@ -101,7 +102,8 @@ fun UniversalAgentDetailScreen(
     var brainStudioTarget by remember { mutableStateOf<Pair<ChatArtifact, String>?>(null) }
     var brainImageTarget by remember { mutableStateOf<Pair<String, ByteArray>?>(null) }
     val brainFiles = remember { WorkspaceFiles(app.runtime, app.envSsh) }
-    val installed = status?.installed == true
+    val cliStateId = manifest.baseEngineId ?: agentId
+    val installed = status?.installed == true || cliStates[cliStateId]?.installedVersion?.isNotBlank() == true
     val installing = status?.installing == true
     val logs = logsMap[agentId].orEmpty()
     val authState = authMap[agentId]
@@ -178,7 +180,7 @@ fun UniversalAgentDetailScreen(
         loading = loadingDetail,
     ) {
             // 状态与主操作卡
-            AgentConfigurationEntry(app, agentId)
+            if (agentId in setOf("codex", "claude", "antigravity")) AgentConfigurationEntry(app, agentId)
             ProviderModelEffortsCard(app, agentId)
             CrispCard {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -231,7 +233,32 @@ fun UniversalAgentDetailScreen(
                     } else {
                         SecondaryPillButton("下载与网络", onClick = { showAcceleration = true })
                     }
-                    if (installed && status.running) {
+                    val downloadable = agentId in setOf("opencode2", "pi", "omp")
+                    if (downloadable && !installed) {
+                        PrimaryPillButton("下载并安装", enabled = runtime.ready, onClick = {
+                            scope.launch {
+                                try {
+                                    app.conversations.hub.install(manifest)
+                                    app.conversations.notify("${manifest.name} 安装完成")
+                                } catch (error: Exception) {
+                                    app.conversations.notify("安装失败：${error.message ?: "请重试"}")
+                                }
+                            }
+                        })
+                    }
+                    if (downloadable && installed) {
+                        SecondaryPillButton("卸载", danger = true, onClick = {
+                            scope.launch {
+                                try {
+                                    app.conversations.hub.uninstall(manifest)
+                                    app.conversations.notify("已卸载 ${manifest.name}")
+                                } catch (error: Exception) {
+                                    app.conversations.notify("卸载失败：${error.message ?: "请重试"}")
+                                }
+                            }
+                        })
+                    }
+                    if (installed && status?.running == true) {
                         SecondaryPillButton("停止 Agent", onClick = {
                             scope.launch { app.conversations.hub.stopAgent(agentId); app.conversations.notify("已停止 ${manifest.name}") }
                         })
@@ -251,7 +278,7 @@ fun UniversalAgentDetailScreen(
                 }
             }
 
-            CrispCard { CliUpdateControls(app, agentId) }
+            if (agentId in setOf("codex", "claude", "antigravity")) CrispCard { CliUpdateControls(app, agentId) }
 
             // OAuth / 交互式账号登录与 API Key 凭据
             if (!manifest.launch.authLoginCommand.isNullOrBlank()) {

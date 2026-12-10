@@ -7,7 +7,7 @@ import {execFile} from "node:child_process";
 import {promisify} from "node:util";
 import {loadMcpServersForClaude} from "./extension-sync.mjs";
 import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
-import {applyClaudeProviderEnv, resolveCliInstallation, bundledCliInstallation} from "./cli-components.mjs";
+import {applyClaudeProviderEnv, resolveCliInstallation} from "./cli-components.mjs";
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {captureFileCheckpoint, resolveSafeHomePath} from "./safe-file-io.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
@@ -20,28 +20,31 @@ import {callHostControl} from "./solbraid-ctl-client.mjs";
 import {normalizeWebSearchConfig, webSearchConfigured, createWebSearchMcpHandler, WEB_SEARCH_TOOL_NAME} from "./web-search-proxy.mjs";
 import {WEB_FETCH_TOOL_NAME} from "./web-fetch-proxy.mjs";
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
-let installation = await resolveCliInstallation("claude");
-let sdkDirectory = installation.sdkDirectory;
-let executable = installation.binary;
-let sdk;
-let fallbackWarning = installation.warning || null;
+let installation = null;
+let sdkDirectory = null;
+let executable = null;
+let sdk = null;
+let fallbackWarning = null;
 
 async function loadSdkForInstallation(inst) {
   return await import(`${inst.sdkDirectory}/sdk.mjs`);
 }
 
-try {
-  sdk = await loadSdkForInstallation(installation);
-} catch (loadErr) {
-  if (!installation.bundled) {
-    const bundledInst = bundledCliInstallation("claude");
-    fallbackWarning = `已更新的 Claude Code SDK (${installation.version}) 加载失败，已自动回退至内置版本 (${bundledInst.version})：${loadErr?.message || loadErr}`;
-    installation = bundledInst;
-    sdkDirectory = installation.sdkDirectory;
-    executable = installation.binary;
+const CLAUDE_SDK_FREE_METHODS = new Set(["session/close", "session/active", "session/hasTranscript", "remote/controlStatus", "remote/controlStop"]);
+
+async function ensureSdkLoaded() {
+  if (sdk) return;
+  installation = await resolveCliInstallation("claude");
+  fallbackWarning = installation.warning || null;
+  if (!installation.binary || !installation.sdkDirectory) {
+    throw new Error("Claude Code 未安装，请在应用内下载安装后再试");
+  }
+  sdkDirectory = installation.sdkDirectory;
+  executable = installation.binary;
+  try {
     sdk = await loadSdkForInstallation(installation);
-  } else {
-    throw loadErr;
+  } catch (error) {
+    throw new Error(`Claude Code SDK 加载失败：${error?.message || error}`);
   }
 }
 const delegateTools = new Set([
@@ -1016,32 +1019,17 @@ function listActiveSessionsSnapshot() {
 }
 
 async function verifyInstallationOrFallback() {
-  const verifyCurrent = async () => {
-    const packageInfo = JSON.parse(await fs.readFile(`${sdkDirectory}/package.json`, "utf8"));
-    if (packageInfo.version !== installation.sdkVersion || packageInfo.claudeCodeVersion !== installation.version) {
-      throw new Error(`Claude Code SDK version mismatch (${packageInfo.version}/${packageInfo.claudeCodeVersion} vs ${installation.sdkVersion}/${installation.version})`);
-    }
-    const {stdout} = await promisify(execFile)(executable, ["--version"], {timeout: 30000, maxBuffer: 8192});
-    const cliVer = stdout.trim();
-    if (cliVer !== `${installation.version} (Claude Code)`) {
-      throw new Error(`Claude Code executable version mismatch (${cliVer} vs ${installation.version})`);
-    }
-    return {sdkVersion: packageInfo.version, cliVersion: cliVer};
-  };
-  try {
-    return await verifyCurrent();
-  } catch (err) {
-    if (!installation.bundled) {
-      const bundledInst = bundledCliInstallation("claude");
-      fallbackWarning = `已更新的 Claude Code (${installation.version}) 自检失败，已自动回退至内置版本 (${bundledInst.version})：${err?.message || err}`;
-      installation = bundledInst;
-      sdkDirectory = installation.sdkDirectory;
-      executable = installation.binary;
-      sdk = await loadSdkForInstallation(installation);
-      return await verifyCurrent();
-    }
-    throw err;
+  await ensureSdkLoaded();
+  const packageInfo = JSON.parse(await fs.readFile(`${sdkDirectory}/package.json`, "utf8"));
+  if (packageInfo.version !== installation.sdkVersion || packageInfo.claudeCodeVersion !== installation.version) {
+    throw new Error(`Claude Code SDK version mismatch (${packageInfo.version}/${packageInfo.claudeCodeVersion} vs ${installation.sdkVersion}/${installation.version})`);
   }
+  const {stdout} = await promisify(execFile)(executable, ["--version"], {timeout: 30000, maxBuffer: 8192});
+  const cliVer = stdout.trim();
+  if (cliVer !== `${installation.version} (Claude Code)`) {
+    throw new Error(`Claude Code executable version mismatch (${cliVer} vs ${installation.version})`);
+  }
+  return {sdkVersion: packageInfo.version, cliVersion: cliVer};
 }
 
 function extractClaudeUserPromptText(m) {
@@ -1768,7 +1756,11 @@ async function handle(packet) {
   if (operations.has(packet.id)) throw new Error("Duplicate Claude Code request identity");
   if (operations.size>=64) throw new Error("Too many pending Claude Code operations");
   operations.add(packet.id);
-  try { output({id:packet.id,result:await dispatch(string(packet.method,"method",200),object(packet.params ?? {},"RPC parameters"))}); }
+  try {
+    const method = string(packet.method,"method",200);
+    if (!CLAUDE_SDK_FREE_METHODS.has(method)) await ensureSdkLoaded();
+    output({id:packet.id,result:await dispatch(method,object(packet.params ?? {},"RPC parameters"))});
+  }
   catch(error) {output({id:packet.id,error:{code:-32000,message:error.message}});}
   finally {operations.delete(packet.id);}
 }

@@ -86,7 +86,8 @@ fun AgentCloneStudioScreen(
 
             item(key = "base-card") {
                 CrispCard(padding = PaddingValues(0.dp)) {
-                    BuiltInAgents.ALL.forEachIndexed { idx, base ->
+                    val cloneableBases = BuiltInAgents.ALL.filter { it.id in setOf("codex", "claude", "antigravity") }
+                    cloneableBases.forEachIndexed { idx, base ->
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -110,7 +111,7 @@ fun AgentCloneStudioScreen(
                                 onClick = { createSuiteMode = false; createBaseId = base.id },
                             )
                         }
-                        if (idx < BuiltInAgents.ALL.lastIndex) Hairline(Modifier.padding(start = 50.dp))
+                        if (idx < cloneableBases.lastIndex) Hairline(Modifier.padding(start = 50.dp))
                     }
                 }
             }

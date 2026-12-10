@@ -434,7 +434,7 @@ fun RuntimeSettingsScreen(
                                     checks += Triple(
                                         "环境组件完整度",
                                         curEnv.fullyInstalled,
-                                        if (curEnv.fullyInstalled) "Ubuntu · Node · 3 大内置 CLI 完整" else "尚有组件未安装，启动环境将自动补齐",
+                                        if (curEnv.fullyInstalled) "Ubuntu · Node · Codex 完整" else "尚有组件未安装，启动环境将自动补齐",
                                     )
                                     val spaceOk = curEnv.freeSpaceBytes >= 1_000_000_000L
                                     checks += Triple(

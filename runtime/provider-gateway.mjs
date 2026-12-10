@@ -2402,7 +2402,7 @@ async function handleHttp(req, res) {
   const geminiPathModel = route === "gemini" && /^\/(?:(?:v1|v1beta|v1alpha)\/)?models\/(.+):(?:generateContent|streamGenerateContent|countTokens)$/.exec(subPath)?.[1];
   const initialRequestedModel = switchedModel || body.model || (geminiPathModel ? decodeURIComponent(geminiPathModel) : "");
   const inferredSessionId = (route === "openai-responses" && nativeThread) || urlSessionId
-    || String(req.headers["x-solbraid-session-id"] || req.headers["session_id"] || req.headers["session-id"] || "")
+    || String(req.headers["x-solbraid-session-id"] || req.headers["x-session-affinity"] || req.headers["session_id"] || req.headers["session-id"] || "")
     || (typeof body?.prompt_cache_key === "string" ? body.prompt_cache_key : "");
   const candidates = resolveRouteCandidates(targetId, initialRequestedModel, inferredSessionId);
   if (!candidates.length) { sendError(res, ingress, 404, "该服务商或路由组已删除、已停用或未同步，请在服务商设置中检查"); return; }

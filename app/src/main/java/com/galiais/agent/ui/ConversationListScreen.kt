@@ -1369,9 +1369,13 @@ private fun NewConversationSheet(
 ) {
     val settings by app.settings.state.collectAsState()
     val hubStatuses by app.conversations.hub.statuses.collectAsState()
+    val cliStates by app.conversations.cliUpdates.states.collectAsState()
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
-    val installedAgents = remember(settings.customAgents, settings.agentProfiles, hubStatuses, hostPlugins, initial.engine) {
-        val builtins = AgentCatalog.all().filter { it.preinstalled || AgentCatalog.isClonedProfile(it.id) || hubStatuses[it.id]?.installed == true }.map { it.engineKind }
+    val installedAgents = remember(settings.customAgents, settings.agentProfiles, hubStatuses, cliStates, hostPlugins, initial.engine) {
+        val builtins = AgentCatalog.all().filter { agent ->
+            agent.preinstalled || AgentCatalog.isClonedProfile(agent.id) || hubStatuses[agent.id]?.installed == true ||
+                cliStates[agent.baseEngineId ?: agent.id]?.installedVersion?.isNotBlank() == true
+        }.map { it.engineKind }
         val pluginDrivers = if (hostPlugins.safeMode) emptyList() else hostPlugins.drivers
             .filter { it.executable && builtins.none { b -> b.id == it.id } }
             .map { EngineKind(it.id, it.name) }

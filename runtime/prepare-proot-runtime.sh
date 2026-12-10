@@ -8,9 +8,8 @@ root="$base/linux-proot"
 source="$base/vm-runtime"
 . "$source/engine-versions.sh"
 test -f "$root/.galiais-ready"
-test -f "$nlib/libbin_codex.so" && test -f "$nlib/libbin_claude.so" && test -f "$nlib/libbin_node.so" && test -f "$nlib/libpayload_npm.so"
+test -f "$nlib/libbin_codex.so" && test -f "$nlib/libbin_node.so" && test -f "$nlib/libpayload_npm.so"
 test -f "$nlib/libbin_codex_code_mode_host.so"
-test -f "$nlib/libbin_antigravity.so"
 
 mkdir -p "$root/home/agent/.galiais/vm" "$root/home/agent/workspace" "$root/opt/galiais-native" "$root/tmp"
 chmod 1777 "$root/tmp"
@@ -24,7 +23,6 @@ rm -f "$resources/codex" "$resources/codex-code-mode-host" 2>/dev/null || true
 ln -sf /opt/galiais-native/libbin_codex_code_mode_host.so "$resources/codex-code-mode-host"
 ln -sf /opt/galiais-native/libbin_node.so "$resources/node"
 ln -sf /opt/galiais-native/libbin_rg.so "$resources/rg"
-ln -sf /opt/galiais-native/libbin_antigravity.so "$resources/agy"
 if ! test -f "$resources/lib/node_modules/npm/bin/npm-cli.js"; then
     tar -xzf "$nlib/libpayload_npm.so" -C "$resources"
 fi
@@ -33,16 +31,6 @@ chmod 755 "$resources/npm"
 printf '%s\n' '#!/bin/sh' 'exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"' > "$resources/solbraid"
 chmod 755 "$resources/solbraid"
 /system/bin/sh "$source/prepare-installer-tools.sh" "$root" "$nlib" "$source"
-
-echo "GALIAIS_PROGRESS 60 正在配置 Claude Code"
-target="$root/opt/galiais-codex/claude/$CLAUDE_VERSION"
-mkdir -p "$target"
-ln -sf /opt/galiais-native/libbin_claude.so "$target/claude"
-ln -sfn "$CLAUDE_VERSION" "$root/opt/galiais-codex/claude/current"
-
-sdk="$root/opt/galiais-codex/claude-sdk-$CLAUDE_SDK_VERSION"
-(cd "$sdk" && sha256sum -c "$source/claude-sdk-files.sha256" >/dev/null)
-printf '%s\n' "$CLAUDE_SDK_VERSION" > "$sdk/.galiais-sdk-ready"
 
 echo "GALIAIS_PROGRESS 85 正在配置本地运行服务"
 plan="$root/opt/galiais-codex/official-plan-$PLAN_VERSION"

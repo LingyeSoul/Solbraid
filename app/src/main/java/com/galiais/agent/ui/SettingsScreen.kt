@@ -160,8 +160,12 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
     val settingsScrollState = rememberScrollState()
     val searchScrollState = rememberScrollState()
 
-    val installedAgents = remember(hubStatuses) {
-        AgentCatalog.all().filter { it.preinstalled || hubStatuses[it.id]?.installed == true }
+    val cliStates by app.conversations.cliUpdates.states.collectAsState()
+    val installedAgents = remember(hubStatuses, cliStates) {
+        AgentCatalog.all().filter { agent ->
+            agent.preinstalled || hubStatuses[agent.id]?.installed == true ||
+                cliStates[agent.baseEngineId ?: agent.id]?.installedVersion?.isNotBlank() == true
+        }
     }
     val agentsSummary = remember(installedAgents) {
         buildString {

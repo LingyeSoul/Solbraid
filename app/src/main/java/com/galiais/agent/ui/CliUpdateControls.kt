@@ -34,6 +34,7 @@ fun CliUpdateControls(
     showVersionLine: Boolean = true,
     onlyWhenActionable: Boolean = false,
 ) {
+    if (agentId !in setOf("codex", "claude", "antigravity")) return
     val updater = app.conversations.cliUpdates
     val states by updater.states.collectAsState()
     val runtime by app.runtime.snapshot.collectAsState()
@@ -65,7 +66,8 @@ fun CliUpdateControls(
         state?.let {
             if (showVersionLine) {
                 Text(
-                    "当前版本 ${it.currentVersion}" + if (it.bundled) "（内置默认）" else "（在线更新）",
+                    if (it.installedVersion.isBlank()) "尚未安装"
+                    else "当前版本 ${it.currentVersion}" + if (it.bundled) "（内置默认）" else "（在线更新）",
                     style = MaterialTheme.typography.bodySmall,
                     color = G.inkMuted,
                 )
@@ -126,7 +128,11 @@ fun CliUpdateControls(
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (showCheck) CompactActionButton("检查更新", icon = GaliaisIcons.Refresh, enabled = runtime.ready && state?.working != true && !isThisReloading, onClick = { updater.check(agentId) })
             if (state?.updateAvailable == true && !state.pendingRestart) {
-                val installBtnText = if (state.cachedBytes > 0L) "继续下载" else "安装更新"
+                val installBtnText = when {
+                    state.cachedBytes > 0L -> "继续下载"
+                    state.installedVersion.isBlank() -> "下载安装"
+                    else -> "安装更新"
+                }
                 CompactActionButton(installBtnText, primary = true, enabled = runtime.ready && !anyInstall && !state.working && !isThisReloading, onClick = { confirmInstall = true })
             }
             if (state?.installing == true && state.phase != "publishing") {

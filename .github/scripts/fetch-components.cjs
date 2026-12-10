@@ -20,9 +20,6 @@ function checkFile(file, entry) {
 
 function officialSource(entry, manifest) {
   const name = path.posix.basename(entry.file);
-  if (name === manifest.sdk.archive) {
-    return {url: `https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/-/claude-agent-sdk-${manifest.sdk.version}.tgz`};
-  }
   const terminal = manifest.terminal.find(pkg => pkg.archive === name);
   if (terminal) {
     const shortName = terminal.name.split('/').pop();
@@ -60,7 +57,7 @@ function main() {
   const inputs = [
     ...manifest.native['arm64-v8a'].filter(entry => entry.source === 'offline')
       .map(entry => ({file: 'offline/arm64-v8a/' + entry.name, sha256: entry.sha256})),
-    ...[manifest.sdk, manifest.plan, ...manifest.terminal].map(entry =>
+    ...[manifest.plan, ...manifest.terminal].map(entry =>
       ({file: 'runtime/' + entry.archive, sha256: entry.sha256, sha512: entry.sha512})),
   ].sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
   const bundled = inputs.filter(entry => !officialSource(entry, manifest));

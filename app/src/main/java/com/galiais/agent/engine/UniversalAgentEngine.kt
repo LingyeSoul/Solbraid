@@ -326,7 +326,10 @@ class AgentHubController(val repo: ConversationRepository) {
     fun isInstalled(agentId: String): Boolean {
         val m = AgentCatalog.find(agentId)
         if (m != null) {
-            if (m.protocol.isNative) return true
+            if (m.protocol.isNative) {
+                val base = AgentCatalog.baseEngineOf(m.id)
+                return base == "codex" || repo.cliUpdates.states.value[base]?.installedVersion?.isNotBlank() == true
+            }
             return statusesFlow.value[agentId]?.let { it.installed && it.error == null && !it.installing } == true
         }
         val host = repo.extensions.hostPlugins.value
@@ -455,7 +458,7 @@ class AgentHubController(val repo: ConversationRepository) {
             syncNetworkConfig()
             if (attempt.cancelled) return cancelledInstall(manifest, progress)
             attempt.submitted = true
-            val res = runtime.hubRequest("agents/install", jsonOf("agentId" to manifest.id, "manifest" to manifest.toJson(), "operationId" to progress.operationId), 600_000)
+            val res = runtime.hubRequest("agents/install", jsonOf("agentId" to manifest.id, "manifest" to manifest.toJson(), "operationId" to progress.operationId), 1_200_000)
             if (res.optBoolean("cancelled")) return cancelledInstall(manifest, AgentInstallProgress.fromJson(res.getJSONObject("installation")))
             val st = parseStatus(res)
             if (statusesFlow.value[manifest.id]?.installation?.operationId == progress.operationId)
@@ -663,7 +666,13 @@ class AgentHubController(val repo: ConversationRepository) {
         val pid = providerId ?: return null
         val p = settings.state.value.provider(pid) ?: error("${EngineKind.of(agentId).label} 会话使用的服务商已删除，请重新选择")
         require(p.enabled) { "所选服务商已停用" }
-        return jsonOf("id" to p.id, "model" to (model ?: p.models.firstOrNull()))
+        return jsonOf(
+            "id" to p.id,
+            "name" to p.name,
+            "protocol" to p.protocol.id,
+            "model" to (model ?: p.models.firstOrNull()),
+            "models" to JSONArray(p.models),
+        )
     }
 
     internal fun commandsOf(key: ConversationKey): List<SlashCommand> = dynamicCommands[key].orEmpty()

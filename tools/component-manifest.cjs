@@ -32,9 +32,7 @@ function readManifest(file) {
   const data = JSON.parse(fs.readFileSync(file, 'utf8'));
   const version = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$/;
   const filename = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
-  if (data.formatVersion !== 1 || [data.engines?.codex, data.engines?.claude, data.engines?.antigravity, data.sdk?.version].some(value => typeof value !== 'string' || !version.test(value)) ||
-      typeof data.sdk?.archive !== 'string' || !filename.test(data.sdk.archive) || typeof data.sdk?.sha512 !== 'string' ||
-      !/^[A-Za-z0-9+/]{86}==$/.test(data.sdk?.sha512)) throw new Error('Invalid runtime component manifest');
+  if (data.formatVersion !== 1 || [data.engines?.codex, data.engines?.claude, data.engines?.antigravity].some(value => typeof value !== 'string' || !version.test(value))) throw new Error('Invalid runtime component manifest');
   if (typeof data.plan?.version !== 'string' || !version.test(data.plan.version) || typeof data.plan?.archive !== 'string' ||
       !filename.test(data.plan.archive) || !/^[a-f0-9]{64}$/.test(data.plan?.sha256)) throw new Error('Invalid official Plan component');
   if (!Array.isArray(data.runtimeFiles) || !data.runtimeFiles.length || new Set(data.runtimeFiles).size !== data.runtimeFiles.length ||

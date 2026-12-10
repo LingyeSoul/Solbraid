@@ -60,11 +60,15 @@ fun SuperAgentSettingsScreen(
     val runtime by app.runtime.snapshot.collectAsState()
     val tickets by app.superAgent.tickets.collectAsState()
     val hubStatuses by app.conversations.hub.statuses.collectAsState()
+    val cliStates by app.conversations.cliUpdates.states.collectAsState()
     var showBoard by remember { mutableStateOf(false) }
 
-    val availableAgents = remember(hubStatuses, settings.customAgents, settings.agentProfiles) {
+    val availableAgents = remember(hubStatuses, cliStates, settings.customAgents, settings.agentProfiles) {
         val base = AgentCatalog.all()
-            .filter { it.preinstalled || hubStatuses[it.id]?.installed == true }
+            .filter { agent ->
+                agent.preinstalled || hubStatuses[agent.id]?.installed == true ||
+                    cliStates[agent.baseEngineId ?: agent.id]?.installedVersion?.isNotBlank() == true
+            }
             .map { it.id to it.name }
         val clones = settings.agentProfiles.map { it.id to it.name }
         (base + clones).distinctBy { it.first }

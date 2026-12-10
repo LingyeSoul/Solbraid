@@ -565,7 +565,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
 
     fun availableEngines(): List<EngineKind> {
         val catalogEngines = AgentCatalog.all()
-            .filter { it.preinstalled || it.protocol.isNative || repo.hub.isInstalled(it.id) }
+            .filter { it.preinstalled || repo.hub.isInstalled(it.id) }
             .map { it.engineKind }
         val host = repo.extensions.hostPlugins.value
         val pluginEngines = if (host.safeMode) emptyList() else host.drivers

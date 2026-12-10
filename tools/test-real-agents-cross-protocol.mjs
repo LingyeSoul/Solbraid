@@ -8,8 +8,8 @@ import {createInterface} from "node:readline";
 
 const BINS = {
   codex: "/opt/galiais-codex/usr/lib/chatgpt/resources/codex",
-  claude: "/opt/galiais-codex/claude/current/claude",
-  agy: "/opt/galiais-codex/usr/lib/chatgpt/resources/agy",
+  claude: process.env.SOLBRAID_CLAUDE_BIN || "claude",
+  agy: process.env.SOLBRAID_AGY_BIN || "agy",
 };
 const PROTOCOLS = ["openai_responses", "openai_chat", "anthropic_messages", "google_gemini"];
 const CANARY = "SOLBRAID_REAL_CANARY_99";

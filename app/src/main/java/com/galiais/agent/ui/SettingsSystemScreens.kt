@@ -148,7 +148,7 @@ fun AboutSettingsScreen(
             }
         }
 
-        SectionLabel("内置 Agent 版本")
+        SectionLabel("Agent 参考版本（Codex 随包内置，其余应用内下载）")
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AgentVersionRow("Codex", BuildConfig.BUNDLED_CODEX_VERSION)

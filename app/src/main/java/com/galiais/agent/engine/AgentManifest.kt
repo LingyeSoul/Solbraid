@@ -113,9 +113,10 @@ data class AgentCapabilities(
 
 @Immutable
 data class AgentInstallSpec(
-    /** builtin / npm / script / custom */
+    /** builtin / cli / npm / script / custom */
     val strategy: String = "custom",
     val packageName: String? = null,
+    val packages: List<String> = emptyList(),
     val command: String? = null,
     val binaryPath: String? = null,
     val versionArgs: List<String> = listOf("--version"),
@@ -124,7 +125,9 @@ data class AgentInstallSpec(
 ) {
     fun previewCommand(): String = when (strategy) {
         "builtin" -> "内置组件，随运行环境安装"
-        "npm" -> "npm install --prefix ~/.galiais/npm-global -g ${packageName.orEmpty()}"
+        "cli" -> "应用内下载并校验官方 CLI"
+        "npm" -> "npm install --prefix ~/.galiais/npm-global -g " +
+            (packages.ifEmpty { listOfNotNull(packageName) }).joinToString(" ")
         else -> command.orEmpty()
     }
 
@@ -132,6 +135,7 @@ data class AgentInstallSpec(
         .put("strategy", strategy)
         .apply {
             packageName?.let { put("package", it) }
+            if (packages.isNotEmpty()) put("packages", JSONArray(packages))
             command?.let { put("command", it) }
             binaryPath?.let { put("binaryPath", it) }
             put("versionArgs", JSONArray(versionArgs))
@@ -145,6 +149,9 @@ data class AgentInstallSpec(
             return AgentInstallSpec(
                 strategy = obj.str("strategy") ?: "custom",
                 packageName = obj.str("package") ?: obj.str("packageName"),
+                packages = obj.optJSONArray("packages")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+                } ?: emptyList(),
                 command = obj.str("command"),
                 binaryPath = obj.str("binaryPath"),
                 versionArgs = obj.optJSONArray("versionArgs")?.let { arr ->
@@ -210,11 +217,15 @@ data class AgentProviderBridge(
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("gatewayRoute", gatewayRoute)
-        .put("envMapping", JSONObject().apply {
-            baseUrlEnv?.let { put("baseUrl", it) }
-            apiKeyEnv?.let { put("apiKey", it) }
-            modelEnv?.let { put("model", it) }
-        })
+        .apply {
+            if (baseUrlEnv != null || apiKeyEnv != null || modelEnv != null) {
+                put("envMapping", JSONObject().apply {
+                    baseUrlEnv?.let { put("baseUrl", it) }
+                    apiKeyEnv?.let { put("apiKey", it) }
+                    modelEnv?.let { put("model", it) }
+                })
+            }
+        }
 
     companion object {
         fun fromJson(obj: JSONObject?): AgentProviderBridge? {
@@ -263,6 +274,8 @@ data class AgentManifest(
         .put("description", description)
         .put("accentColor", String.format("#%06X", accentHex and 0xFFFFFF))
         .put("protocol", protocol.wireId)
+        .put("builtIn", builtIn)
+        .put("preinstalled", preinstalled)
         .put("homepage", homepage)
         .put("install", install.toJson())
         .put("launch", launch.toJson())
@@ -379,8 +392,11 @@ data class CliAuthStatus(
     val raw: String = "",
 )
 
-/** 应用内置的三大原生 Agent。 */
+/** 应用内置 Agent 清单：Codex 随 APK 内置，其余 Agent 在应用内下载安装。 */
 object BuiltInAgents {
+    /** Marker bridge: these agents reach custom providers through the local unified gateway. */
+    private val UNIFIED_GATEWAY = AgentProviderBridge(gatewayRoute = "openai-chat")
+
     val CODEX = AgentManifest(
         id = "codex",
         name = "Codex",
@@ -403,9 +419,9 @@ object BuiltInAgents {
         accentHex = 0xFFD97757,
         protocol = AgentProtocol.CLAUDE_NATIVE,
         builtIn = true,
-        preinstalled = true,
+        preinstalled = false,
         homepage = "https://code.claude.com",
-        install = AgentInstallSpec(strategy = "builtin"),
+        install = AgentInstallSpec(strategy = "cli", versionArgs = listOf("--version")),
         capabilities = AgentCapabilities.CLAUDE,
     )
 
@@ -417,17 +433,13 @@ object BuiltInAgents {
         accentHex = 0xFF4285F4,
         protocol = AgentProtocol.ACP,
         builtIn = true,
-        preinstalled = true,
+        preinstalled = false,
         homepage = "https://antigravity.google",
-        install = AgentInstallSpec(
-            strategy = "builtin",
-            binaryPath = "/opt/galiais-codex/usr/lib/chatgpt/resources/agy",
-            versionArgs = listOf("--version"),
-        ),
+        install = AgentInstallSpec(strategy = "cli", versionArgs = listOf("--version")),
         launch = AgentLaunchSpec(
-            command = "/opt/galiais-codex/usr/lib/chatgpt/resources/agy",
+            command = "agy",
             args = listOf("acp"),
-            authLoginCommand = "/opt/galiais-codex/usr/lib/chatgpt/resources/agy acp --login",
+            authLoginCommand = "agy acp --login",
         ),
         providerBridge = AgentProviderBridge(
             gatewayRoute = "gemini",
@@ -444,7 +456,99 @@ object BuiltInAgents {
     )
 
 
-    val ALL: List<AgentManifest> = listOf(CODEX, CLAUDE, ANTIGRAVITY)
+    val OPENCODE2 = AgentManifest(
+        id = "opencode2",
+        name = "OpenCode 2",
+        vendor = "OpenCode",
+        description = "支持多模型、计划模式、会话分支与 ACP 权限确认。",
+        accentHex = 0xFF131010,
+        protocol = AgentProtocol.ACP,
+        builtIn = true,
+        preinstalled = false,
+        homepage = "https://opencode.ai",
+        install = AgentInstallSpec(
+            strategy = "npm",
+            packageName = "@opencode/cli@2.5.1",
+            versionArgs = listOf("--version"),
+        ),
+        launch = AgentLaunchSpec(
+            command = "opencode2",
+            args = listOf("acp"),
+            authLoginCommand = "opencode2 auth login",
+        ),
+        providerBridge = UNIFIED_GATEWAY,
+        capabilities = AgentCapabilities(
+            streaming = true, approval = true, reasoning = true, plan = true, diff = true,
+            images = true, modes = true, models = true, effort = true, steer = false,
+            revert = true, fork = true, archive = true, slashCommands = true,
+            mcp = true, skills = false, delegation = true, customProvider = true,
+        ),
+    )
+
+    val PI = AgentManifest(
+        id = "pi",
+        name = "Pi",
+        vendor = "Earendil Works",
+        description = "轻量可扩展的编码 Agent，支持技能、提示模板与会话恢复。",
+        accentHex = 0xFF6366F1,
+        protocol = AgentProtocol.ACP,
+        builtIn = true,
+        preinstalled = false,
+        homepage = "https://pi.dev",
+        install = AgentInstallSpec(
+            strategy = "npm",
+            packages = listOf("@earendil-works/pi-coding-agent@1.9.0", "pi-acp@0.0.36"),
+            binaryPath = "pi",
+            versionArgs = listOf("--version"),
+            requiredCommands = listOf("node", "npm"),
+        ),
+        launch = AgentLaunchSpec(
+            command = "pi-acp",
+            args = emptyList(),
+            authLoginCommand = "pi-acp --terminal-login",
+            env = mapOf("PI_ACP_ENABLE_EMBEDDED_CONTEXT" to "true"),
+        ),
+        providerBridge = UNIFIED_GATEWAY,
+        capabilities = AgentCapabilities(
+            streaming = true, approval = false, reasoning = true, plan = false, diff = true,
+            images = true, modes = true, models = true, effort = true, steer = false,
+            revert = true, fork = false, archive = false, slashCommands = true,
+            mcp = false, skills = false, delegation = true, customProvider = true,
+        ),
+    )
+
+    val OMP = AgentManifest(
+        id = "omp",
+        name = "OMP",
+        vendor = "Stencil Labs",
+        description = "Rust 核心编码 Agent，支持子代理、LSP、调试器与审批模式。",
+        accentHex = 0xFF7C3AED,
+        protocol = AgentProtocol.ACP,
+        builtIn = true,
+        preinstalled = false,
+        homepage = "https://omp.sh",
+        install = AgentInstallSpec(
+            strategy = "script",
+            command = "curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v19.4.11",
+            versionArgs = listOf("--version"),
+            uninstallPaths = listOf(".local/bin/omp"),
+            requiredCommands = listOf("curl", "openssl"),
+        ),
+        launch = AgentLaunchSpec(
+            command = "omp",
+            args = listOf("acp"),
+            authLoginCommand = "omp login",
+        ),
+        providerBridge = UNIFIED_GATEWAY,
+        capabilities = AgentCapabilities(
+            streaming = true, approval = true, reasoning = true, plan = true, diff = true,
+            images = true, modes = true, models = true, effort = true, steer = false,
+            revert = true, fork = true, archive = true, slashCommands = true,
+            mcp = true, skills = false, delegation = true, customProvider = true,
+        ),
+    )
+
+    val ALL: List<AgentManifest> = listOf(CODEX, CLAUDE, ANTIGRAVITY, OPENCODE2, PI, OMP)
     val EXTERNAL: List<AgentManifest> = ALL.filterNot { it.protocol.isNative }
 }
 

@@ -11,7 +11,6 @@ root="$base/linux"
 source="$base/vm-runtime"
 test "$(id -u)" = 0
 mkdir -p "$root/opt/galiais-codex/android" "$root/opt/galiais-codex/usr/lib/chatgpt/resources"
-ln -sf /opt/galiais-native/libbin_antigravity.so "$root/opt/galiais-codex/usr/lib/chatgpt/resources/agy"
 solbraid_bin="$root/opt/galiais-codex/usr/lib/chatgpt/resources/solbraid"
 printf '%s\n' '#!/bin/sh' 'exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"' > "$solbraid_bin.next"
 if [ -f "$solbraid_bin" ] && [ -x "$solbraid_bin" ] && cmp -s "$solbraid_bin.next" "$solbraid_bin" 2>/dev/null; then

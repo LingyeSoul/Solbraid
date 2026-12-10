@@ -185,12 +185,11 @@ setup_mounts() {
     test -f "$codex_entry"
     ln -sf /opt/galiais-native/libbin_codex_code_mode_host.so "$resources/codex-code-mode-host"
 
-    # 非默认发行版只读挂载宿主运行脚本并生成自动适配 glibc/musl 的 node/rg/agy/solbraid 包装入口
+    # 非默认发行版只读挂载宿主运行脚本并生成自动适配 glibc/musl 的 node/rg/solbraid 包装入口
     if test "$env_id" != "default"; then
         bind_custom_mount "$base/vm-runtime" "/opt/galiais-codex/android" "ro"
         write_musl_aware_wrapper "$resources/node" "/opt/galiais-native/libbin_node.so"
         test -f "$nlib/libbin_rg.so" && write_musl_aware_wrapper "$resources/rg" "/opt/galiais-native/libbin_rg.so"
-        test -f "$nlib/libbin_antigravity.so" && write_musl_aware_wrapper "$resources/agy" "/opt/galiais-native/libbin_antigravity.so"
         cat > "$resources/solbraid" <<'EOF'
 #!/bin/sh
 exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"

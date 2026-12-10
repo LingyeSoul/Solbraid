@@ -7,21 +7,11 @@
   },
   "buildComponents": {
     "arm64-v8a": {
-      "libbin_antigravity.so": {
-        "engine": "antigravity",
-        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/{version}-5270640559783936/linux-arm/cli_linux_arm64.tar.gz",
-        "member": "antigravity",
-        "sha512hex": "5349ccec3d7bafc36cbdd06237a190717c24df57288cbcc26636fec4b9d2f366ff7337cc1c64c50e028ad251de2a48e1b83baaa0682fba7921e5e3149936186c"
-      },
-      "libbin_claude.so": {
-        "engine": "claude",
-        "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/{version}/linux-arm64/claude"
-      },
       "libbin_node.so": {
-        "version": "22.14.0",
+        "version": "26.15.0",
         "url": "https://nodejs.org/dist/v{version}/node-v{version}-linux-arm64.tar.xz",
         "member": "node-v{version}-linux-arm64/bin/node",
-        "sha256": "08bfbf538bad0e8cbb0269f0173cca28d705874a67a22f60b57d99dc99e30050"
+        "sha256": "9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af"
       },
       "libbin_rg.so": {
         "version": "15.2.0",
@@ -62,12 +52,6 @@
       }
     },
     "x86_64": {
-      "libbin_antigravity.so": {
-        "engine": "antigravity",
-        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/{version}-5270640559783936/linux-x64/cli_linux_x64.tar.gz",
-        "member": "antigravity",
-        "sha512hex": "00366289579d1e30e65a8b98ffff59ede938f3c2faf0b216701e2c78f0e9b71406026a93fced86aec98746e52f4c509cf7f5a2a96831d0441de1f34da1e20fe4"
-      },
       "libpayload_tools.so": {
         "packages": {
           "bzip2": "1.0.8-5.1ubuntu0.1",
@@ -99,11 +83,6 @@
   "sources": {
     "codexDeb": "chatgpt_26.1117.41037_amd64.deb",
     "claudeDeb": "claude-desktop_6.28899.2_amd64.deb"
-  },
-  "sdk": {
-    "version": "0.3.336",
-    "archive": "claude-agent-sdk-0.3.336.tgz",
-    "sha512": "nkxW7QZdNmMzfqGIHTtgR0j9kpge1FJbz6Uq8aVB7Ndtc62ET343m5OppsYGQrXsdB+BYzCHSmkwPavdYqZIGw=="
   },
   "plan": {
     "version": "0.41.0",
@@ -241,21 +220,9 @@
   "native": {
     "arm64-v8a": [
       {
-        "name": "libbin_antigravity.so",
-        "size": 269898728,
-        "sha256": "0c313e59b08766591c8a4d08d5559a138091df92d129950c51e3bdfd55464701",
-        "source": "offline"
-      },
-      {
         "name": "libpayload_tools.so",
         "size": 15846118,
         "sha256": "a24eb19501c3aae32e71ab70bd73bf05fb4100eae6d050999e542998c0ec3469",
-        "source": "offline"
-      },
-      {
-        "name": "libbin_claude.so",
-        "size": 408675840,
-        "sha256": "5b207a0c4799f8bc968e43015ea783449df6467bd5b4e44b565d199afaad1267",
         "source": "offline"
       },
       {
@@ -272,8 +239,8 @@
       },
       {
         "name": "libbin_node.so",
-        "size": 117532552,
-        "sha256": "f15053488b3c49d16eb4b0da25593b459a79839248381f6aa61a876bcce54966",
+        "size": 153185128,
+        "sha256": "0a641ff36b2298049753e28ff4b53a89d94d2047eff914307920861278f21ce3",
         "source": "offline"
       },
       {
@@ -333,21 +300,9 @@
         "source": "offline"
       },
       {
-        "name": "libbin_antigravity.so",
-        "size": 288138216,
-        "sha256": "4ac9bb6eb4814e0e9ecaa24b0b053214274cf17913e0395b288ed787f7fb29b9",
-        "source": "offline"
-      },
-      {
         "name": "libpayload_tools.so",
         "size": 17636554,
         "sha256": "8e56524dd2dbb3c8c6d9d24ce5b575725786a7f5f3eaf8f66b9ff0b14080edac",
-        "source": "offline"
-      },
-      {
-        "name": "libbin_claude.so",
-        "size": 425918952,
-        "sha256": "5d3404165dbce2799e52375361a3704151c927cdb1c7d2b42ec7847aa21f26da",
         "source": "offline"
       },
       {
@@ -364,8 +319,8 @@
       },
       {
         "name": "libbin_node.so",
-        "size": 126951512,
-        "sha256": "acbe4b8d9153b841ed0697cbfc4f93e767386620edb745ab9358306c0a6f31aa",
+        "size": 152966624,
+        "sha256": "8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6",
         "source": "offline"
       },
       {

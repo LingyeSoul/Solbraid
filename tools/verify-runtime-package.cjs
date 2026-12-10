@@ -106,14 +106,14 @@ async function verify() {
     for (const expected of expectedAssets) verified.push(await verifyEntry(apk, entries, runtimePrefix + expected.name, expected));
     packages.push({file:element.outputFile, abi, nativeFiles:components.native[abi].length, runtimeFiles:expectedAssets.length, verified});
   }
-  return {verified:true, engines:components.engines, sdkVersion:components.sdk.version, sdkFiles:manifest.sdkFiles,
+  return {verified:true, engines:components.engines,
     planVersion:components.plan.version, planFiles:manifest.planFiles, packages};
 }
 
 verify().then(report => {
   fs.mkdirSync(path.dirname(reportFile), {recursive:true});
   fs.writeFileSync(reportFile, JSON.stringify(report, null, 2) + '\n');
-  console.log(JSON.stringify({verified:true, packages:report.packages.map(({file, abi, nativeFiles, runtimeFiles}) => ({file, abi, nativeFiles, runtimeFiles})), sdkFiles:report.sdkFiles}));
+  console.log(JSON.stringify({verified:true, packages:report.packages.map(({file, abi, nativeFiles, runtimeFiles}) => ({file, abi, nativeFiles, runtimeFiles})), planFiles:report.planFiles}));
 }).catch(error => {
   fs.mkdirSync(path.dirname(reportFile), {recursive:true});
   fs.writeFileSync(reportFile, JSON.stringify({verified:false, error:error.message}, null, 2) + '\n');

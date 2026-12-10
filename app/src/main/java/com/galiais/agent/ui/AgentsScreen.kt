@@ -110,7 +110,7 @@ fun AgentsScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("本地运行环境未就绪", style = MaterialTheme.typography.titleSmall, color = G.ink)
-                        Text("启动后可使用 Codex、Claude Code 与 Antigravity。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                        Text("启动后可安装并运行 Codex、Claude Code、Antigravity、OpenCode 2、Pi 与 OMP。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                     }
                     PrimaryPillButton("启动", onClick = app.runtime::start, enabled = runtime.bound && !runtime.busy)
                 }
@@ -159,19 +159,17 @@ fun AgentsScreen(
         CrispCard(padding = PaddingValues(0.dp)) {
             installedAgents.forEachIndexed { idx, agent ->
                 val status = statuses[agent.id]
-                val bundledVer = when (agent.id) {
-                    "codex" -> BuildConfig.BUNDLED_CODEX_VERSION
-                    "claude" -> BuildConfig.BUNDLED_CLAUDE_VERSION
-                    "antigravity" -> BuildConfig.BUNDLED_ANTIGRAVITY_VERSION
-                    else -> null
-                }
-                val cliVer = cliStates[agent.id]?.currentVersion?.takeIf { it.isNotBlank() } ?: bundledVer
+                val cliStateId = agent.baseEngineId ?: agent.id
+                val bundledVer = if (cliStateId == "codex") BuildConfig.BUNDLED_CODEX_VERSION else null
+                val cliVer = cliStates[cliStateId]?.currentVersion?.takeIf { it.isNotBlank() } ?: bundledVer
+                val cliInstalled = cliStates[cliStateId]?.installedVersion?.isNotBlank() == true
                 val provName = settings.provider(settings.defaultProviderIdFor(agent.engineKind))?.name
                 val modelName = settings.defaultModelFor(agent.engineKind)
                 InstalledAgentRow(
                     app = app,
                     manifest = agent,
                     status = status,
+                    cliInstalled = cliInstalled,
                     versionFallback = cliVer,
                     runtimeReady = runtime.ready,
                     providerSummary = buildString {
@@ -207,7 +205,7 @@ fun AgentsScreen(
         Column(modifier.fillMaxSize().galiaisCanvasBackground()) {
             GaliaisTopBar(
                 title = "Agent 管理",
-                subtitle = "内置三大原生编码 Agent",
+                subtitle = "Codex 随包内置，其余 Agent 应用内下载安装",
                 loading = refreshing,
                 actions = headerActions,
             )
@@ -235,6 +233,7 @@ private fun InstalledAgentRow(
     app: GaliaisApplication,
     manifest: AgentManifest,
     status: AgentRuntimeStatus?,
+    cliInstalled: Boolean,
     versionFallback: String?,
     runtimeReady: Boolean,
     providerSummary: String,
@@ -242,13 +241,15 @@ private fun InstalledAgentRow(
 ) {
     val accent = agentAccent(manifest.engineKind)
     val tint = agentTint(manifest.engineKind)
+    val available = status?.installed == true || cliInstalled || manifest.preinstalled
     val stateLabel = when {
+        !available -> "未安装"
         !runtimeReady -> "待启动"
         status?.installing == true -> "安装中…"
         status?.error != null -> "启动失败"
-        manifest.protocol.isNative || manifest.id == "antigravity" -> if (status?.running == true) "运行中" else "已连接"
         status?.running == true -> "运行中"
-        else -> "就绪"
+        manifest.protocol.isNative || manifest.id == "antigravity" -> "已就绪"
+        else -> "已就绪"
     }
     val versionStr = (status?.version?.takeIf { it.isNotBlank() } ?: versionFallback)?.take(28)
     Column(
