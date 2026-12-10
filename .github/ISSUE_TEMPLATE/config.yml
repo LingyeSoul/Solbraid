@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: 私密报告安全问题
-    url: https://github.com/GALIAIS/Solbraid/security/advisories/new
+    url: https://github.com/LingyeSoul/Solbraid/security/advisories/new
     about: 涉及凭据、权限越界或敏感数据泄露时，请通过私密安全通道联系维护者。
   - name: 查看版本发布与更新日志
-    url: https://github.com/GALIAIS/Solbraid/releases
+    url: https://github.com/LingyeSoul/Solbraid/releases
     about: 提交问题前可先确认是否已在最新 Release 版本中修复。

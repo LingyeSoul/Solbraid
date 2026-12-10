@@ -116,6 +116,12 @@ android {
         versionCode = 14
         versionName = "1.0.4"
         testInstrumentationRunner = "com.galiais.agent.acceptance.DeviceAcceptanceRunner"
+        // Upstream keeps versionName/versionCode. The fork is identified separately
+        // so our builds never impersonate an upstream release.
+        val forkVersionName = providers.gradleProperty("solbraidForkVersionName").get()
+        val forkVersionCode = providers.gradleProperty("solbraidForkVersionCode").get().toInt()
+        buildConfigField("String", "FORK_VERSION_NAME", groovy.json.JsonOutput.toJson(forkVersionName))
+        buildConfigField("int", "FORK_VERSION_CODE", forkVersionCode.toString())
         val engines = componentConfig["engines"] as Map<*, *>
         for (id in listOf("codex", "claude", "antigravity")) {
             val version = engines[id] as? String ?: error("Missing bundled version: $id")

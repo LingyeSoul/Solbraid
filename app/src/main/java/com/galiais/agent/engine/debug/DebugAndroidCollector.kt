@@ -159,7 +159,7 @@ internal class DebugAndroidCollector(private val app: GaliaisApplication) {
             title = "设备与版本",
             status = DebugCheckStatus.INFO,
             summary = "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-            detail = "Solbraid ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · ABI ${Build.SUPPORTED_ABIS.joinToString()}",
+            detail = "Solbraid ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · Fork ${BuildConfig.FORK_VERSION_NAME} (${BuildConfig.FORK_VERSION_CODE}) · ABI ${Build.SUPPORTED_ABIS.joinToString()}",
         )
         out += DebugHealthCheckItem(
             category = "Android 宿主",

@@ -372,7 +372,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/computeruse" -> pcSummary
                                 "settings/selfbuild" -> selfBuildSummary
                                 "settings/debug" -> debugSummary
-                                else -> "版本 ${BuildConfig.VERSION_NAME}"
+                                else -> "版本 ${BuildConfig.VERSION_NAME} · Fork ${BuildConfig.FORK_VERSION_NAME}"
                             }
                             val icon = when (entry.route) {
                                 "settings/runtime", "settings/toolchains", "settings/selfbuild" -> GaliaisIcons.Cpu
@@ -696,7 +696,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                     SettingsNavRow(
                         icon = GaliaisIcons.Info,
                         title = "关于 Solbraid",
-                        subtitle = "版本 ${BuildConfig.VERSION_NAME}",
+                        subtitle = "版本 ${BuildConfig.VERSION_NAME} · Fork ${BuildConfig.FORK_VERSION_NAME}",
                         iconTint = G.inkMuted,
                         iconBg = G.surfaceSubtle,
                         onClick = { onNavigate("settings/about") },

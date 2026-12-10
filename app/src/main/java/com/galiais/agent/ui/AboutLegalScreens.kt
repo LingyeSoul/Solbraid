@@ -36,7 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-internal const val SOLBRAID_REPO_URL = "https://github.com/GALIAIS/Solbraid"
+internal const val SOLBRAID_REPO_URL = "https://github.com/LingyeSoul/Solbraid"
 private const val SOLBRAID_LICENSE_URL = "$SOLBRAID_REPO_URL/blob/main/LICENSE"
 
 internal fun openExternalBrowserUrl(context: Context, url: String) {

@@ -886,7 +886,7 @@ const gallery = [
       <div class="l add">+  // 推理强度交给 agyModelOptions</div>
       <div class="f" style="border-top:1px solid var(--code-border);border-bottom:0">${I('file','sm')} engine/DiffHistoryCache.kt<span class="grow"></span><span class="plus">+2</span> <span class="minus">−1</span> ${I('down','sm')}</div></div>`})],
   ['工具 / MCP', 'ToolApproval', apprCard({id:'g3', tier:'mid', engine:'claude', icon:'tool', title:'创建 GitHub Pull Request', short:'创建 Pull Request',
-    reasons:['联网','对外发布'], kv:[['工具','mcp__github__create_pull_request'],['仓库','GALIAIS/Solbraid'],['分支','sync-upstream → main'],['标题','Sync upstream and migrate WIP']],
+    reasons:['联网','对外发布'], kv:[['工具','mcp__github__create_pull_request'],['仓库','LingyeSoul/Solbraid'],['分支','sync-upstream → main'],['标题','Sync upstream and migrate WIP']],
     scopes:['once','rule'], rule:'应用 Claude 权限规则 <code>mcp__github__create_pull_request</code> · 仅本项目', ruleShort:'Claude 规则 mcp__github__create_pull_request'})],
   ['网络访问', 'CommandApproval · network', apprCard({id:'g4', tier:'mid', engine:'codex', icon:'globe', title:'下载运行时依赖', short:'访问 registry.npmjs.org',
     reasons:['联网','写入工作区'], evidence:cmd('<span class="tok-c">npm</span> ci <span class="tok-f">--prefix</span> runtime'), kv:[['主机','registry.npmjs.org:443'],['协议','HTTPS']],

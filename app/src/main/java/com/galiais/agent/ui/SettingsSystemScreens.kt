@@ -143,6 +143,7 @@ fun AboutSettingsScreen(
                     Text("Solbraid", style = MaterialTheme.typography.headlineSmall, color = G.ink, fontWeight = FontWeight.Bold)
                     Text("Android 上的 AI 编程与终端工具", style = MaterialTheme.typography.bodyMedium, color = G.inkMuted)
                     Text("版本 ${BuildConfig.VERSION_NAME} · 构建 ${BuildConfig.VERSION_CODE}", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                    Text("Fork ${BuildConfig.FORK_VERSION_NAME} (${BuildConfig.FORK_VERSION_CODE})", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                 }
             }
         }

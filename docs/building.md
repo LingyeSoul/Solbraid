@@ -14,7 +14,7 @@
 获取源码：
 
 ```sh
-git clone https://github.com/GALIAIS/Solbraid.git
+git clone https://github.com/LingyeSoul/Solbraid.git
 cd Solbraid
 ```
 

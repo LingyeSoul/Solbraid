@@ -28,7 +28,7 @@ Solbraid 是面向 Android 的 AI 编程客户端，集成 Codex、Claude Code �
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/GALIAIS/Solbraid/releases/latest) 下载并安装 APK。当前发布的安装包适用于 **Android 9.0 及以上版本的 ARM64 设备**（`arm64-v8a`）。Release 页面提供 APK 的 SHA-256 校验文件和版本变更说明。
+从 [GitHub Releases](https://github.com/LingyeSoul/Solbraid/releases/latest) 下载并安装 APK。当前发布的安装包适用于 **Android 9.0 及以上版本的 ARM64 设备**（`arm64-v8a`）。Release 页面提供 APK 的 SHA-256 校验文件和版本变更说明。
 
 运行环境支持以下两种模式：
 
@@ -56,7 +56,7 @@ Ubuntu 环境与内置 Agent 随 APK 提供，可在本地完成安装。调用�
 
 ## 参与贡献
 
-欢迎通过 [Issues](https://github.com/GALIAIS/Solbraid/issues) 报告问题或提出功能建议，也可以提交 Pull Request 改进代码和文档。提交前请阅读[贡献指南](CONTRIBUTING.md)，了解问题报告所需信息与提交约定。
+欢迎通过 [Issues](https://github.com/LingyeSoul/Solbraid/issues) 报告问题或提出功能建议，也可以提交 Pull Request 改进代码和文档。提交前请阅读[贡献指南](CONTRIBUTING.md)，了解问题报告所需信息与提交约定。
 
 安全漏洞请按[安全政策](SECURITY.md)通过私密渠道报告。
 

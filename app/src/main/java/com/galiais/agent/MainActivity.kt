@@ -45,6 +45,8 @@ class MainActivity : ComponentActivity() {
                 .put("packageName", packageName)
                 .put("versionName", BuildConfig.VERSION_NAME)
                 .put("versionCode", BuildConfig.VERSION_CODE)
+                .put("forkVersionName", BuildConfig.FORK_VERSION_NAME)
+                .put("forkVersionCode", BuildConfig.FORK_VERSION_CODE)
                 .put("pid", android.os.Process.myPid())
                 .put("ts", System.currentTimeMillis())
                 .toString() + "\n"
