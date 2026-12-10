@@ -13,6 +13,7 @@ data class ModelCatalogMetadata(
     val id: String,
     val category: ModelCapabilityCategory,
     val contextLabel: String = "",
+    val contextWindow: Long? = null,
     val supportsVision: Boolean = false,
     val supportsReasoning: Boolean = false,
     val noTemperature: Boolean = false,
@@ -66,8 +67,20 @@ fun inferModelCatalogMetadata(modelId: String): ModelCatalogMetadata {
         id = id,
         category = if (reasoning) ModelCapabilityCategory.REASONING else ModelCapabilityCategory.CHAT,
         contextLabel = ctx,
+        contextWindow = inferModelContextWindow(id),
         supportsVision = vision,
         supportsReasoning = reasoning,
         noTemperature = noTemp,
+    )
+}
+
+/** Offline capability defaults used when the provider has no explicit or fetched metadata. */
+fun inferModelCapability(modelId: String): ModelCapability {
+    val metadata = inferModelCatalogMetadata(modelId)
+    if (metadata.category == ModelCapabilityCategory.NON_CHAT) return ModelCapability()
+    return ModelCapability(
+        contextWindow = metadata.contextWindow,
+        inputTypes = if (metadata.supportsVision) listOf("text", "image") else listOf("text"),
+        supportsReasoning = metadata.supportsReasoning,
     )
 }

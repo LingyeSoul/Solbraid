@@ -126,6 +126,68 @@ data class ProviderBalanceSnapshot(
     val updatedAt: Long = 0L,
 )
 
+/** 单个模型由用户确认的能力覆盖；未填写的字段按模型名自动识别。 */
+@Immutable
+data class ModelCapability(
+    val contextWindow: Long? = null,
+    val maxOutputTokens: Long? = null,
+    val inputTypes: List<String> = emptyList(),
+    val supportsReasoning: Boolean? = null,
+) {
+    val isEmpty: Boolean
+        get() = contextWindow == null && maxOutputTokens == null && inputTypes.isEmpty() && supportsReasoning == null
+
+    /** Explicit values win; inference fills only the fields the user left unknown. */
+    fun mergedWith(inferred: ModelCapability): ModelCapability = ModelCapability(
+        contextWindow = contextWindow ?: inferred.contextWindow,
+        maxOutputTokens = maxOutputTokens ?: inferred.maxOutputTokens,
+        inputTypes = inputTypes.ifEmpty { inferred.inputTypes },
+        supportsReasoning = supportsReasoning ?: inferred.supportsReasoning,
+    )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        contextWindow?.takeIf { it > 0 }?.let { put("contextWindow", it) }
+        maxOutputTokens?.takeIf { it > 0 }?.let { put("maxOutputTokens", it) }
+        if (inputTypes.isNotEmpty()) put("inputTypes", JSONArray(inputTypes))
+        supportsReasoning?.let { put("supportsReasoning", it) }
+    }
+
+    companion object {
+        val INPUT_TYPES = listOf("text", "image", "audio", "video", "pdf")
+
+        fun normalizeInputTypes(values: List<String>): List<String> {
+            val allowed = values.map { it.trim().lowercase() }.filter { it in INPUT_TYPES }.distinct()
+            if (allowed.isEmpty()) return emptyList()
+            return if ("text" in allowed) allowed else listOf("text") + allowed
+        }
+
+        fun fromJson(obj: JSONObject?): ModelCapability? {
+            if (obj == null) return null
+            val context = obj.optLong("contextWindow", 0L).takeIf { it > 0L }
+            val output = obj.optLong("maxOutputTokens", 0L).takeIf { it > 0L }
+            val inputs = normalizeInputTypes(obj.arr("inputTypes").strings())
+            val reasoning = if (obj.has("supportsReasoning")) obj.optBoolean("supportsReasoning") else null
+            val capability = ModelCapability(context, output, inputs, reasoning)
+            return capability.takeUnless { it.isEmpty }
+        }
+    }
+}
+
+/** Parse the gateway's `/models` catalog into editable model capability defaults. */
+fun parseModelCatalogCapabilities(catalog: JSONArray?): Map<String, ModelCapability> {
+    val entries = catalog?.objects().orEmpty()
+    return entries.mapNotNull { entry ->
+        val id = entry.str("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val capability = ModelCapability(
+            contextWindow = entry.optLong("contextWindow", 0L).takeIf { it > 0L },
+            maxOutputTokens = entry.optLong("maxOutputTokens", 0L).takeIf { it > 0L },
+            inputTypes = ModelCapability.normalizeInputTypes(entry.arr("inputTypes").strings()),
+            supportsReasoning = if (entry.has("supportsReasoning")) entry.optBoolean("supportsReasoning") else null,
+        )
+        id to capability
+    }.toMap()
+}
+
 /** 支持多协议端点、精细密钥池、网络传输容错、每模型协议路由与余额监控的统一服务商配置。 */
 @Immutable
 data class CustomProvider(
@@ -152,6 +214,7 @@ data class CustomProvider(
     val customProtocolId: String = "",
     val modelEfforts: Map<String, List<String>> = emptyMap(),
     val modelServiceTiers: Map<String, List<String>> = emptyMap(),
+    val modelCapabilities: Map<String, ModelCapability> = emptyMap(),
     val autoDetectProtocol: Boolean = false,
     val requestOptions: ProviderRequestOptions = ProviderRequestOptions(),
     val proxyUrl: String = "",
@@ -171,6 +234,17 @@ data class CustomProvider(
 
     fun hasExplicitServiceTiers(model: String): Boolean =
         modelServiceTiers.containsKey(model) || modelMap[model]?.let { modelServiceTiers.containsKey(it) } == true
+
+    fun hasExplicitCapability(model: String): Boolean =
+        modelCapabilities.containsKey(model) || modelMap[model]?.let { modelCapabilities.containsKey(it) } == true
+
+    /** Explicit edits first, then the alias target, then offline inference from the model id. */
+    fun capabilityFor(model: String): ModelCapability {
+        val target = modelMap[model] ?: model
+        val explicit = modelCapabilities[model] ?: modelCapabilities[target]
+        val inferred = inferModelCapability(target)
+        return explicit?.mergedWith(inferred) ?: inferred
+    }
 
     fun supportsOpenAiServiceTier(): Boolean =
         protocol == ProviderProtocol.OPENAI_RESPONSES ||
@@ -230,6 +304,8 @@ data class CustomProvider(
     ): ModelOption {
         val target = modelMap[model] ?: model
         val native = catalog.selectedModel(model) ?: catalog.selectedModel(target)
+        val explicit = modelCapabilities[model] ?: modelMap[model]?.let { modelCapabilities[it] }
+        val capability = capabilityFor(model)
         val efforts = reasoningEffortsFor(model, native?.reasoningEfforts(), extraCustomEfforts)
         val tiers = serviceTiersFor(model, native?.serviceTiers, extraCustomTiers)
         return (native ?: ModelOption(model, model, name)).copy(
@@ -239,6 +315,12 @@ data class CustomProvider(
             defaultEffort = native?.defaultEffort?.takeIf { it in efforts },
             serviceTiers = tiers,
             defaultServiceTier = native?.defaultServiceTier?.takeIf { def -> tiers.any { it.id == def } },
+            // Explicit edits > fetched catalog > offline inference from the model id.
+            contextWindow = explicit?.contextWindow ?: native?.contextWindow ?: capability.contextWindow,
+            maxOutputTokens = explicit?.maxOutputTokens ?: native?.maxOutputTokens ?: capability.maxOutputTokens,
+            inputTypes = explicit?.inputTypes?.takeIf { it.isNotEmpty() }
+                ?: native?.inputTypes?.takeIf { it.isNotEmpty() }
+                ?: capability.inputTypes,
         )
     }
     /** 实际下发至 provider-gateway 的协议标识（优先插件自定义协议 `plugin:<id>`）。 */
@@ -287,6 +369,7 @@ data class CustomProvider(
         .put("modelMap", JSONObject(modelMap))
         .put("modelEfforts", JSONObject().apply { modelEfforts.forEach { (model, efforts) -> put(model, JSONArray(efforts)) } })
         .put("modelServiceTiers", JSONObject().apply { modelServiceTiers.forEach { (model, tiers) -> put(model, JSONArray(tiers)) } })
+        .put("modelCapabilities", JSONObject().apply { modelCapabilities.forEach { (model, capability) -> put(model, capability.toJson()) } })
         .put("headers", JSONObject(headers))
         .put("queryParams", JSONObject(queryParams))
         .put("chatUrl", chatUrl)
@@ -360,6 +443,11 @@ data class CustomProvider(
                 }.orEmpty(),
                 modelServiceTiers = obj.optJSONObject("modelServiceTiers")?.let { entries ->
                     entries.keys().asSequence().associateWith { key -> entries.arr(key).strings().mapNotNull(::normalizeModelOptionToken).distinct() }
+                }.orEmpty(),
+                modelCapabilities = obj.optJSONObject("modelCapabilities")?.let { entries ->
+                    entries.keys().asSequence().mapNotNull { key ->
+                        ModelCapability.fromJson(entries.optJSONObject(key))?.let { key.trim() to it }
+                    }.toMap()
                 }.orEmpty(),
                 headers = headers,
                 queryParams = queryParams,

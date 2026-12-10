@@ -5,11 +5,34 @@ export function toolInputObject(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
+// ACP tool adapters (OpenCode among them) put transport bookkeeping in a
+// `metadata` wrapper and the real output in content blocks. The wrapper is
+// not model output, so it must never reach the timeline.
+const TOOL_TRANSPORT_KEYS = new Set(["metadata", "status", "truncated", "exit", "exitCode", "exit_code"]);
+
+function meaningfulToolKeys(value) {
+  return Object.keys(value).filter(key => !TOOL_TRANSPORT_KEYS.has(key));
+}
+
 export function toolValueText(value) {
   if (value == null) return "";
-  if (typeof value === "string") return value;
+  if (typeof value === "string") {
+    if (!value.includes('"metadata"')) return value;
+    const parsed = toolInputObject(value);
+    // Only a pure transport envelope is dropped; real JSON content that happens
+    // to carry a metadata field must survive untouched.
+    return parsed && Object.hasOwn(parsed, "metadata") && meaningfulToolKeys(parsed).length === 0
+      ? toolValueText(parsed)
+      : value;
+  }
   if (Array.isArray(value)) return value.map(toolValueText).filter(Boolean).join("\n");
   if (typeof value !== "object") return String(value);
+  const keys = meaningfulToolKeys(value);
+  if (keys.length === 0) return "";
+  if (keys.length !== Object.keys(value).length) {
+    const payload = Object.fromEntries(keys.map(key => [key, value[key]]));
+    return toolValueText(payload);
+  }
   const type = String(value.type || "").toLowerCase();
   if (type === "diff") return "";
   if (type === "image" || type === "audio") return `[${type}]${value.mimeType ? ` ${value.mimeType}` : ""}`;

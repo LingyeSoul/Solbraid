@@ -9,29 +9,54 @@ internal fun toolInputObject(value: Any?): JSONObject? = when (value) {
     else -> null
 }
 
+// ACP tool adapters (OpenCode among them) put transport bookkeeping in a
+// `metadata` wrapper and the real output in content blocks. The wrapper is
+// not model output, so it must never reach the timeline.
+private val TOOL_TRANSPORT_KEYS = setOf("metadata", "status", "truncated", "exit", "exitCode", "exit_code")
+
+private fun meaningfulToolKeys(value: JSONObject): List<String> =
+    value.keys().asSequence().filterNot { it in TOOL_TRANSPORT_KEYS }.toList()
+
 /** Tool results may contain structured errors, embedded resources or both output streams. */
-internal fun toolValueText(value: Any?): String = when (value) {
-    null, JSONObject.NULL -> ""
-    is String -> value
-    is JSONArray -> (0 until value.length()).map { toolValueText(value.opt(it)) }.filter { it.isNotBlank() }.joinToString("\n")
-    is JSONObject -> when (value.optString("type").lowercase()) {
-        "diff" -> ""
-        "image", "inputimage", "image_url" -> "[图片]"
-        "audio" -> "[音频]"
-        "content" -> toolValueText(value.opt("content")?.takeUnless { it == JSONObject.NULL } ?: value.str("text"))
-        "resource" -> toolValueText(value.obj("resource")?.let { it.str("text") ?: it.str("uri") })
-        "text", "inputtext", "output_text" -> value.optString("text")
-        else -> when {
-            (value.has("stdout") || value.has("stderr")) && value.keys().asSequence().all { it in setOf("stdout", "stderr", "exitCode", "exit_code") } -> listOfNotNull(
-                value.str("stdout")?.takeIf { it.isNotBlank() },
-                value.str("stderr")?.takeIf { it.isNotBlank() }?.let { "stderr:\n$it" },
-            ).joinToString("\n")
-            value.length() == 1 && listOf("text", "output", "content", "message").any(value::has) ->
-                toolValueText(value.opt(value.keys().next()))
-            else -> value.toString(2)
+internal fun toolValueText(value: Any?): String {
+    when (value) {
+        null, JSONObject.NULL -> return ""
+        is String -> {
+            if (!value.contains("\"metadata\"")) return value
+            val parsed = runCatching { JSONObject(value) }.getOrNull()
+            // Only a pure transport envelope is dropped; real JSON content that
+            // happens to carry a metadata field must survive untouched.
+            return if (parsed != null && parsed.has("metadata") && meaningfulToolKeys(parsed).isEmpty()) "" else value
         }
+        is JSONArray -> return (0 until value.length()).map { toolValueText(value.opt(it)) }
+            .filter { it.isNotBlank() }.joinToString("\n")
+        is JSONObject -> {
+            val keys = meaningfulToolKeys(value)
+            if (keys.isEmpty()) return ""
+            if (keys.size != value.length()) {
+                val payload = JSONObject().apply { keys.forEach { put(it, value.opt(it)) } }
+                return toolValueText(payload)
+            }
+            return when (value.optString("type").lowercase()) {
+                "diff" -> ""
+                "image", "inputimage", "image_url" -> "[图片]"
+                "audio" -> "[音频]"
+                "content" -> toolValueText(value.opt("content")?.takeUnless { it == JSONObject.NULL } ?: value.str("text"))
+                "resource" -> toolValueText(value.obj("resource")?.let { it.str("text") ?: it.str("uri") })
+                "text", "inputtext", "output_text" -> value.optString("text")
+                else -> when {
+                    (value.has("stdout") || value.has("stderr")) && value.keys().asSequence().all { it in setOf("stdout", "stderr", "exitCode", "exit_code") } -> listOfNotNull(
+                        value.str("stdout")?.takeIf { it.isNotBlank() },
+                        value.str("stderr")?.takeIf { it.isNotBlank() }?.let { "stderr:\n$it" },
+                    ).joinToString("\n")
+                    value.length() == 1 && listOf("text", "output", "content", "message").any(value::has) ->
+                        toolValueText(value.opt(value.keys().next()))
+                    else -> value.toString(2)
+                }
+            }
+        }
+        else -> return value.toString()
     }
-    else -> value.toString()
 }
 
 internal fun toolOutputText(raw: Any?, blocks: JSONArray? = null): String? {

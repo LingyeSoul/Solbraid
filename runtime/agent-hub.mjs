@@ -10,6 +10,13 @@ import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "./plan-progress.mjs";
 import {agyModelOptions} from "./agent-model-options.mjs";
 import {agyFailureMessage, agyToolDetails, toolInputObject, toolOutputText} from "./tool-details.mjs";
+import {
+  unifiedGatewayModelSpecs,
+  openCodeLegacyModelEntry,
+  openCodeNativeModelEntry,
+  piModelEntry,
+  ompModelLines,
+} from "./unified-gateway-models.mjs";
 import {createAgentConfigStore, listAgyGrants, revokeAgyGrant} from "./agent-config.mjs";
 import {
   AcpDriver,
@@ -123,7 +130,7 @@ const EXTRA_BINS = [
 // 给 Antigravity 内置 prompt_cache_keep_alive 留足空闲窗口，避免 10 分钟过早休眠强杀导致服务端缓存冷重建
 const IDLE_HIBERNATE_MS = 30 * 60 * 1000;
 const MAXIMUM_FRAME = 8 * 1024 * 1024 - 1024;
-const SESSION_MUTATIONS = new Set(["sessions/prompt", "sessions/revertBefore", "sessions/delete", "sessions/rename", "sessions/setModel", "sessions/setMode", "sessions/setConfigOption", "sessions/setProvider"]);
+const SESSION_MUTATIONS = new Set(["sessions/prompt", "sessions/revertBefore", "sessions/delete", "sessions/rename", "sessions/setModel", "sessions/setMode", "sessions/setBypass", "sessions/setConfigOption", "sessions/setProvider"]);
 const NPM_PACKAGE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._~^+*-]+)?$/;
 
 // npm uninstall matches a pinned spec against installed versions and silently
@@ -1418,20 +1425,14 @@ function normalizeConfigOptionsForAgent(agentId, providerId, configOptions) {
   };
 }
 
-function gatewayProviderModels(providerInfo) {
-  const seen = new Set();
-  const models = [];
-  const candidates = [...(Array.isArray(providerInfo.models) ? providerInfo.models : []), providerInfo.model];
-  for (const raw of candidates) {
-    if (typeof raw !== "string") continue;
-    const model = raw.trim();
-    if (!model || model.length > 200 || /[\r\n\0]/.test(model) || seen.has(model)) continue;
-    seen.add(model);
-    models.push(model);
-    if (models.length >= 200) break;
-  }
-  if (!models.length) throw new Error(`服务商 ${providerInfo.name || providerInfo.id} 没有可用模型，请先在服务商设置中添加模型`);
-  return models;
+/**
+ * Pi reports its thinking levels as ACP modes. They are an effort knob, not a
+ * session/permission mode, so an agent that declares modes=false keeps its
+ * mode list empty and exposes the levels through thought_level instead.
+ */
+function availableModesForManifest(manifest, modes) {
+  if (manifest?.capabilities?.modes === false) return [];
+  return Array.isArray(modes) ? modes : [];
 }
 
 function unifiedGatewayBaseUrl(providerInfo) {
@@ -1482,7 +1483,7 @@ function yamlScalar(value) {
   return "'" + String(value).replace(/'/g, "''") + "'";
 }
 
-function ompGatewayProviderLines(providerKey, baseUrl, models, indent) {
+function ompGatewayProviderLines(providerKey, baseUrl, specs, indent) {
   const child = indent + "  ";
   const nested = indent + "    ";
   const lines = [
@@ -1496,10 +1497,7 @@ function ompGatewayProviderLines(providerKey, baseUrl, models, indent) {
     `${nested}promptCacheSessionHeader: x-session-affinity`,
     `${child}models:`,
   ];
-  for (const model of models) {
-    lines.push(`${nested}- id: ${yamlScalar(model)}`);
-    lines.push(`${nested}  name: ${yamlScalar(model)}`);
-  }
+  for (const spec of specs) lines.push(...ompModelLines(spec, nested));
   return lines;
 }
 
@@ -1571,18 +1569,19 @@ async function syncUnifiedGatewayConfig(agentId, providerInfo) {
 async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
   const providerKey = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerInfo.id}`;
   const baseUrl = unifiedGatewayBaseUrl(providerInfo);
-  const models = gatewayProviderModels(providerInfo);
+  const specs = unifiedGatewayModelSpecs(providerInfo);
   if (agentId === "opencode2") {
     const file = openCodeConfigFile();
     const current = await readJsonObject(file);
-    const modelEntries = Object.fromEntries(models.map(model => [model, {name: model}]));
+    const legacyModels = Object.fromEntries(specs.map(spec => [spec.id, openCodeLegacyModelEntry(spec)]));
+    const nativeModels = Object.fromEntries(specs.map(spec => [spec.id, openCodeNativeModelEntry(spec)]));
     current.provider = {
       ...(current.provider && typeof current.provider === "object" && !Array.isArray(current.provider) ? current.provider : {}),
       [providerKey]: {
         npm: "@ai-sdk/openai-compatible",
         name: "Solbraid",
         options: {baseURL: baseUrl, apiKey: gatewayConfig.token, setCacheKey: true},
-        models: modelEntries,
+        models: legacyModels,
       },
     };
     current.providers = {
@@ -1592,7 +1591,7 @@ async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
         package: "aisdk:@ai-sdk/openai-compatible",
         settings: {baseURL: baseUrl, apiKey: gatewayConfig.token},
         compatibility: {supportsPromptCacheKey: true},
-        models: modelEntries,
+        models: nativeModels,
       },
     };
     await writeJsonAtomic(file, current);
@@ -1609,7 +1608,7 @@ async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
         api: "openai-completions",
         apiKey: gatewayConfig.token,
         compat: {sendSessionAffinityHeaders: true},
-        models: models.map(model => ({id: model, name: model})),
+        models: specs.map(piModelEntry),
       },
     };
     await writeJsonAtomic(file, current);
@@ -1620,7 +1619,7 @@ async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
     if (error.code === "ENOENT") return "";
     throw error;
   });
-  const next = mergeOmpGatewayProvider(current, providerKey, indent => ompGatewayProviderLines(providerKey, baseUrl, models, indent));
+  const next = mergeOmpGatewayProvider(current, providerKey, indent => ompGatewayProviderLines(providerKey, baseUrl, specs, indent));
   await writeTextAtomic(file, next, 0o600);
 }
 
@@ -1722,6 +1721,26 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     } else {
       effectiveManifest = {...manifest, launch: {...manifest.launch, args: baseArgs}};
     }
+  }
+  // OMP has a real auto-approve launch flag. OpenCode has none for `acp`;
+  // its full access overrides OpenCode 2 permissions through a per-process
+  // config layer, and all ACP permission asks are auto-approved below.
+  if (id === "omp" && launchOpts.bypassPermissions === true) {
+    const args = Array.isArray(effectiveManifest.launch?.args) ? [...effectiveManifest.launch.args] : ["acp"];
+    if (!args.includes("--auto-approve")) args.unshift("--auto-approve");
+    effectiveManifest = {...effectiveManifest, launch: {...effectiveManifest.launch, args}};
+  }
+  if (id === "opencode2" && launchOpts.bypassPermissions === true) {
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+      permissions: [
+        {action: "*", resource: "*", effect: "allow"},
+        {action: "read", resource: "*", effect: "allow"},
+        {action: "edit", resource: "*", effect: "allow"},
+        {action: "shell", resource: "*", effect: "allow"},
+        {action: "webfetch", resource: "*", effect: "allow"},
+        {action: "external_directory", resource: "*", effect: "allow"},
+      ],
+    });
   }
   const proto = useAgyStreamJson ? "agy-stream-json" : (effectiveManifest.protocol || "exec-stream");
   const onEvent = evt => {
@@ -1981,6 +2000,14 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       sessionId,
       onEvent,
       onPermissionRequest: async (agentId, params) => {
+        if (launchOpts.bypassPermissions === true) {
+          const options = Array.isArray(params?.options) ? params.options : [];
+          const allow = options.find(option => option.kind === "allow_always")
+            || options.find(option => option.kind === "allow_once")
+            || options.find(option => /allow|approve|accept|yes/i.test(String(option?.name || "")));
+          if (allow?.optionId) return {outcome: {outcome: "selected", optionId: allow.optionId}};
+          return {outcome: {outcome: "cancelled"}};
+        }
         try {
           return await askClient("agent/requestPermission", {...params, agentId, sessionId});
         } catch {
@@ -2882,14 +2909,17 @@ async function attachAcpSession(driver, record, options = {}) {
   } else if (configModels.length > 0) {
     record.availableModels = configModels;
   }
-  if (Array.isArray(meta?.modes?.availableModes) && meta.modes.availableModes.length > 0) record.availableModes = meta.modes.availableModes;
+  const recordManifest = manifests.get(record.agentId) || null;
+  const normalizedModes = availableModesForManifest(recordManifest, meta?.modes?.availableModes);
+  if (normalizedModes.length > 0) record.availableModes = normalizedModes;
+  else if (recordManifest?.capabilities?.modes === false) record.availableModes = [];
   if (Array.isArray(meta?.configOptions) && meta.configOptions.length > 0) record.configOptions = meta.configOptions;
   // 恢复既有远端会话时仅在远端值与本地记录不一致（或离线修改过设置）时才下发 setModel/setMode/setConfigOption，
   // 避免无谓重放设置变更破坏 Antigravity 服务端 Prompt Cache 与注入多余的 USER_SETTINGS_CHANGE。
   const remoteModelWire = meta?.models?.currentModelId || null;
   const remoteModel = toAppModel(record.agentId, record.providerId, remoteModelWire)
     || (Array.isArray(meta?.configOptions) ? (meta.configOptions.find(opt => opt?.id === "model")?.currentValue || null) : null);
-  const remoteMode = meta?.modes?.currentModeId || null;
+  const remoteMode = normalizedModes.length ? (meta?.modes?.currentModeId || null) : null;
   const remoteThought = Array.isArray(meta?.configOptions)
     ? (meta.configOptions.find(opt => opt?.id === "thought_level")?.currentValue || null)
     : null;
@@ -5011,8 +5041,8 @@ async function dispatchRequest(method, params = {}) {
           const rawCurrentModelWire = created?.models?.currentModelId || null;
           const rawCurrentModel = toAppModel(m.id, params.provider?.id || null, rawCurrentModelWire)
             || (Array.isArray(normalizedConfig.configOptions) ? (normalizedConfig.configOptions.find(opt => opt?.id === "model")?.currentValue || null) : null);
-          if (Array.isArray(created?.modes?.availableModes)) availableModes = created.modes.availableModes;
-          if (created?.modes?.currentModeId) currentMode = created.modes.currentModeId;
+          availableModes = availableModesForManifest(m, created?.modes?.availableModes);
+          if (availableModes.length && created?.modes?.currentModeId) currentMode = created.modes.currentModeId;
           if (Array.isArray(normalizedConfig.configOptions)) configOptions = normalizedConfig.configOptions;
           acpConfigAliases = normalizedConfig.aliases;
           let remoteCurrentEffort = Array.isArray(configOptions)
@@ -5066,12 +5096,10 @@ async function dispatchRequest(method, params = {}) {
             }
             currentModel = isAgyM ? (parsedParamModel?.baseId || params.model) : params.model;
           }
-          if (requestedMode && requestedMode !== "bypass" && requestedMode !== currentMode) {
+          if (requestedMode && requestedMode !== "bypass" && requestedMode !== currentMode && availableModes.some(mode => mode?.id === requestedMode)) {
             const modeOk = await drv.setMode(remoteSessionId, requestedMode).then(() => true, () => false);
             if (modeOk) configOptions = updateConfigOptionValues(configOptions, {mode: requestedMode});
             currentMode = requestedMode;
-          } else if (requestedMode === "bypass") {
-            currentMode = "bypass";
           }
           const syncedEffort = Array.isArray(configOptions)
             ? (thoughtConfigOption(configOptions)?.currentValue || remoteCurrentEffort)
@@ -5118,6 +5146,7 @@ async function dispatchRequest(method, params = {}) {
           defaultModel,
           mode: currentMode,
           effort: explicitEffort || (typeof params.effort === "string" ? params.effort : null),
+          bypassPermissions: launchOpts.bypassPermissions === true,
           launchOpts,
           availableModels,
           availableModes,
@@ -6526,9 +6555,12 @@ async function dispatchRequest(method, params = {}) {
       const forkedAvailableModels = Array.isArray(nativeForkMeta?.models?.availableModels) && nativeForkMeta.models.availableModels.length > 0
         ? (isAgyFork ? groupAgyModelsList(nativeForkMeta.models.availableModels) : nativeForkMeta.models.availableModels)
         : source.availableModels;
-      const forkedAvailableModes = Array.isArray(nativeForkMeta?.modes?.availableModes) && nativeForkMeta.modes.availableModes.length > 0
-        ? nativeForkMeta.modes.availableModes
-        : source.availableModes;
+      const forkedAvailableModes = availableModesForManifest(
+        manifests.get(agentId) || null,
+        Array.isArray(nativeForkMeta?.modes?.availableModes) && nativeForkMeta.modes.availableModes.length > 0
+          ? nativeForkMeta.modes.availableModes
+          : source.availableModes,
+      );
       const forkedConfigOptions = Array.isArray(nativeForkMeta?.configOptions) && nativeForkMeta.configOptions.length > 0
         ? nativeForkMeta.configOptions
         : source.configOptions;
@@ -6773,11 +6805,20 @@ async function dispatchRequest(method, params = {}) {
       const nextMode = params.mode || null;
       const wantBypass = nextMode === "bypass";
       const wasBypass = Boolean(record.launchOpts?.bypassPermissions);
+      // Agents that report no session modes (Pi reports thinking levels instead)
+      // must never receive a session/set_mode for one of those levels.
+      // Antigravity owns its own permission-mode list; leave it untouched.
+      const modeAdvertised = isAgyEngine(m) || (
+        manifests.get(m.id)?.capabilities?.modes !== false
+        && (!Array.isArray(record.availableModes) || record.availableModes.some(mode => mode?.id === nextMode))
+      );
+      if (!wantBypass && nextMode && !modeAdvertised) throw new Error(`此 Agent 不支持会话模式：${nextMode}`);
       let appliedLive = false;
-      if (m.protocol === "acp" && isAgyEngine(m) && wantBypass !== wasBypass) {
+      if (m.protocol === "acp" && wantBypass !== wasBypass) {
         record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: wantBypass};
+        record.bypassPermissions = wantBypass;
         stopSessionDriver(`${m.id}:${record.id}`);
-      } else if (m.protocol === "acp" && record.remoteSessionId && nextMode && !wantBypass) {
+      } else if (m.protocol === "acp" && record.remoteSessionId && nextMode && !wantBypass && modeAdvertised) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setMode === "function") {
           try {
@@ -6792,7 +6833,7 @@ async function dispatchRequest(method, params = {}) {
           }
         }
       }
-      record.mode = nextMode;
+      record.mode = wantBypass ? previousMode : nextMode;
       if (nextMode && !wantBypass && Array.isArray(record.configOptions) && record.configOptions.length) {
         record.configOptions = updateConfigOptionValues(record.configOptions, {mode: nextMode});
       }
@@ -6804,6 +6845,21 @@ async function dispatchRequest(method, params = {}) {
       }
       try { await saveSession(record); } catch (error) { record.mode = previousMode; record.configOptions = previousConfigOptions; stopSessionDriver(`${m.id}:${record.id}`); throw error; }
       return {ok: true};
+    }
+
+    case "sessions/setBypass": {
+      const m = requireManifest(params.agentId, "切换执行权限");
+      const record = await loadStoredSession(m.id, params.sessionId);
+      if (!record) throw new Error("会话不存在");
+      // The driver restarts to apply launch flags; never abort a working turn.
+      if (activeTurns.has(`${m.id}:${record.id}`)) throw new Error("会话正在执行，请等待本轮结束后再切换执行权限");
+      const enabled = params.enabled === true;
+      const previous = Boolean(record.launchOpts?.bypassPermissions ?? record.bypassPermissions);
+      record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: enabled};
+      record.bypassPermissions = enabled;
+      if (m.protocol === "acp" && enabled !== previous) stopSessionDriver(`${m.id}:${record.id}`);
+      await saveSession(record);
+      return {ok: true, bypassPermissions: enabled};
     }
 
     case "sessions/setConfigOption": {

@@ -40,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -63,16 +64,20 @@ import android.content.ClipboardManager
 import android.content.Context
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.CustomProvider
+import com.galiais.agent.engine.ModelCapability
 import com.galiais.agent.engine.ModelCapabilityCategory
 import com.galiais.agent.engine.PROVIDER_HEADER_TEMPLATES
+import com.galiais.agent.engine.REASONING_EFFORT_VALUES
 import com.galiais.agent.engine.ParsedProviderDraft
 import com.galiais.agent.engine.ProviderAuthMode
 import com.galiais.agent.engine.ProviderBalanceConfig
 import com.galiais.agent.engine.ProviderBalanceSnapshot
 import com.galiais.agent.engine.ProviderKeyMeta
 import com.galiais.agent.engine.ProviderProtocol
+import com.galiais.agent.engine.inferModelCapability
 import com.galiais.agent.engine.inferModelCatalogMetadata
 import com.galiais.agent.engine.isNonChatNoiseModel
+import com.galiais.agent.engine.parseModelCatalogCapabilities
 import com.galiais.agent.engine.normalizedEndpoints
 import com.galiais.agent.engine.parsePastedProvider
 import com.galiais.agent.engine.rewriteEndpointOrigin
@@ -264,6 +269,13 @@ fun ProviderEditorDialog(
             addAll(initial?.models.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }.distinct())
         }
     }
+    val modelEfforts = remember(initial) {
+        mutableStateMapOf<String, List<String>>().apply { putAll(initial?.modelEfforts.orEmpty()) }
+    }
+    val modelCapabilities = remember(initial) {
+        mutableStateMapOf<String, ModelCapability>().apply { putAll(initial?.modelCapabilities.orEmpty()) }
+    }
+    var capabilityModel by remember(initial) { mutableStateOf(initial?.models?.firstOrNull().orEmpty()) }
     var newModel by remember { mutableStateOf("") }
     var modelInputError by remember { mutableStateOf<String?>(null) }
     var modelMapText by remember(initial) { mutableStateOf(initial?.modelMap?.let { formatPairs(it, " -> ") } ?: "") }
@@ -429,7 +441,9 @@ fun ProviderEditorDialog(
             authMode = authMode,
             models = models.distinct(),
             modelMap = parseModelMap(modelMapText),
-            modelEfforts = initial?.modelEfforts.orEmpty(),
+            modelEfforts = modelEfforts.filterKeys { it in models }.toMap(),
+            modelServiceTiers = initial?.modelServiceTiers.orEmpty(),
+            modelCapabilities = modelCapabilities.filterKeys { it in models }.filterValues { !it.isEmpty }.toMap(),
             headers = parsePairs(headersText, ':'),
             queryParams = parsePairs(queryText, '='),
             hasApiKey = (initial?.hasApiKey == true && !clearKey) || apiKey.isNotBlank() || backupKeys.isNotEmpty(),
@@ -984,6 +998,10 @@ fun ProviderEditorDialog(
                                             }
                                         }
                                     }
+                                    val fetchedCaps = parseModelCatalogCapabilities(res.optJSONArray("catalog"))
+                                    fetchedCaps.forEach { (id, capability) ->
+                                        if (id in list) modelCapabilities.putIfAbsent(id, capability)
+                                    }
                                     if (list.isEmpty()) {
                                         statusText = "连接正常（${ms}ms），未返回模型列表，可手动添加"
                                         statusError = false
@@ -1142,7 +1160,150 @@ fun ProviderEditorDialog(
                     }
                 }
 
-                // 卡片 3：默认绑定 Agent
+                // 卡片 3：模型能力
+                CrispCard(padding = PaddingValues(13.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("模型能力", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = G.ink)
+                        Text(
+                            "上下文窗口、输出上限、输入类型和推理强度会写入 OpenCode / Pi / OMP 的原生配置；留空则按模型名自动识别。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = G.inkMuted,
+                        )
+                        if (models.isEmpty()) {
+                            Text("请先添加或拉取模型。", style = MaterialTheme.typography.bodySmall, color = G.inkSubtle)
+                        } else {
+                            LaunchedEffect(models.toList()) {
+                                if (capabilityModel !in models) capabilityModel = models.first()
+                            }
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(models.distinct(), key = { it }) { model ->
+                                    SelectableChip(
+                                        text = model,
+                                        selected = model == capabilityModel,
+                                        onClick = { capabilityModel = model },
+                                    )
+                                }
+                            }
+                            val inferred = remember(capabilityModel) { inferModelCapability(capabilityModel) }
+                            val explicit = modelCapabilities[capabilityModel]
+                            val shown = explicit ?: inferred
+                            var contextText by remember(capabilityModel, explicit?.contextWindow) {
+                                mutableStateOf(shown.contextWindow?.toString().orEmpty())
+                            }
+                            var maxOutputText by remember(capabilityModel, explicit?.maxOutputTokens) {
+                                mutableStateOf(shown.maxOutputTokens?.toString().orEmpty())
+                            }
+                            var inputTypes by remember(capabilityModel, explicit?.inputTypes) {
+                                mutableStateOf(shown.inputTypes)
+                            }
+                            var reasoningFlag by remember(capabilityModel, explicit?.supportsReasoning) {
+                                mutableStateOf(shown.supportsReasoning)
+                            }
+                            fun commitCapability(
+                                context: String,
+                                output: String,
+                                inputs: List<String>,
+                                reasoning: Boolean?,
+                            ) {
+                                modelCapabilities[capabilityModel] = ModelCapability(
+                                    contextWindow = context.toLongOrNull()?.takeIf { it > 0 },
+                                    maxOutputTokens = output.toLongOrNull()?.takeIf { it > 0 },
+                                    inputTypes = ModelCapability.normalizeInputTypes(inputs),
+                                    supportsReasoning = reasoning,
+                                )
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GaliaisTextField(
+                                    value = contextText,
+                                    onValueChange = { raw ->
+                                        contextText = raw.filter(Char::isDigit).take(10)
+                                        commitCapability(contextText, maxOutputText, inputTypes, reasoningFlag)
+                                    },
+                                    label = { Text("上下文窗口 tokens") },
+                                    placeholder = { Text("自动") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                GaliaisTextField(
+                                    value = maxOutputText,
+                                    onValueChange = { raw ->
+                                        maxOutputText = raw.filter(Char::isDigit).take(10)
+                                        commitCapability(contextText, maxOutputText, inputTypes, reasoningFlag)
+                                    },
+                                    label = { Text("最大输出 tokens") },
+                                    placeholder = { Text("自动") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Text("输入类型", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                ModelCapability.INPUT_TYPES.forEach { kind ->
+                                    val active = kind in inputTypes
+                                    SelectableChip(
+                                        text = kind,
+                                        selected = active,
+                                        onClick = {
+                                            inputTypes = ModelCapability.normalizeInputTypes(
+                                                if (active) inputTypes - kind else inputTypes + kind,
+                                            )
+                                            commitCapability(contextText, maxOutputText, inputTypes, reasoningFlag)
+                                        },
+                                    )
+                                }
+                            }
+                            AgentOptionChips(
+                                title = "推理支持",
+                                options = listOf(null to "自动", "true" to "支持", "false" to "不支持"),
+                                selected = reasoningFlag?.toString(),
+                                onSelect = { value ->
+                                    reasoningFlag = value?.toBooleanStrictOrNull()
+                                    commitCapability(contextText, maxOutputText, inputTypes, reasoningFlag)
+                                },
+                            )
+                            Text("可选推理强度", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                            val effortPool = remember(currentSettings.customReasoningEfforts) {
+                                (REASONING_EFFORT_VALUES + currentSettings.customReasoningEfforts).distinct()
+                            }
+                            val selectedEfforts = modelEfforts[capabilityModel].orEmpty()
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                effortPool.forEach { effort ->
+                                    val active = effort in selectedEfforts
+                                    SelectableChip(
+                                        text = effort,
+                                        selected = active,
+                                        onClick = {
+                                            modelEfforts[capabilityModel] = if (active) {
+                                                selectedEfforts - effort
+                                            } else {
+                                                selectedEfforts + effort
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SecondaryPillButton("按模型名识别", onClick = {
+                                    val next = inferModelCapability(capabilityModel)
+                                    modelCapabilities[capabilityModel] = next
+                                    modelEfforts.remove(capabilityModel)
+                                })
+                                SecondaryPillButton("恢复自动", onClick = {
+                                    modelCapabilities.remove(capabilityModel)
+                                    modelEfforts.remove(capabilityModel)
+                                })
+                            }
+                        }
+                    }
+                }
+
+                // 卡片 4：默认绑定 Agent
                 CrispCard(padding = PaddingValues(13.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("设为默认服务商", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = G.ink)

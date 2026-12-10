@@ -510,8 +510,8 @@ object BuiltInAgents {
         ),
         providerBridge = UNIFIED_GATEWAY,
         capabilities = AgentCapabilities(
-            streaming = true, approval = false, reasoning = true, plan = false, diff = true,
-            images = true, modes = true, models = true, effort = true, steer = false,
+            streaming = true, approval = true, reasoning = true, plan = false, diff = true,
+            images = true, modes = false, models = true, effort = true, steer = false,
             revert = true, fork = false, archive = false, slashCommands = true,
             mcp = false, skills = false, delegation = true, customProvider = true,
         ),

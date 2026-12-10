@@ -1,0 +1,48 @@
+package com.galiais.agent
+
+import com.galiais.agent.engine.toolOutputText
+import com.galiais.agent.engine.toolValueText
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class ToolDetailsMetadataTest {
+    private fun text(value: String): JSONObject = JSONObject().put("type", "content")
+        .put("content", JSONObject().put("type", "text").put("text", value))
+
+    private fun blocks(vararg values: String): JSONArray = JSONArray().apply { values.forEach { put(text(it)) } }
+
+    @Test fun openCodeTransportMetadataNeverReachesTheTimeline() {
+        val metadata = JSONObject().put("metadata", JSONObject()
+            .put("status", "completed").put("truncated", false).put("exit", 0))
+        assertEquals("", toolValueText(metadata))
+        assertEquals("TOOL_STDOUT_OK\n", toolOutputText(metadata, blocks("TOOL_STDOUT_OK\n")))
+        assertEquals("Found 2 matches", toolOutputText(
+            JSONObject().put("metadata", JSONObject().put("matches", 2).put("truncated", false)),
+            blocks("Found 2 matches"),
+        ))
+    }
+
+    @Test fun metadataWrapperKeepsUsefulOutputFields() {
+        val wrapper = JSONObject().put("metadata", JSONObject().put("status", "completed"))
+            .put("output", "real output")
+        assertEquals("real output", toolValueText(wrapper))
+
+        val streams = JSONObject().put("metadata", JSONObject().put("status", "completed"))
+            .put("stdout", "OUT").put("stderr", "ERR").put("exitCode", 0)
+        assertEquals("OUT\nstderr:\nERR", toolValueText(streams))
+    }
+
+    @Test fun stringifiedMetadataWrapperIsAlsoStripped() {
+        val raw = """{"metadata":{"status":"completed","truncated":false}}"""
+        assertEquals("", toolValueText(raw))
+        assertEquals("TOOL_STDOUT_OK\n", toolOutputText(raw, blocks("TOOL_STDOUT_OK\n")))
+    }
+
+    @Test fun realJsonContentWithMetadataFieldSurvives() {
+        val raw = """{"metadata":{"owner":"app"},"value":42}"""
+        assertEquals(raw, toolValueText(raw))
+        assertEquals(raw, toolOutputText(raw))
+    }
+}

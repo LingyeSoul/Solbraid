@@ -197,6 +197,9 @@ class AgentHubController(val repo: ConversationRepository) {
     private val activeAptProcess = java.util.concurrent.atomic.AtomicReference<Process?>(null)
     private val activeAptPgid = java.util.concurrent.atomic.AtomicLong(0L)
 
+    private fun contextWindowFor(providerId: String?, model: String?): Long? =
+        settings.state.value.provider(providerId)?.capabilityFor(model.orEmpty())?.contextWindow
+
     private fun killAptProcessGroup(pgid: Long, proc: Process?) {
         if (pgid > 1L) {
             runCatching {
@@ -666,12 +669,33 @@ class AgentHubController(val repo: ConversationRepository) {
         val pid = providerId ?: return null
         val p = settings.state.value.provider(pid) ?: error("${EngineKind.of(agentId).label} 会话使用的服务商已删除，请重新选择")
         require(p.enabled) { "所选服务商已停用" }
+        // The selected model can be a manual entry that is no longer in the list.
+        val modelIds = (p.models + listOfNotNull(model?.takeIf { it.isNotBlank() })).distinct()
+        val capabilities = JSONObject().apply {
+            modelIds.forEach { m -> put(m, p.capabilityFor(m).toJson()) }
+        }
+        val efforts = JSONObject().apply {
+            modelIds.forEach { m ->
+                val target = p.modelMap[m] ?: m
+                val explicit = p.modelEfforts[m] ?: p.modelEfforts[target]
+                val resolved = when {
+                    p.modelEfforts.containsKey(m) || p.modelEfforts.containsKey(target) -> explicit.orEmpty()
+                    p.capabilityFor(m).supportsReasoning == true ->
+                        p.reasoningEffortsFor(m, extraCustomEfforts = settings.state.value.customReasoningEfforts)
+                    else -> emptyList()
+                }
+                if (resolved.isNotEmpty()) put(m, JSONArray(resolved))
+            }
+        }
         return jsonOf(
             "id" to p.id,
             "name" to p.name,
             "protocol" to p.protocol.id,
             "model" to (model ?: p.models.firstOrNull()),
             "models" to JSONArray(p.models),
+            "modelMap" to JSONObject(p.modelMap),
+            "modelEfforts" to efforts,
+            "modelCapabilities" to capabilities,
         )
     }
 
@@ -1790,7 +1814,8 @@ class AgentHubController(val repo: ConversationRepository) {
                         if (ctxUsed != null || totalTok > 0L || inTok > 0L || outTok > 0L) {
                             repo.update(key) { st ->
                                 val prev = st.tokenUsage
-                                val resolvedWindow = ctxSize ?: prev?.contextWindow ?: inferModelContextWindow(st.model)
+                                val resolvedWindow = ctxSize ?: prev?.contextWindow
+                                    ?: contextWindowFor(st.providerId, st.model) ?: inferModelContextWindow(st.model)
                                 // 优先保持 usage_update / contextUsage 上报的真实上下文窗口占用，绝不用本轮累计账单 totalTok 覆盖！
                                 val currentContext = ctxUsed ?: prev?.totalTokens ?: totalTok
                                 val nextSessionTotal = (prev?.sessionTotalTokens ?: 0L) + totalTok.coerceAtLeast(0L)
@@ -1824,7 +1849,8 @@ class AgentHubController(val repo: ConversationRepository) {
                                         cacheWriteTokens = prev?.cacheWriteTokens ?: 0L,
                                         outputTokens = prev?.outputTokens ?: 0L,
                                         reasoningTokens = prev?.reasoningTokens ?: 0L,
-                                        contextWindow = ctxSize ?: prev?.contextWindow ?: inferModelContextWindow(st.model),
+                                        contextWindow = ctxSize ?: prev?.contextWindow
+                                            ?: contextWindowFor(st.providerId, st.model) ?: inferModelContextWindow(st.model),
                                         sessionTotalTokens = prev?.sessionTotalTokens,
                                     ),
                                 )
@@ -2238,7 +2264,8 @@ class AgentHubController(val repo: ConversationRepository) {
                                 cacheWriteTokens = prev?.cacheWriteTokens ?: 0L,
                                 outputTokens = prev?.outputTokens ?: 0L,
                                 reasoningTokens = prev?.reasoningTokens ?: 0L,
-                                contextWindow = size ?: prev?.contextWindow ?: inferModelContextWindow(state.model),
+                                contextWindow = size ?: prev?.contextWindow
+                                    ?: contextWindowFor(state.providerId, state.model) ?: inferModelContextWindow(state.model),
                                 sessionTotalTokens = prev?.sessionTotalTokens,
                             ),
                         )
@@ -2515,6 +2542,8 @@ class AgentHubController(val repo: ConversationRepository) {
                 model = session.str("model") ?: current?.model,
                 effort = session.str("effort") ?: current?.effort,
                 permissionMode = session.str("mode") ?: current?.permissionMode ?: "default",
+                bypassPermissions = session.optBoolean("bypassPermissions",
+                    session.optJSONObject("launchOpts")?.optBoolean("bypassPermissions") == true || current?.bypassPermissions == true),
                 additionalDirectories = session.arr("additionalDirectories").strings(),
             )
         }
@@ -2767,6 +2796,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             ?: telem?.optLong("contextUsed", 0L)?.takeIf { it > 0L }
         val restoredContextWindow = session.optLong("lastContextWindow", 0L).takeIf { it > 0L }
             ?: telem?.optLong("contextWindow", 0L)?.takeIf { it > 0L }
+        val capabilityWindow = contextWindowFor(providerId, model)
         val restoredUsage = if (restoredContextUsed != null && restoredContextUsed > 0L) {
             TokenUsage(
                 totalTokens = restoredContextUsed,
@@ -2794,9 +2824,14 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 model = model,
                 effort = if (providerId != null) session.str("effort") else resolvedEffort,
                 permissionMode = mode,
+                bypassPermissions = session.optBoolean("bypassPermissions",
+                    session.optJSONObject("launchOpts")?.optBoolean("bypassPermissions") == true || state.bypassPermissions),
                 remoteSessionId = session.str("remoteSessionId"),
                 additionalDirectories = session.arr("additionalDirectories").strings().ifEmpty { state.additionalDirectories },
-                tokenUsage = if (before?.tokenUsage !== state.tokenUsage && state.tokenUsage != null) state.tokenUsage else restoredUsage ?: state.tokenUsage,
+                tokenUsage = if (before?.tokenUsage !== state.tokenUsage && state.tokenUsage != null) state.tokenUsage
+                    else (restoredUsage ?: state.tokenUsage)?.let { usage ->
+                        if (usage.contextWindow == null && capabilityWindow != null) usage.copy(contextWindow = capabilityWindow) else usage
+                    } ?: capabilityWindow?.let { TokenUsage(totalTokens = 0, inputTokens = 0, contextWindow = it) },
             )
         }
     }
@@ -2955,6 +2990,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             else effort in provider.reasoningEffortsFor(resolvedModel.orEmpty(), extraCustomEfforts = st.customReasoningEfforts)
         }
         require(options.effort == null || defaultEffort == options.effort) { "当前模型不支持所选推理强度" }
+        val requestedBypass = options.bypassPermissions || (isAgy && defaultMode == "bypass")
         val res = runtime.hubRequest("sessions/create", jsonOf(
             "agentId" to kind.id,
             "cwd" to normCwd,
@@ -2962,7 +2998,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             "mode" to defaultMode,
             "effort" to defaultEffort,
             "sandbox" to (isAgy && st.antigravitySandbox),
-            "bypassPermissions" to (isAgy && defaultMode == "bypass"),
+            "bypassPermissions" to requestedBypass,
             "agentName" to if (isAgy) st.antigravityAgent else null,
             "transport" to if (isAgy) st.antigravityTransport else "acp",
             "allowDelegation" to options.allowDelegation,
@@ -2974,6 +3010,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val key = ConversationKey(kind, id)
         hub.updateSessionMetadata(key, session)
         val initialEffort = session.str("effort") ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue ?: defaultEffort
+        val initialWindow = st.provider(resolvedProviderId)?.capabilityFor(resolvedModel.orEmpty())?.contextWindow
         repo.update(key) {
             ConversationState(
                 summary = ConversationSummary(key, session.str("title") ?: "新会话", "", normCwd, System.currentTimeMillis(), parent = options.parent, parentKind = options.parentKind),
@@ -2982,8 +3019,10 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 model = session.str("model") ?: resolvedModel,
                 effort = initialEffort,
                 permissionMode = session.str("mode") ?: defaultMode ?: "default",
+                bypassPermissions = session.optBoolean("bypassPermissions", requestedBypass),
                 remoteSessionId = session.str("remoteSessionId"),
                 additionalDirectories = session.arr("additionalDirectories").strings(),
+                tokenUsage = initialWindow?.let { TokenUsage(totalTokens = 0, inputTokens = 0, contextWindow = it) },
             )
         }
         return key
@@ -3204,7 +3243,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val result = runtime.hubRequest("sessions/setProvider", jsonOf("agentId" to kind.id, "sessionId" to key.id,
             "providerId" to (providerId ?: JSONObject.NULL), "model" to (resolvedModel ?: JSONObject.NULL)))
         hub.clearSessionModelCache(key)
-        val nextWin = inferModelContextWindow(resolvedModel)
+        val nextWin = contextWindowFor(providerId, resolvedModel) ?: inferModelContextWindow(resolvedModel)
         repo.update(key) { st ->
             st.copy(
                 providerId = providerId,
@@ -3216,10 +3255,13 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         return key
     }
 
+    private fun contextWindowFor(providerId: String?, model: String?): Long? =
+        settings.state.value.provider(providerId)?.capabilityFor(model.orEmpty())?.contextWindow
+
     override suspend fun setModel(key: ConversationKey, model: String?) {
         val result = runtime.hubRequest("sessions/setModel", jsonOf("agentId" to kind.id, "sessionId" to key.id, "model" to model))
         val effectiveModel = if (result.has("model")) result.str("model") else model
-        val nextWin = inferModelContextWindow(effectiveModel)
+        val nextWin = contextWindowFor(repo.state(key)?.providerId, effectiveModel) ?: inferModelContextWindow(effectiveModel)
         repo.update(key) { st ->
             st.copy(
                 model = effectiveModel,
@@ -3279,6 +3321,11 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
     suspend fun setMode(key: ConversationKey, mode: String) {
         runtime.hubRequest("sessions/setMode", jsonOf("agentId" to kind.id, "sessionId" to key.id, "mode" to mode))
         repo.update(key) { it.copy(permissionMode = mode) }
+    }
+
+    override suspend fun setBypassPermissions(key: ConversationKey, enabled: Boolean) {
+        runtime.hubRequest("sessions/setBypass", jsonOf("agentId" to kind.id, "sessionId" to key.id, "enabled" to enabled))
+        repo.update(key) { it.copy(bypassPermissions = enabled) }
     }
 
     override fun onEvent(event: EngineEvent) { /* 外部 Agent 事件由 AgentHubController 经 runtime.hubEvents 统一分发 */ }

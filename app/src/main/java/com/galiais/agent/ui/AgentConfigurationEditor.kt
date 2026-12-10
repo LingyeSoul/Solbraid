@@ -35,6 +35,25 @@ fun ProviderModelEffortsCard(app: GaliaisApplication, agentId: String) {
     var selectedTiers by remember(provider.id, model) {
         mutableStateOf(provider.serviceTiersFor(model, extraCustomTiers = settings.customServiceTiers).map { it.id })
     }
+    val initialCapability = remember(provider.id, model) { provider.capabilityFor(model) }
+    var contextDraft by remember(provider.id, model, initialCapability.contextWindow) {
+        mutableStateOf(initialCapability.contextWindow?.toString().orEmpty())
+    }
+    var maxOutputDraft by remember(provider.id, model, initialCapability.maxOutputTokens) {
+        mutableStateOf(initialCapability.maxOutputTokens?.toString().orEmpty())
+    }
+    var inputTypes by remember(provider.id, model, initialCapability.inputTypes) {
+        mutableStateOf(initialCapability.inputTypes)
+    }
+    var supportsReasoning by remember(provider.id, model, initialCapability.supportsReasoning) {
+        mutableStateOf(initialCapability.supportsReasoning)
+    }
+    fun currentCapability(): ModelCapability = ModelCapability(
+        contextWindow = contextDraft.toLongOrNull()?.takeIf { it > 0 },
+        maxOutputTokens = maxOutputDraft.toLongOrNull()?.takeIf { it > 0 },
+        inputTypes = ModelCapability.normalizeInputTypes(inputTypes),
+        supportsReasoning = supportsReasoning,
+    )
     var edited by remember(provider.id, model) { mutableStateOf(false) }
     var showCustomEffortDialog by remember { mutableStateOf(false) }
     var showCustomTierDialog by remember { mutableStateOf(false) }
@@ -82,6 +101,60 @@ fun ProviderModelEffortsCard(app: GaliaisApplication, agentId: String) {
                     })
                 }
             }
+            Hairline()
+            Text("上下文与输入", style = MaterialTheme.typography.labelMedium, color = G.inkMuted, fontWeight = FontWeight.SemiBold)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GaliaisTextField(
+                    value = contextDraft,
+                    onValueChange = {
+                        contextDraft = it.filter(Char::isDigit).take(10)
+                        edited = true
+                    },
+                    label = { Text("上下文窗口 tokens") },
+                    placeholder = { Text("自动") },
+                    singleLine = true,
+                    shape = D.fieldShape,
+                    colors = galiaisTextFieldColors(),
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                    modifier = Modifier.weight(1f),
+                )
+                GaliaisTextField(
+                    value = maxOutputDraft,
+                    onValueChange = {
+                        maxOutputDraft = it.filter(Char::isDigit).take(10)
+                        edited = true
+                    },
+                    label = { Text("最大输出 tokens") },
+                    placeholder = { Text("自动") },
+                    singleLine = true,
+                    shape = D.fieldShape,
+                    colors = galiaisTextFieldColors(),
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ModelCapability.INPUT_TYPES.forEach { kind ->
+                    val active = kind in inputTypes
+                    SelectableChip(
+                        text = kind,
+                        selected = active,
+                        onClick = {
+                            inputTypes = ModelCapability.normalizeInputTypes(if (active) inputTypes - kind else inputTypes + kind)
+                            edited = true
+                        },
+                    )
+                }
+            }
+            AgentOptionChips(
+                title = "推理支持",
+                options = listOf(null to "自动", "true" to "支持", "false" to "不支持"),
+                selected = supportsReasoning?.toString(),
+                onSelect = {
+                    supportsReasoning = it?.toBooleanStrictOrNull()
+                    edited = true
+                },
+            )
             if (kind.isCodexFamily) {
                 Hairline()
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -99,14 +172,13 @@ fun ProviderModelEffortsCard(app: GaliaisApplication, agentId: String) {
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SecondaryPillButton("保存模型能力", onClick = {
-                    val updated = if (kind.isCodexFamily) {
-                        provider.copy(
-                            modelEfforts = provider.modelEfforts + (model to selectedEfforts),
-                            modelServiceTiers = provider.modelServiceTiers + (model to selectedTiers),
-                        )
-                    } else {
-                        provider.copy(modelEfforts = provider.modelEfforts + (model to selectedEfforts))
-                    }
+                    val capability = currentCapability()
+                    val updated = provider.copy(
+                        modelEfforts = provider.modelEfforts + (model to selectedEfforts),
+                        modelServiceTiers = if (kind.isCodexFamily) provider.modelServiceTiers + (model to selectedTiers) else provider.modelServiceTiers,
+                        modelCapabilities = if (capability.isEmpty) provider.modelCapabilities - model
+                            else provider.modelCapabilities + (model to capability),
+                    )
                     runCatching { app.settings.saveProvider(updated) }
                         .onSuccess {
                             edited = false
@@ -118,6 +190,7 @@ fun ProviderModelEffortsCard(app: GaliaisApplication, agentId: String) {
                     val updated = provider.copy(
                         modelEfforts = provider.modelEfforts - model,
                         modelServiceTiers = provider.modelServiceTiers - model,
+                        modelCapabilities = provider.modelCapabilities - model,
                     )
                     runCatching { app.settings.saveProvider(updated) }
                         .onSuccess {

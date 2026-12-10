@@ -60,6 +60,17 @@ export async function testToolDetails() {
   });
   assert.equal(toolOutputText(null, [{type: "content", content: {type: "resource", resource: {uri: "file:///sample", text: "EMBEDDED_CONTENT"}}}]), "EMBEDDED_CONTENT");
   assert.equal(toolOutputText("same", [{type: "text", text: "same"}]), "same");
+  // OpenCode ACP sends only transport bookkeeping in rawOutput; the real
+  // output is in content blocks and must be the only text shown.
+  const openCodeContent = [{type: "content", content: {type: "text", text: "TOOL_STDOUT_OK\n"}}];
+  assert.equal(toolOutputText({metadata: {status: "completed", truncated: false, exit: 0}}, openCodeContent), "TOOL_STDOUT_OK\n");
+  assert.equal(toolOutputText({metadata: {matches: 2, truncated: false}}, [{type: "content", content: {type: "text", text: "Found 2 matches"}}]), "Found 2 matches");
+  assert.equal(toolOutputText({metadata: {truncated: true}}, [{type: "content", content: {type: "text", text: "Read file"}}]), "Read file");
+  assert.equal(toolOutputText('{"metadata":{"status":"completed"}}', openCodeContent), "TOOL_STDOUT_OK\n");
+  // A command that prints real JSON with a metadata field is content, not transport.
+  assert.equal(toolOutputText('{"metadata":{"owner":"app"},"value":42}'), '{"metadata":{"owner":"app"},"value":42}');
+  assert.equal(toolOutputText({metadata: {status: "completed"}, output: "real output"}), "real output");
+  assert.equal(toolOutputText({metadata: {status: "completed"}, stdout: "OUT", stderr: "ERR", exitCode: 0}), "OUT\nstderr:\nERR");
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

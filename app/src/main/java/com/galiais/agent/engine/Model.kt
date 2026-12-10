@@ -1065,8 +1065,10 @@ data class ConversationState(
     val collaborationMode: String? = null,
     val fastMode: Boolean? = null,
     val webSearch: String? = null,
-    /** Claude Code 权限模式（default / acceptEdits / plan / auto / bypassPermissions）。 */
+    /** Claude Code 权限模式（default / acceptEdits / plan / auto / bypassPermissions）；ACP Agent 的会话模式。 */
     val permissionMode: String = "default",
+    /** 外部 ACP Agent 的完全访问开关：跳过工具审批，不改变其 build/plan 会话模式。 */
+    val bypassPermissions: Boolean = false,
     val turnStartedAt: Long? = null,
     /** 按用户消息 id 或 turnId 记录每轮真实耗时（毫秒），驱动 `用时 X分Y秒 >`。 */
     val turnDurations: Map<String, Long> = emptyMap(),
@@ -1131,7 +1133,11 @@ data class ModelOption(
     val supportsFastMode: Boolean = false,
     val supportsAutoMode: Boolean = false,
     val contextWindow: Long? = null,
-)
+    val maxOutputTokens: Long? = null,
+    val inputTypes: List<String> = emptyList(),
+) {
+    fun supportsInput(type: String): Boolean = inputTypes.isEmpty() || type.trim().lowercase() in inputTypes
+}
 
 @Immutable
 data class ServiceTierOption(val id: String, val name: String, val description: String = "")
@@ -1199,7 +1205,7 @@ fun ModelOption.reasoningEfforts(): List<String> = efforts.filterNot {
 @Immutable
 internal data class ConversationOptions(
     val model: String?, val effort: String?, val approvalPolicy: String?, val approvalsReviewer: String?,
-    val reasoningSummary: String?, val permissionMode: String, val serviceTier: String?,
+    val reasoningSummary: String?, val permissionMode: String, val bypassPermissions: Boolean, val serviceTier: String?,
     val collaborationMode: String?, val fastMode: Boolean?, val webSearch: String?,
     val parent: ConversationKey? = null,
     val parentKind: ConversationParentKind? = null,
@@ -1210,24 +1216,26 @@ internal data class ConversationOptions(
         val resolvedParentKind = if (resolvedParent == null) null else parentKind ?: state.summary.parentKind
         return state.copy(model = model, effort = effort, approvalPolicy = approvalPolicy,
             approvalsReviewer = approvalsReviewer, reasoningSummary = reasoningSummary, permissionMode = permissionMode,
+            bypassPermissions = bypassPermissions,
             serviceTier = serviceTier, collaborationMode = collaborationMode, fastMode = fastMode, webSearch = webSearch,
             summary = state.summary.copy(parent = resolvedParent, parentKind = resolvedParentKind))
     }
 
-    fun toJson() = jsonOf("version" to 2, "model" to model, "effort" to effort, "approvalPolicy" to approvalPolicy,
+    fun toJson() = jsonOf("version" to 3, "model" to model, "effort" to effort, "approvalPolicy" to approvalPolicy,
         "approvalsReviewer" to approvalsReviewer, "reasoningSummary" to reasoningSummary, "permissionMode" to permissionMode,
+        "bypassPermissions" to bypassPermissions,
         "serviceTier" to serviceTier, "collaborationMode" to collaborationMode, "fastMode" to fastMode,
         "webSearch" to webSearch, "parent" to parent?.let { jsonOf("engine" to it.engine.id, "id" to it.id) },
         "parentKind" to parentKind?.wire)
 
     companion object {
         fun from(state: ConversationState) = ConversationOptions(state.model, state.effort, state.approvalPolicy,
-            state.approvalsReviewer, state.reasoningSummary, state.permissionMode, state.serviceTier,
+            state.approvalsReviewer, state.reasoningSummary, state.permissionMode, state.bypassPermissions, state.serviceTier,
             state.collaborationMode, state.fastMode, state.webSearch, state.summary.parent,
             state.summary.parent?.let { state.summary.parentKind })
 
         fun fromJson(data: JSONObject): ConversationOptions {
-            require(data.optInt("version") in 1..2) { "会话设置版本不受支持" }
+            require(data.optInt("version") in 1..3) { "会话设置版本不受支持" }
             fun text(name: String, limit: Int = 256): String? {
                 val value = data.opt(name)
                 if (value == null || value == JSONObject.NULL) return null
@@ -1242,6 +1250,9 @@ internal data class ConversationOptions(
             val fast = data.opt("fastMode").takeUnless { it == JSONObject.NULL }
             require(fast == null || fast is Boolean) { "会话快速模式设置无效" }
             val permission = text("permissionMode", 64) ?: "default"
+            val bypassValue = data.opt("bypassPermissions")
+            require(bypassValue == null || bypassValue == JSONObject.NULL || bypassValue is Boolean) { "会话执行权限设置无效" }
+            val bypass = bypassValue as? Boolean ?: false
             val parentValue = data.opt("parent")
             val parent = if (parentValue == null || parentValue == JSONObject.NULL) null else {
                 require(parentValue is JSONObject) { "父会话设置格式无效" }
@@ -1256,7 +1267,7 @@ internal data class ConversationOptions(
                 ConversationParentKind.fromWire(it) ?: throw IllegalArgumentException("父会话关系类型无效：$it")
             }
             return ConversationOptions(text("model"), text("effort", 40), policy, reviewer, summary,
-                permission, text("serviceTier"), mode, fast,
+                permission, bypass, text("serviceTier"), mode, fast,
                 search, parent, parentKind)
         }
     }

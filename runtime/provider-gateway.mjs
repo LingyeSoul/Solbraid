@@ -2495,7 +2495,47 @@ async function handleHttp(req, res) {
   }
 }
 
-async function fetchModels(provider) {
+function positiveModelNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.round(number) : undefined;
+}
+
+function catalogInputTypes(value) {
+  if (!Array.isArray(value)) return undefined;
+  const allowed = [...new Set(value.map(item => String(item || "").trim().toLowerCase()).filter(item => ["text", "image", "audio", "video", "pdf"].includes(item)))];
+  if (!allowed.length) return undefined;
+  return allowed.includes("text") ? allowed : ["text", ...allowed];
+}
+
+/** Normalize the vendor-specific /models payload into the capability fields Solbraid edits. */
+function catalogEntry(raw, proto) {
+  if (typeof raw === "string") return {id: raw};
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || raw.name || "").replace(/^models\//, "").trim();
+  if (!id) return null;
+  const entry = {id};
+  const displayName = String(raw.display_name || raw.displayName || raw.name || "").trim();
+  if (displayName && displayName !== id) entry.name = displayName;
+  if (proto === "google_gemini") {
+    entry.contextWindow = positiveModelNumber(raw.inputTokenLimit);
+    entry.maxOutputTokens = positiveModelNumber(raw.outputTokenLimit);
+    if (raw.supportedGenerationMethods?.includes("embedContent")) entry.supportsReasoning = false;
+    return entry;
+  }
+  const contextWindow = raw.context_length ?? raw.context_window ?? raw.limit?.context ?? raw.inputTokenLimit ?? raw.max_input_tokens;
+  const maxOutputTokens = raw.top_provider?.max_completion_tokens ?? raw.max_completion_tokens ?? raw.max_output_tokens ?? raw.outputTokenLimit;
+  const inputs = catalogInputTypes(raw.architecture?.input_modalities ?? raw.modalities?.input ?? raw.input_modalities ?? raw.input);
+  const supported = Array.isArray(raw.supported_parameters) ? raw.supported_parameters.map(item => String(item).toLowerCase()) : [];
+  entry.contextWindow = positiveModelNumber(contextWindow);
+  entry.maxOutputTokens = positiveModelNumber(maxOutputTokens);
+  if (inputs) entry.inputTypes = inputs;
+  if (raw.reasoning === true || supported.includes("reasoning_effort") || supported.includes("reasoning") || supported.includes("thinking")) {
+    entry.supportsReasoning = true;
+  }
+  return Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined));
+}
+
+async function fetchModelCatalog(provider) {
   const plugMatch = PLUGIN_PROTOCOL_RE.exec(String(provider.protocol || ""));
   if (plugMatch) {
     const translatorId = plugMatch[1].toLowerCase();
@@ -2555,16 +2595,24 @@ async function fetchModels(provider) {
       throw err;
     }
     const data = await resp.json();
-    if (proto === "google_gemini") {
-      const list = (data.models ?? [])
-        .filter((m) => !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent"))
-        .map((m) => String(m.name || "").replace(/^models\//, ""))
-        .filter(Boolean);
-      return [...new Set(list)].sort();
+    const rawList = proto === "google_gemini"
+      ? (data.models ?? []).filter((m) => !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent"))
+      : (Array.isArray(data.data) ? data.data : (Array.isArray(data.models) ? data.models : []));
+    const catalog = [];
+    const seen = new Set();
+    for (const raw of rawList) {
+      const entry = catalogEntry(raw, proto);
+      if (!entry || seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      catalog.push(entry);
     }
-    const rawList = Array.isArray(data.data) ? data.data : (Array.isArray(data.models) ? data.models : []);
-    return [...new Set(rawList.map((m) => typeof m === "string" ? m : (m.id || m.name || "")).filter(Boolean))].sort();
+    catalog.sort((a, b) => a.id.localeCompare(b.id));
+    return {models: catalog.map(entry => entry.id), catalog};
   } finally { clearTimeout(timer); }
+}
+
+async function fetchModels(provider) {
+  return (await fetchModelCatalog(provider)).models;
 }
 
 async function pingProviderCompletion(provider, modelHint) {
@@ -2806,19 +2854,20 @@ async function dispatch(method, params) {
   if (method === "providers/listModels") {
     const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
     if (!p) throw new Error("Provider not found");
-    return {models: await fetchModels(p)};
+    return await fetchModelCatalog(p);
   }
   if (method === "providers/test") {
     const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
     if (!p) throw new Error("Provider not found");
     const started = Date.now();
     try {
-      const models = await fetchModels(p);
+      const {models, catalog} = await fetchModelCatalog(p);
       return {
         ok: true,
         latencyMs: Date.now() - started,
         modelCount: models.length,
         models,
+        catalog,
         sampleModels: models.slice(0, 5),
         learnedAnthropicAuth: learnedAnthropicAuth.get(p.id) || null,
       };
@@ -2829,12 +2878,13 @@ async function dispatch(method, params) {
           const u = new URL(p.baseUrl);
           if (!/\/v\d+(?:beta\d*)?\/?$/i.test(u.pathname)) {
             const withV1 = p.baseUrl.replace(/\/+$/, "") + (p.protocol === "google_gemini" ? "/v1beta" : "/v1");
-            const altModels = await fetchModels({...p, baseUrl: withV1, chatUrl: ""});
+            const {models: altModels, catalog: altCatalog} = await fetchModelCatalog({...p, baseUrl: withV1, chatUrl: ""});
             return {
               ok: true,
               latencyMs: Date.now() - started,
               modelCount: altModels.length,
               models: altModels,
+              catalog: altCatalog,
               sampleModels: altModels.slice(0, 5),
               suggestedBaseUrl: withV1,
               autoFixNote: `原地址缺少版本路径，已自动探测到可用地址：${withV1}`,
@@ -2847,12 +2897,13 @@ async function dispatch(method, params) {
         const pair = pairedRegionAlternateUrl(p.baseUrl);
         if (pair) {
           try {
-            const altModels = await fetchModels({...p, baseUrl: pair.url, chatUrl: ""});
+            const {models: altModels, catalog: altCatalog} = await fetchModelCatalog({...p, baseUrl: pair.url, chatUrl: ""});
             return {
               ok: true,
               latencyMs: Date.now() - started,
               modelCount: altModels.length,
               models: altModels,
+              catalog: altCatalog,
               sampleModels: altModels.slice(0, 5),
               suggestedBaseUrl: pair.url,
               autoFixNote: `当前密钥在${pair.fromRegion}返回 ${err.httpStatus}，在${pair.toRegion}（${pair.url}）验证通过！`,

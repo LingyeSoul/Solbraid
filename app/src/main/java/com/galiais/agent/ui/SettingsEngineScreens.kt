@@ -70,6 +70,7 @@ import com.galiais.agent.engine.CustomProvider
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ExperimentalFeatureItem
 import com.galiais.agent.engine.McpServerSummary
+import com.galiais.agent.engine.ModelCapability
 import com.galiais.agent.engine.ModelOption
 import com.galiais.agent.engine.ParsedProviderDraft
 import com.galiais.agent.engine.ProviderAuthMode
@@ -83,6 +84,7 @@ import com.galiais.agent.engine.WEB_SEARCH_APIS
 import com.galiais.agent.engine.buildProviderShareUri
 import com.galiais.agent.engine.exportProvidersBundleJson
 import com.galiais.agent.engine.newProviderId
+import com.galiais.agent.engine.parseModelCatalogCapabilities
 import com.galiais.agent.engine.parsePastedProvider
 import com.galiais.agent.engine.parseProvidersBundleJson
 import com.galiais.agent.engine.cleanStr
@@ -126,7 +128,7 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     var showImportDialog by remember { mutableStateOf(false) }
     var importJsonText by remember { mutableStateOf("") }
     var importError by remember { mutableStateOf<String?>(null) }
-    var fetchedPicker by remember { mutableStateOf<Pair<CustomProvider, List<String>>?>(null) }
+    var fetchedPicker by remember { mutableStateOf<Triple<CustomProvider, List<String>, Map<String, ModelCapability>>?>(null) }
     val testStatus = remember { mutableStateMapOf<String, ProviderTestResult>() }
     val busyActions = remember { mutableStateMapOf<String, String>() }
     val healthMap = remember { mutableStateMapOf<String, ProviderHealthSnapshot>() }
@@ -332,7 +334,9 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                     }
                                 }
                                 testStatus[provider.id] = ProviderTestResult(true, ms, "已获取 $count 个模型 · $ms ms")
-                                if (remoteList.isNotEmpty()) fetchedPicker = provider to remoteList
+                                if (remoteList.isNotEmpty()) {
+                                    fetchedPicker = Triple(provider, remoteList, parseModelCatalogCapabilities(res.optJSONArray("catalog")))
+                                }
                             } catch (e: Exception) {
                                 testStatus[provider.id] = ProviderTestResult(false, null, "连接失败：${e.message}")
                             } finally {
@@ -531,7 +535,7 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         }
     }
 
-    fetchedPicker?.let { (targetProvider, remoteModels) ->
+    fetchedPicker?.let { (targetProvider, remoteModels, remoteCapabilities) ->
         RemoteModelPickerDialog(
             remote = remoteModels,
             existing = targetProvider.models.toSet(),
@@ -540,8 +544,13 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 val remoteSet = remoteModels.map { it.trim() }.toHashSet()
                 val manualKept = targetProvider.models.filterNot { it.trim() in remoteSet }
                 val merged = (manualKept + chosen).distinct()
+                // Fetched catalog values only fill models the user has not configured.
+                val inheritedCapabilities = remoteCapabilities.filterKeys { it in chosen && it !in targetProvider.modelCapabilities }
                 runCatching {
-                    app.conversations.saveProvider(targetProvider.copy(models = merged), null)
+                    app.conversations.saveProvider(
+                        targetProvider.copy(models = merged, modelCapabilities = targetProvider.modelCapabilities + inheritedCapabilities),
+                        null,
+                    )
                     app.conversations.notify("已保存 ${merged.size} 个所选模型到「${targetProvider.name}」")
                 }.onFailure {
                     app.conversations.notify("保存模型失败：${it.message}")

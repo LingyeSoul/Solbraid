@@ -42,6 +42,8 @@ data class CreateOptions(
     val effort: String? = null,
     /** 可选：覆盖新建会话的权限/审批模式（Codex 为 approvalPolicy，Claude / Antigravity 为 permissionMode）。 */
     val permissionMode: String? = null,
+    /** 外部 ACP Agent 的完全访问开关；不改变其 build/plan 会话模式。 */
+    val bypassPermissions: Boolean = false,
     /** 可选：Codex 审批审校者（user / auto_review）。 */
     val approvalsReviewer: String? = null,
     /** 可选：Codex / Claude 推理摘要显示档位。 */
@@ -82,6 +84,7 @@ interface EngineAdapter {
     suspend fun setProvider(key: ConversationKey, providerId: String?, model: String?): ConversationKey
     suspend fun setModel(key: ConversationKey, model: String?)
     suspend fun setEffort(key: ConversationKey, effort: String?)
+    suspend fun setBypassPermissions(key: ConversationKey, enabled: Boolean) {}
     fun onEvent(event: EngineEvent)
     fun resolve(request: PendingRequest, decision: Decision)
     fun reset()
@@ -1848,6 +1851,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             hub.adapterFor(key.engine).setMode(key, mode)
             persistOptions(key)
         }
+    }
+
+    fun setBypassPermissions(key: ConversationKey, enabled: Boolean) = launchOperation("切换执行权限失败") {
+        adapter(key.engine).setBypassPermissions(key, enabled)
+        persistOptions(key)
     }
     fun compact(key: ConversationKey) = launchOperation("压缩上下文失败") {
         adapter(key.engine).compact(key)

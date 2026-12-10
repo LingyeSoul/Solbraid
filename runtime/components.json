@@ -131,6 +131,7 @@
   ],
   "runtimeFiles": [
     "tool-details.mjs",
+    "unified-gateway-models.mjs",
     "claude-turn-lifecycle.mjs",
     "prepare-vm-runtime.sh",
     "prepare-proot-runtime.sh",
