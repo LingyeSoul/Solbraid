@@ -23,6 +23,7 @@ fs.writeFileSync(path.join(modelsDevDir, "api.json"), JSON.stringify({
         "catalog-only": {contextWindow: 300_000, maxOutputTokens: 32_000, inputTypes: ["text", "image"], supportsReasoning: true},
         "gpt-6.2-sol": {contextWindow: 999, maxOutputTokens: 999, inputTypes: ["text"], supportsReasoning: false},
         "shared-model": {contextWindow: 111},
+        "deepseek-v4.1-flash-1017": {contextWindow: 1_048_576, maxOutputTokens: 393_216, inputTypes: ["text", "image"], supportsReasoning: true},
       },
     },
     openai: {
@@ -42,6 +43,14 @@ const upstream = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
   res.setHeader("content-type", "application/json");
   if (url.pathname.endsWith("/models") || url.pathname.endsWith("/v1/models")) {
+    if (url.pathname.startsWith("/tagged/")) {
+      res.end(JSON.stringify({data: [
+        {id: "[CM]DeepSeek-V4.1-Flash-1017"},
+        {id: "[OC]DeepSeek-V4.1-Flash-1017"},
+        {id: "DeepSeek-V4.1-Flash-1017"},
+      ]}));
+      return;
+    }
     if (url.pathname.startsWith("/gemini")) {
       res.end(JSON.stringify({models: [{
         name: "models/gemini-3-pro",
@@ -175,6 +184,20 @@ try {
   assert.equal(normalized.maxOutputTokens, 64_000);
   assert.deepEqual(normalized.inputTypes, ["text", "image"]);
   assert.equal(normalized.supportsReasoning, true);
+
+  const tagged = await rpc("providers/listModels", {
+    provider: {id: "relay", name: "混池", protocol: "openai_chat", baseUrl: `${base}/tagged/v1`, authMode: "none"},
+  });
+  assert.deepEqual([...tagged.models].sort(), [
+    "[CM]DeepSeek-V4.1-Flash-1017", "[OC]DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1017",
+  ].sort());
+  for (const id of tagged.models) {
+    const entry = tagged.catalog.find(item => item.id === id);
+    assert.equal(entry.contextWindow, 1_048_576, `${id}: window`);
+    assert.equal(entry.maxOutputTokens, 393_216, `${id}: output`);
+    assert.deepEqual(entry.inputTypes, ["text", "image"], id);
+    assert.equal(entry.supportsReasoning, true, id);
+  }
 
   const gemini = await rpc("providers/listModels", {
     provider: {id: "gemini", name: "Gemini", protocol: "google_gemini", baseUrl: `${base}/gemini`, authMode: "none"},

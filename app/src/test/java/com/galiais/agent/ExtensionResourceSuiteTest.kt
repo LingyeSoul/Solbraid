@@ -12,12 +12,20 @@ import com.galiais.agent.engine.McpProbeResult
 import com.galiais.agent.engine.McpToolInfo
 import com.galiais.agent.engine.PluginCommand
 import com.galiais.agent.engine.SkillCompanionFile
+import com.galiais.agent.ui.targetsDisplayLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExtensionResourceSuiteTest {
+
+    @Test
+    fun `resource target labels cover OpenCode Pi and OMP aliases`() {
+        assertEquals("全部 Agent", targetsDisplayLabel(listOf("all")))
+        assertEquals("OpenCode · Pi · OMP", targetsDisplayLabel(listOf("opencode2", "pi", "omp")))
+        assertEquals("OpenCode", targetsDisplayLabel(listOf("opencode")))
+    }
 
     @Test
     fun `ManagedInstruction estimates tokens and preserves scope and priority on round-trip`() {

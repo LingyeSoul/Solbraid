@@ -365,7 +365,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 TagPill(scopeDisplayLabel(item.scope), fg = if (item.scope.startsWith("project:")) G.accent else G.inkMuted, bg = if (item.scope.startsWith("project:")) G.accentContainer else G.surfaceSubtle)
                                                 TagPill("~${item.estimatedTokens} tok", fg = G.inkMuted, bg = G.surfaceSubtle)
-                                                TagPill(if ("all" in item.targets) "全部 Agent" else item.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(item.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (q.isEmpty() && idx > 0) {
                                                     CompactActionButton(text = "上移", onClick = { app.extensions.reorderInstruction(item.id, moveUp = true) })
                                                 }
@@ -498,7 +498,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                             }
                                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 TagPill(scopeDisplayLabel(srv.scope), fg = if (srv.scope.startsWith("project:")) G.accent else G.inkMuted, bg = if (srv.scope.startsWith("project:")) G.accentContainer else G.surfaceSubtle)
-                                                TagPill(if ("all" in srv.targets) "全部 Agent" else srv.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(srv.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (secretCount > 0) TagPill("$secretCount 密钥", fg = G.accent, bg = G.accentContainer)
                                                 if (probe != null) {
                                                     TagPill(
@@ -579,7 +579,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                             }
                                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 TagPill(scopeDisplayLabel(sk.scope), fg = if (sk.scope.startsWith("project:")) G.accent else G.inkMuted, bg = if (sk.scope.startsWith("project:")) G.accentContainer else G.surfaceSubtle)
-                                                TagPill(if ("all" in sk.targets) "全部 Agent" else sk.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(sk.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (runtime.ready && sk.dirPath.startsWith("/")) {
                                                     CompactActionButton(text = "目录文件", tonal = true, onClick = {
                                                         loadingSkillFiles = true
@@ -713,7 +713,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                                 if (permSummary.isNotBlank()) TagPill(permSummary, fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (ag.permissionMode.isNotBlank()) TagPill(ag.permissionMode, fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (ag.maxTurns > 0) TagPill("≤${ag.maxTurns}轮", fg = G.inkMuted, bg = G.surfaceSubtle)
-                                                TagPill(if ("all" in ag.targets) "全部 Agent" else ag.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(ag.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 CompactActionButton(text = "复制", onClick = { app.extensions.duplicateSubagent(ag.id) })
                                                 CompactActionButton(text = "删除", danger = true, onClick = {
                                                     pendingConfirm = Triple("删除子代理？", "确定删除子代理「${ag.name}」并同步移除其 .md 文件吗？") {
@@ -788,7 +788,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 TagPill(scopeDisplayLabel(hk.scope), fg = if (hk.scope.startsWith("project:")) G.accent else G.inkMuted, bg = if (hk.scope.startsWith("project:")) G.accentContainer else G.surfaceSubtle)
                                                 TagPill("${hk.timeoutSec}s", fg = G.inkMuted, bg = G.surfaceSubtle)
-                                                TagPill(if ("all" in hk.targets) "全部 Agent" else hk.targets.joinToString(" · "), fg = G.inkMuted, bg = G.surfaceSubtle)
+                                                TagPill(targetsDisplayLabel(hk.targets), fg = G.inkMuted, bg = G.surfaceSubtle)
                                                 if (runtime.ready) {
                                                     CompactActionButton(text = if (testing) "试运行中…" else "试运行", tonal = true, onClick = {
                                                         if (!testing) {

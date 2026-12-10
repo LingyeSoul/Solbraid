@@ -1117,11 +1117,12 @@ function piAgentDirectory() {
 }
 
 function ompAgentDirectory() {
-  const relocated = expandHomePath(configuredEnv("PI_CODING_AGENT_DIR"));
-  if (relocated) return relocated;
   const configRoot = expandHomePath(configuredEnv("PI_CONFIG_DIR")) || path.join(HOME, ".omp");
   const profile = configuredEnv("OMP_PROFILE") || configuredEnv("PI_PROFILE");
+  // OMP docs: a named profile ignores PI_CODING_AGENT_DIR; the default profile honors it.
   if (profile && profile !== "default") return path.join(configRoot, "profiles", profile, "agent");
+  const relocated = expandHomePath(configuredEnv("PI_CODING_AGENT_DIR"));
+  if (relocated) return relocated;
   return path.join(configRoot, "agent");
 }
 
@@ -2784,6 +2785,12 @@ function ensureSessionDelegateToken(agentId, sessionId, cwd) {
 
 async function mcpServersForSession(agentId, sessionId, cwd, allowDelegation) {
   const list = [];
+  if (agentId === "pi") {
+    // 每次新建/恢复 Pi 会话前刷新原生 mcp.json；undefined 的网页配置保留上次写入。
+    await extSync.syncPiMcpConfig({cwd, agentDir: piAgentDirectory()}).catch(error => {
+      console.warn(`[agent-hub] Pi MCP 配置同步失败：${error?.message || error}`);
+    });
+  }
   const builtinMode = await extSync.readBuiltinMcpMode().catch(() => "native");
   try {
     let managed = await extSync.loadMcpServersForAcp(agentId, cwd);
@@ -5040,6 +5047,17 @@ async function dispatchRequest(method, params = {}) {
       const useAgyStreamJson = isAgyM && (launchOpts.transport === "stream-json" || Boolean(params.provider?.id));
       if (typeof params.apiKey === "string" && params.apiKey.trim()) sessionApiKeys.set(key, params.apiKey.trim());
       try {
+        // pi-acp 0.0.36 会丢弃 ACP session/new 的 mcpServers；Pi 只认原生 mcp.json。
+        if (m.id === "pi") {
+          await extSync.syncPiMcpConfig({
+            cwd,
+            agentDir: piAgentDirectory(),
+            webSearchEnabled: params.webSearchEnabled,
+            webSearchConfig: params.webSearchConfig,
+          }).then(result => {
+            if (result?.error) console.warn(`[agent-hub] ${result.error}`);
+          }, error => console.warn(`[agent-hub] Pi MCP 配置同步失败：${error?.message || error}`));
+        }
         if (m.protocol === "acp" && !useAgyStreamJson) {
           const drv = await getDriver(m, cwd, params.provider || null, id, params.apiKey || null, launchOpts);
           const mcpServers = await mcpServersForSession(m.id, id, cwd, params.allowDelegation === true);

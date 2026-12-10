@@ -6,6 +6,10 @@
 // A snapshot ships beside this module for offline first runs. The fetched
 // catalog is cached under $HOME/.galiais/models-dev/api.json and refreshed
 // in the background once it is a day old, as magpie does.
+//
+// The shipped file is a gzipped snapshot without a ".gz" suffix: Android's
+// asset step decompresses such a file and drops the suffix, which left the
+// runtime with no snapshot at all. The loader reads gzip by its magic.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -18,7 +22,7 @@ const SNAPSHOT_VERSION = 1;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const RETRY_MS = 15 * 60 * 1000;
 const MAX_CATALOG_BYTES = 64 * 1024 * 1024;
-const BUNDLED = fileURLToPath(new URL("./models-dev.json.gz", import.meta.url));
+const BUNDLED = fileURLToPath(new URL("./models-dev.bin", import.meta.url));
 
 // Hosts whose models.dev provider entry names no API URL of its own.
 const HOST_PROVIDERS = new Map([
@@ -88,7 +92,7 @@ function fetchedUrl() {
 
 function readSnapshot(file) {
   const bytes = fs.readFileSync(file);
-  const json = file.endsWith(".gz") ? zlib.gunzipSync(bytes) : bytes;
+  const json = bytes[0] === 0x1f && bytes[1] === 0x8b ? zlib.gunzipSync(bytes) : bytes;
   return JSON.parse(json.toString("utf8"));
 }
 
@@ -102,11 +106,52 @@ function positiveNumber(value) {
   return Number.isFinite(number) && number > 0 ? Math.round(number) : undefined;
 }
 
+// A relay puts its channel in brackets around the model id: "[CM]deepseek-
+// v4.1-flash-1017", "[WB] deepseek-v4.1-flash", "deepseek-v4.1-flash (WB)".
+// The channel is not the model's, so look through it as magpie's untagged
+// does. A bracket written onto the id with no space ("[fast]") may be a
+// variant, and a window mark ("[1M]") names a window, not a channel.
+const MODEL_TAG_PAIRS = [["(", ")"], ["[", "]"], ["（", "）"], ["【", "】"], ["「", "」"]];
+const WINDOW_MARK_RE = /^\[\d+(?:\.\d+)?[km]\]$/i;
+
+function withoutModelTag(value) {
+  const text = String(value || "").trim();
+  for (const [open, close] of MODEL_TAG_PAIRS) {
+    if (text.endsWith(close)) {
+      const at = text.lastIndexOf(open);
+      // "[wb]" attached to the id may be a variant's; set apart it is a tag.
+      if (at > 0 && (open !== "[" || /\s/.test(text[at - 1])) && !WINDOW_MARK_RE.test(text.slice(at))) {
+        const rest = text.slice(0, at).trim().replace(/^[\s\-_·.]+|[\s\-_·.]+$/g, "");
+        if (rest && /\p{L}/u.test(rest)) return rest;
+      }
+    }
+    if (text.startsWith(open)) {
+      const at = text.indexOf(close);
+      if (at > 0 && at + close.length < text.length) {
+        const rest = text.slice(at + close.length).trim().replace(/^[\s\-_·.]+|[\s\-_·.]+$/g, "");
+        if (rest && /\p{L}/u.test(rest)) return rest;
+      }
+    }
+  }
+  return text;
+}
+
+function untaggedModelId(value) {
+  let key = String(value || "").trim();
+  for (let i = 0; i < 4; i++) {
+    const next = withoutModelTag(key);
+    if (next === key) break;
+    key = next;
+  }
+  return key;
+}
+
 export function sameModelId(id) {
-  let key = String(id || "").trim().toLowerCase();
+  let key = String(id || "").trim();
   if (!key) return "";
   const slash = key.lastIndexOf("/");
   if (slash >= 0) key = key.slice(slash + 1);
+  key = untaggedModelId(key).toLowerCase();
   key = key.replace(/[\s_]+/g, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "");
   key = key.replace(/(\d)[.p](\d)/g, "$1-$2");
   key = key.replace(/[-@](?:20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|2[3-9]\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$/, "");
@@ -263,11 +308,23 @@ export function modelsDevCapability(provider, modelId) {
   const id = String(modelId || "").trim();
   if (!id) return null;
   const hints = providerHints(provider, index);
+  // A tagged spelling ("[CM]DeepSeek-V4.1-Flash-1017") is the model inside
+  // it: look for the id as written and without the channel tag.
+  const stripped = untaggedModelId(id);
+  const ids = [...new Set([id, stripped, stripped.toLowerCase()])].filter(Boolean);
   for (const hint of hints) {
-    const meta = index.providers.get(hint)?.models.get(id);
+    const models = index.providers.get(hint)?.models;
+    if (!models) continue;
+    for (const candidate of ids) {
+      const meta = models.get(candidate);
+      if (meta) return meta;
+    }
+  }
+  for (const candidate of ids) {
+    const meta = pickCandidate(index.byId.get(candidate), hints, id);
     if (meta) return meta;
   }
-  return pickCandidate(index.byId.get(id), hints, id) || pickCandidate(index.bySameId.get(sameModelId(id)), hints, id);
+  return pickCandidate(index.bySameId.get(sameModelId(id)), hints, id);
 }
 
 /** Load the cache or bundled snapshot and refresh it when stale. */

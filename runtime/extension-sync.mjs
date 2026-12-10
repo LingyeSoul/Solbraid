@@ -13,6 +13,11 @@ import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
 const execFileAsync = promisify(execFile);
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_MCP_SCRIPT = path.join(THIS_DIR, "plugin-mcp.mjs");
+const WEB_TOOLS_MCP_SCRIPT = path.join(THIS_DIR, "web-tools-mcp.mjs");
+const PI_MANAGED_MCP_PREFIX = "solbraid_";
+const PI_WEB_SERVER_NAME = "solbraid_web";
+const PI_WEB_MARKER = "solbraidManaged";
+const PI_WEB_MARKER_VALUE = "web-tools";
 const HOME = process.env.HOME || "/home/agent";
 export const EXT_ROOT = path.join(HOME, ".galiais", "extensions");
 const BUILTIN_SKILLS_DIR = path.join(EXT_ROOT, "builtin-skills");
@@ -115,9 +120,15 @@ export async function setBuiltinMcpMode(mode) {
   return {mode: normalized, ...stats};
 }
 
+function canonicalTargetId(agentId) {
+  const id = String(agentId || "").trim().toLowerCase();
+  return id === "opencode" ? "opencode2" : id;
+}
+
 function matchesTarget(targets, agentId) {
   if (!Array.isArray(targets) || targets.length === 0) return true;
-  return targets.includes("all") || targets.includes(agentId);
+  const id = canonicalTargetId(agentId);
+  return targets.some(target => canonicalTargetId(target) === "all" || canonicalTargetId(target) === id);
 }
 
 function matchesScope(scope, cwd) {
@@ -267,6 +278,144 @@ export async function loadMcpServersForAcp(agentId, cwd) {
     }
   }
   return result;
+}
+
+function expandHomePath(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (raw === "~") return HOME;
+  if (raw.startsWith("~/")) return path.join(HOME, raw.slice(2));
+  return path.isAbsolute(raw) ? raw : path.resolve(HOME, raw);
+}
+
+function piAgentDirectory(explicitDir = "") {
+  const raw = explicitDir || process.env.PI_CODING_AGENT_DIR || "";
+  return expandHomePath(raw) || path.join(HOME, ".pi", "agent");
+}
+
+/** 未显式指定时也遵守 EnvHub 里的 PI_CODING_AGENT_DIR，避免写到一个 Pi 不读的目录。 */
+async function piAgentDirectoryForSync(explicitDir = "") {
+  if (explicitDir) return piAgentDirectory(explicitDir);
+  const env = await loadEffectiveUserEnv().catch(() => ({}));
+  return piAgentDirectory(env.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || "");
+}
+
+/** OMP agent directory: named profiles relocate first, then PI_CONFIG_DIR / PI_CODING_AGENT_DIR. */
+function ompAgentDirectory(env) {
+  const effective = env || {};
+  const configRoot = expandHomePath(effective.PI_CONFIG_DIR || process.env.PI_CONFIG_DIR || "") || path.join(HOME, ".omp");
+  const profile = String(effective.OMP_PROFILE ?? process.env.OMP_PROFILE ?? effective.PI_PROFILE ?? process.env.PI_PROFILE ?? "").trim();
+  if (profile && profile !== "default") return path.join(configRoot, "profiles", profile, "agent");
+  const relocated = expandHomePath(effective.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || "");
+  return relocated || path.join(configRoot, "agent");
+}
+
+/** OpenCode configuration root honors XDG_CONFIG_HOME, matching the CLI config resolver. */
+function openCodeConfigDirectory(env) {
+  const effective = env || {};
+  const configHome = expandHomePath(effective.XDG_CONFIG_HOME || process.env.XDG_CONFIG_HOME || "") || path.join(HOME, ".config");
+  return path.join(configHome, "opencode");
+}
+
+/** pi 的 mcp.json 使用标准 mcpServers 形状；SSE 不被支持，无命令/URL 的条目跳过。 */
+function piMcpServerEntry(srv) {
+  const entry = {description: String(srv.name || srv.id || "Solbraid MCP")};
+  if (srv.transport === "http" && srv.url) {
+    entry.url = String(srv.url);
+    if (Object.keys(srv.resolvedHeaders || {}).length > 0) {
+      entry.headers = Object.fromEntries(Object.entries(srv.resolvedHeaders).map(([name, value]) => [name, String(value)]));
+    }
+  } else if (srv.command) {
+    entry.command = String(srv.command);
+    entry.args = Array.isArray(srv.args) ? srv.args.map(String) : [];
+    if (Object.keys(srv.resolvedEnv || {}).length > 0) {
+      entry.env = Object.fromEntries(Object.entries(srv.resolvedEnv).map(([name, value]) => [name, String(value)]));
+    }
+  } else {
+    return null;
+  }
+  entry.timeout = Math.max(30, Math.min(7200, Math.round(Number(srv.timeoutSec) || 600)));
+  return entry;
+}
+
+/** 宿主网页工具：直接暴露给模型，避免 Pi 默认 codemode 间接调用让工具“隐身”。 */
+function piWebMcpEntry(webSearch) {
+  if (!webSearch || typeof webSearch !== "object" || Array.isArray(webSearch)) return null;
+  const api = String(webSearch.api || "none").trim();
+  if (!api || api === "none") return null;
+  return {
+    command: process.execPath,
+    args: [WEB_TOOLS_MCP_SCRIPT],
+    env: {
+      SOLBRAID_WEB_SEARCH_CONFIG: JSON.stringify({
+        api,
+        url: String(webSearch.url || ""),
+        key: String(webSearch.key || ""),
+      }),
+    },
+    description: "Solbraid 宿主网页工具：web_search 搜索当前信息，web_fetch 读取指定网页全文",
+    timeout: 90,
+    exposure: "direct",
+    [PI_WEB_MARKER]: PI_WEB_MARKER_VALUE,
+  };
+}
+
+/** undefined = 不触碰现有工具条目（旧版 App 未发送设置），null = 关闭，对象 = 启用。 */
+function projectWebSearchConfig(payload) {
+  if (!payload || !Object.hasOwn(payload, "webSearchEnabled")) return undefined;
+  if (payload.webSearchEnabled !== true) return null;
+  const config = payload.webSearchConfig;
+  if (!config || typeof config !== "object" || Array.isArray(config)) return null;
+  return String(config.api || "none").trim() === "none" ? null : config;
+}
+
+/**
+ * 把托管 MCP 与宿主网页工具写入 Pi 原生 `mcp.json`（pi-acp 0.0.36 丢弃 ACP
+ * session/new 的 mcpServers，只有原生配置能到达 pi）。仅替换 `solbraid_`
+ * 前缀的条目，用户手写服务器与顶层设置原样保留。
+ */
+async function syncPiMcpConfigNow({registry, secrets, cwd = null, agentDir = "", webSearch} = {}) {
+  const reg = registry || await readJsonSafe(REGISTRY_FILE, {mcpServers: [], skills: [], plugins: []});
+  const sec = secrets || await readJsonSafe(SECRETS_FILE, {});
+  const servers = await resolveEffectiveServers(reg, sec, "pi", cwd);
+  const file = path.join(await piAgentDirectoryForSync(agentDir), "mcp.json");
+  let current;
+  try {
+    current = await readJsonSafe(file, null);
+  } catch (error) {
+    return {count: 0, changed: false, error: `Pi MCP 配置无法解析：${error?.message || error}`};
+  }
+  const exists = current !== null;
+  if (exists && (!current || typeof current !== "object" || Array.isArray(current) ||
+      (current.mcpServers !== undefined && (!current.mcpServers || typeof current.mcpServers !== "object" || Array.isArray(current.mcpServers))))) {
+    return {count: 0, changed: false, error: "Pi MCP 配置格式无效"};
+  }
+  current = current || {};
+  const existing = current.mcpServers || {};
+  const existingWeb = Object.entries(existing)
+    .find(([, value]) => value && typeof value === "object" && value[PI_WEB_MARKER] === PI_WEB_MARKER_VALUE)?.[1] || null;
+  const next = {};
+  for (const [name, value] of Object.entries(existing)) {
+    if (!name.startsWith(PI_MANAGED_MCP_PREFIX)) next[name] = value;
+  }
+  let count = 0;
+  for (const srv of [...servers].sort((a, b) => String(a.id).localeCompare(String(b.id)))) {
+    const entry = piMcpServerEntry(srv);
+    if (!entry) continue;
+    next[tomlKey(srv.id)] = entry;
+    count++;
+  }
+  const web = webSearch === undefined ? existingWeb : piWebMcpEntry(webSearch);
+  if (web) {
+    // 用户注册了同名 MCP 时让位，避免托管网页工具覆盖用户配置。
+    let webKey = PI_WEB_SERVER_NAME;
+    for (let n = 2; Object.hasOwn(next, webKey); n++) webKey = `${PI_WEB_SERVER_NAME}_${n}`;
+    next[webKey] = web;
+    count++;
+  }
+  if (!exists && count === 0) return {count: 0, changed: false, file};
+  const content = JSON.stringify({...current, mcpServers: next}, null, 2) + "\n";
+  return {count, changed: await writeAtomic(file, content, 0o600), file};
 }
 
 async function writeCodexTomlServers(configPath, servers, {createIfEmpty = false} = {}) {
@@ -468,12 +617,25 @@ async function syncAllInstructions(registry) {
   const all = (registry.instructions || [])
     .filter(i => i && i.enabled !== false && String(i.content || "").trim())
     .sort((a, b) => (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  const env = await loadEffectiveUserEnv().catch(() => ({}));
+  const piDir = piAgentDirectory(env.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || "");
+  const ompDir = ompAgentDirectory(env);
+  const openCodeDir = openCodeConfigDirectory(env);
+  const globalFiles = [
+    {key: "claudeInstructions", file: CLAUDE_MD_FILE, agents: ["claude"]},
+    {key: "codexInstructions", file: CODEX_MD_FILE, agents: ["codex"]},
+    {key: "antigravityInstructions", file: AGY_MD_FILE, agents: ["antigravity"]},
+    {key: "openCodeInstructions", file: path.join(openCodeDir, "AGENTS.md"), agents: ["opencode2"]},
+    {key: "piInstructions", file: path.join(piDir, "AGENTS.md"), agents: ["pi"]},
+    {key: "ompInstructions", file: path.join(ompDir, "AGENTS.md"), agents: ["omp"]},
+  ];
   const globalItems = all.filter(i => !i.scope || i.scope === "global");
-  const forTarget = (list, agentId) => list.filter(i => matchesTarget(i.targets, agentId));
-  const c1 = await syncMarkdownInstructions(CLAUDE_MD_FILE, forTarget(globalItems, "claude"));
-  const c2 = await syncMarkdownInstructions(CODEX_MD_FILE, forTarget(globalItems, "codex"));
-  const c3 = await syncMarkdownInstructions(AGY_MD_FILE, forTarget(globalItems, "antigravity"));
-  // 同步项目级作用域指令至 <project>/CLAUDE.md、AGENTS.md、GEMINI.md（无损保留手写内容）
+  const stats = {};
+  for (const target of globalFiles) {
+    const items = globalItems.filter(i => target.agents.some(agent => matchesTarget(i.targets, agent)));
+    stats[target.key] = await syncMarkdownInstructions(target.file, items);
+  }
+  // 同步项目级作用域指令：AGENTS.md 由 Codex / OpenCode / Pi 共享，OMP 使用原生 .omp/AGENTS.md。
   const projectDirs = new Set(
     (registry.instructions || [])
       .map(i => (typeof i?.scope === "string" && i.scope.startsWith("project:")) ? i.scope.slice("project:".length).trim() : "")
@@ -483,39 +645,106 @@ async function syncAllInstructions(registry) {
     const okDir = await fs.stat(dir).then(s => s.isDirectory()).catch(() => false);
     if (!okDir) continue;
     const pItems = all.filter(i => i.scope === `project:${dir}`);
-    await syncMarkdownInstructions(path.join(dir, "CLAUDE.md"), forTarget(pItems, "claude")).catch(() => {});
-    await syncMarkdownInstructions(path.join(dir, "AGENTS.md"), forTarget(pItems, "codex")).catch(() => {});
-    await syncMarkdownInstructions(path.join(dir, "GEMINI.md"), forTarget(pItems, "antigravity")).catch(() => {});
+    const projectFiles = [
+      {key: "claudeProjectInstructions", file: path.join(dir, "CLAUDE.md"), agents: ["claude"]},
+      {key: "sharedProjectInstructions", file: path.join(dir, "AGENTS.md"), agents: ["codex", "opencode2", "pi"]},
+      {key: "antigravityProjectInstructions", file: path.join(dir, "GEMINI.md"), agents: ["antigravity"]},
+      {key: "ompProjectInstructions", file: path.join(dir, ".omp", "AGENTS.md"), agents: ["omp"]},
+    ];
+    for (const target of projectFiles) {
+      const items = pItems.filter(i => target.agents.some(agent => matchesTarget(i.targets, agent)));
+      stats[target.key] = await syncMarkdownInstructions(target.file, items).catch(() => 0);
+    }
   }
-  return {claudeInstructions: c1, codexInstructions: c2, antigravityInstructions: c3};
+  return stats;
 }
 
-async function syncSubagentDir(dir, items) {
+function renderClaudeSubagent(ag, safeId) {
+  const fmLines = [
+    `name: ${String(ag.name || safeId).replace(/[\r\n]/g, " ")}`,
+    `description: ${String(ag.description || "").replace(/[\r\n]/g, " ")}`,
+  ];
+  if (ag.model && String(ag.model).trim()) fmLines.push(`model: ${String(ag.model).trim()}`);
+  if (Array.isArray(ag.tools) && ag.tools.length > 0) {
+    fmLines.push(`tools: ${ag.tools.map(t => String(t).trim()).filter(Boolean).join(", ")}`);
+  }
+  if (Array.isArray(ag.disallowedTools) && ag.disallowedTools.length > 0) {
+    fmLines.push(`disallowedTools: ${ag.disallowedTools.map(t => String(t).trim()).filter(Boolean).join(", ")}`);
+  }
+  if (ag.permissionMode && String(ag.permissionMode).trim()) {
+    fmLines.push(`permissionMode: ${String(ag.permissionMode).trim()}`);
+  }
+  if (Number(ag.maxTurns) > 0) {
+    fmLines.push(`maxTurns: ${Math.min(200, Math.round(Number(ag.maxTurns)))}`);
+  }
+  return `---\n${fmLines.join("\n")}\n---\n\n${String(ag.prompt || "").trim()}\n`;
+}
+
+function renderOmpSubagent(ag, safeId) {
+  const lines = [
+    `name: ${String(ag.name || safeId).replace(/[\r\n]/g, " ")}`,
+    `description: ${JSON.stringify(String(ag.description || "").replace(/[\r\n]/g, " "))}`,
+  ];
+  if (ag.model && String(ag.model).trim()) lines.push(`model: ${String(ag.model).trim()}`);
+  if (Array.isArray(ag.tools) && ag.tools.length > 0) {
+    lines.push(`tools: ${ag.tools.map(t => String(t).trim()).filter(Boolean).join(", ")}`);
+  }
+  return `---\n${lines.join("\n")}\n---\n\n${String(ag.prompt || "").trim()}\n`;
+}
+
+function openCodeActionForTool(tool) {
+  const name = String(tool || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+  switch (name) {
+    case "read": return "read";
+    case "grep": case "search": return "grep";
+    case "glob": return "glob";
+    case "write": case "edit": case "multiedit": case "patch": case "notebookedit": return "edit";
+    case "bash": case "shell": case "exec": return "shell";
+    case "webfetch": case "fetch": return "webfetch";
+    case "websearch": return "websearch";
+    case "skill": return "skill";
+    case "task": case "agent": case "subagent": return "subagent";
+    default: return "";
+  }
+}
+
+function renderOpenCodePermissions(ag) {
+  const allowed = [...new Set((Array.isArray(ag.tools) ? ag.tools : []).map(openCodeActionForTool).filter(Boolean))];
+  const denied = [...new Set((Array.isArray(ag.disallowedTools) ? ag.disallowedTools : []).map(openCodeActionForTool).filter(Boolean))];
+  if (allowed.length === 0 && denied.length === 0) return "";
+  const rules = [];
+  if (allowed.length > 0) rules.push({action: "*", resource: "*", effect: "deny"});
+  for (const action of allowed) rules.push({action, resource: "*", effect: "allow"});
+  for (const action of denied) rules.push({action, resource: "*", effect: "deny"});
+  const lines = ["permissions:"];
+  for (const rule of rules) {
+    lines.push(`  - action: ${rule.action}`, `    resource: ${JSON.stringify(rule.resource)}`, `    effect: ${rule.effect}`);
+  }
+  return lines.join("\n");
+}
+
+function renderOpenCodeSubagent(ag, safeId) {
+  const lines = [
+    `name: ${safeId}`,
+    `description: ${JSON.stringify(String(ag.description || "").replace(/[\r\n]/g, " "))}`,
+    "mode: subagent",
+  ];
+  const model = String(ag.model || "").trim();
+  if (model.includes("/")) lines.push(`model: ${model}`);
+  if (Number(ag.maxTurns) > 0) lines.push(`steps: ${Math.min(200, Math.round(Number(ag.maxTurns)))}`);
+  const permissions = renderOpenCodePermissions(ag);
+  if (permissions) lines.push(permissions);
+  return `---\n${lines.join("\n")}\n---\n\n${String(ag.prompt || "").trim()}\n`;
+}
+
+async function syncSubagentDir(dir, items, render) {
   await fs.mkdir(dir, {recursive: true});
   const desired = new Set();
   for (const ag of items) {
     const safeId = sanitizeId(ag.id || ag.name);
     const fname = `solbraid-${safeId}.md`;
     desired.add(fname);
-    const fmLines = [
-      `name: ${String(ag.name || safeId).replace(/[\r\n]/g, " ")}`,
-      `description: ${String(ag.description || "").replace(/[\r\n]/g, " ")}`,
-    ];
-    if (ag.model && String(ag.model).trim()) fmLines.push(`model: ${String(ag.model).trim()}`);
-    if (Array.isArray(ag.tools) && ag.tools.length > 0) {
-      fmLines.push(`tools: ${ag.tools.map(t => String(t).trim()).filter(Boolean).join(", ")}`);
-    }
-    if (Array.isArray(ag.disallowedTools) && ag.disallowedTools.length > 0) {
-      fmLines.push(`disallowedTools: ${ag.disallowedTools.map(t => String(t).trim()).filter(Boolean).join(", ")}`);
-    }
-    if (ag.permissionMode && String(ag.permissionMode).trim()) {
-      fmLines.push(`permissionMode: ${String(ag.permissionMode).trim()}`);
-    }
-    if (Number(ag.maxTurns) > 0) {
-      fmLines.push(`maxTurns: ${Math.min(200, Math.round(Number(ag.maxTurns)))}`);
-    }
-    const body = `---\n${fmLines.join("\n")}\n---\n\n${String(ag.prompt || "").trim()}\n`;
-    await writeAtomic(path.join(dir, fname), body, 0o644);
+    await writeAtomic(path.join(dir, fname), render(ag, safeId), 0o644);
   }
   const existing = await fs.readdir(dir).catch(() => []);
   for (const f of existing) {
@@ -556,10 +785,15 @@ async function syncCodexSubagentDir(dir, items) {
 async function syncAllSubagents(registry) {
   const all = (registry.subagents || []).filter(a => a && a.enabled !== false && String(a.name || "").trim());
   const globalItems = all.filter(a => !a.scope || a.scope === "global");
+  const env = await loadEffectiveUserEnv().catch(() => ({}));
+  const ompDir = ompAgentDirectory(env);
+  const openCodeDir = openCodeConfigDirectory(env);
   const forTarget = (list, agentId) => list.filter(a => matchesTarget(a.targets, agentId));
-  const c1 = await syncSubagentDir(CLAUDE_AGENTS_DIR, forTarget(globalItems, "claude"));
+  const c1 = await syncSubagentDir(CLAUDE_AGENTS_DIR, forTarget(globalItems, "claude"), renderClaudeSubagent);
   const c2 = await syncCodexSubagentDir(CODEX_AGENTS_DIR, forTarget(globalItems, "codex"));
-  const c3 = await syncSubagentDir(SHARED_AGENTS_DIR, forTarget(globalItems, "antigravity"));
+  const c3 = await syncSubagentDir(SHARED_AGENTS_DIR, forTarget(globalItems, "antigravity"), renderClaudeSubagent);
+  const c4 = await syncSubagentDir(path.join(openCodeDir, "agents"), forTarget(globalItems, "opencode2"), renderOpenCodeSubagent);
+  const c5 = await syncSubagentDir(path.join(ompDir, "agents"), forTarget(globalItems, "omp"), renderOmpSubagent);
   const projectDirs = new Set(
     (registry.subagents || [])
       .map(a => (typeof a?.scope === "string" && a.scope.startsWith("project:")) ? a.scope.slice("project:".length).trim() : "")
@@ -569,11 +803,16 @@ async function syncAllSubagents(registry) {
     const okDir = await fs.stat(dir).then(s => s.isDirectory()).catch(() => false);
     if (!okDir) continue;
     const pItems = all.filter(a => a.scope === `project:${dir}`);
-    await syncSubagentDir(path.join(dir, ".claude", "agents"), forTarget(pItems, "claude")).catch(() => {});
+    await syncSubagentDir(path.join(dir, ".claude", "agents"), forTarget(pItems, "claude"), renderClaudeSubagent).catch(() => {});
     await syncCodexSubagentDir(path.join(dir, ".codex", "agents"), forTarget(pItems, "codex")).catch(() => {});
-    await syncSubagentDir(path.join(dir, ".agents", "agents"), forTarget(pItems, "antigravity")).catch(() => {});
+    await syncSubagentDir(path.join(dir, ".agents", "agents"), forTarget(pItems, "antigravity"), renderClaudeSubagent).catch(() => {});
+    await syncSubagentDir(path.join(dir, ".opencode", "agents"), forTarget(pItems, "opencode2"), renderOpenCodeSubagent).catch(() => {});
+    await syncSubagentDir(path.join(dir, ".omp", "agents"), forTarget(pItems, "omp"), renderOmpSubagent).catch(() => {});
   }
-  return {claudeSubagents: c1, codexSubagents: c2, antigravitySubagents: c3};
+  return {
+    claudeSubagents: c1, codexSubagents: c2, antigravitySubagents: c3,
+    openCodeSubagents: c4, ompSubagents: c5,
+  };
 }
 
 function hookEntryFingerprint(event, entry) {
@@ -592,6 +831,7 @@ async function syncHooksJsonFile(filePath, items, managedState) {
       if (hooksObj[ev].length === 0) delete hooksObj[ev];
     }
   }
+  const isClaudeSettings = filePath === CLAUDE_SETTINGS_FILE || /[\\/]\.claude[\\/]settings\.json$/.test(filePath);
   const nextManaged = [];
   for (const h of items) {
     const ev = String(h.event || "PreToolUse").trim();
@@ -602,6 +842,7 @@ async function syncHooksJsonFile(filePath, items, managedState) {
     const entry = {
       ...(matcher ? {matcher} : {}),
       hooks: [{type: "command", command: String(h.command || ""), timeout: timeoutSec}],
+      ...(isClaudeSettings ? {_solbraidManaged: true} : {}),
     };
     hooksObj[ev].push(entry);
     nextManaged.push(hookEntryFingerprint(ev, entry));
@@ -851,7 +1092,7 @@ description: Solbraid Host 插件微内核开发与自进化升级指南（Phase
 - 电脑端启动 \`node pc-agent/solbraid-pc-agent.mjs\`（Windows 可运行 \`pc-agent/start-windows.ps1\`，自动配置 USB \`adb reverse tcp:29840 tcp:29840\`），调用 \`solbraid_pc_hosts(action="add", ...)\` 配对后即可全功能操控 Windows / macOS / Linux：
   - **主机与唤醒**：\`solbraid_pc_hosts\`（支持 \`lan / usb / ssh / public / relay\`、\`observe / operate / admin\` 三档权限、急停与审计）、\`solbraid_pc_wake\`（WoL 远程开机）
   - **视觉与桌面操控**：\`solbraid_pc_screenshot\`（原生多模态截图）、\`solbraid_pc_ui_tree\`（Windows UIA / macOS AX / Linux AT-SPI2）、\`solbraid_pc_window\`、\`solbraid_pc_mouse\`（支持 0..1000 归一化坐标）、\`solbraid_pc_keyboard\`（Unicode 直输与热键）
-  - **底层与协同**：\`solbraid_pc_shell\`、\`solbraid_pc_process\`、\`solbraid_pc_system\`、\`solbraid_pc_files\`（含手机↔电脑双向 pull/push）、\`solbraid_pc_clipboard\`、\`solbraid_pc_browser\`（Chrome/Edge CDP 接管）
+  - **底层与协同**：\`solbraid_pc_shell\`、\`solbraid_pc_process\`、\`solbraid_pc_system\`、\`solbraid_pc_files\`（含手机?电脑双向 pull/push）、\`solbraid_pc_clipboard\`、\`solbraid_pc_browser\`（Chrome/Edge CDP 接管）
 `;
 
 const BUILTIN_NATIVE_CTL_SKILL = `---
@@ -913,20 +1154,26 @@ async function syncSkillSymlinks(registry) {
   const sdkSkill = await ensureBuiltinPluginSdkSkill().catch(() => null);
   const nativeSkill = await ensureBuiltinNativeCtlSkill().catch(() => null);
   const builtinEntries = [nativeSkill, sdkSkill].filter(Boolean);
-  const codexEntries = [...builtinEntries];
+  // ~/.agents/skills is the shared cross-agent location read by Codex, Pi, OMP and OpenCode.
+  const sharedEntries = [...builtinEntries];
   const claudeEntries = [...builtinEntries];
   const agyEntries = [...builtinEntries];
   for (const sk of skills) {
     if (!sk.dirPath) continue;
     const safeId = sanitizeId(sk.id);
-    if (matchesTarget(sk.targets, "codex") || matchesTarget(sk.targets, "all")) codexEntries.push({safeId, dirPath: sk.dirPath});
-    if (matchesTarget(sk.targets, "claude") || matchesTarget(sk.targets, "all")) claudeEntries.push({safeId, dirPath: sk.dirPath});
-    if (matchesTarget(sk.targets, "antigravity") || matchesTarget(sk.targets, "all")) agyEntries.push({safeId, dirPath: sk.dirPath});
+    if (["codex", "pi", "omp", "opencode2"].some(agent => matchesTarget(sk.targets, agent))) {
+      sharedEntries.push({safeId, dirPath: sk.dirPath});
+    }
+    if (matchesTarget(sk.targets, "claude")) claudeEntries.push({safeId, dirPath: sk.dirPath});
+    if (matchesTarget(sk.targets, "antigravity")) agyEntries.push({safeId, dirPath: sk.dirPath});
   }
-  await syncSkillSymlinkDir(CODEX_SKILLS_DIR, codexEntries);
+  await syncSkillSymlinkDir(CODEX_SKILLS_DIR, sharedEntries);
   await syncSkillSymlinkDir(CLAUDE_SKILLS_DIR, claudeEntries);
   await syncSkillSymlinkDir(AGY_SKILLS_DIR, agyEntries);
-  return {codexSkills: codexEntries.length, claudeSkills: claudeEntries.length, antigravitySkills: agyEntries.length};
+  return {
+    codexSkills: sharedEntries.length, claudeSkills: claudeEntries.length, antigravitySkills: agyEntries.length,
+    piSkills: sharedEntries.length, ompSkills: sharedEntries.length, openCodeSkills: sharedEntries.length,
+  };
 }
 
 let extensionSyncTail = Promise.resolve();
@@ -938,19 +1185,31 @@ export function syncExtensions(payload) {
   return current;
 }
 
+/** 会话启动前刷新 Pi 的 mcp.json（registry + 当前工作目录的 project scope + 网页工具）。 */
+export function syncPiMcpConfig(options = {}) {
+  const current = extensionSyncTail.then(() => syncPiMcpConfigNow({
+    ...options,
+    webSearch: projectWebSearchConfig(options),
+  }));
+  extensionSyncTail = current.catch(() => {});
+  return current;
+}
+
 export function refreshCodexEnvironment() {
   const current = extensionSyncTail.then(async () => {
     const registry = await readJsonSafe(REGISTRY_FILE, {mcpServers: [], skills: [], plugins: [], instructions: [], subagents: [], hooks: []});
     const secrets = await readJsonSafe(SECRETS_FILE, {});
     const {count} = await syncCodexConfigToml(registry, secrets);
     await syncAntigravityMcpConfig(registry, secrets).catch(() => {});
+    await syncPiMcpConfigNow({registry, secrets}).catch(() => null);
     return count;
   });
   extensionSyncTail = current.catch(() => {});
   return current;
 }
 
-async function syncExtensionsNow({registry, secrets}) {
+async function syncExtensionsNow(payload) {
+  const {registry, secrets} = payload || {};
   const cleanReg = {
     mcpServers: Array.isArray(registry?.mcpServers) ? registry.mcpServers : [],
     skills: Array.isArray(registry?.skills) ? registry.skills : [],
@@ -966,11 +1225,20 @@ async function syncExtensionsNow({registry, secrets}) {
   const effectiveSecrets = secrets || (await readJsonSafe(SECRETS_FILE, {}));
   const {count: codexMcpCount, changed: codexConfigChanged} = await syncCodexConfigToml(cleanReg, effectiveSecrets);
   const antigravityMcpCount = await syncAntigravityMcpConfig(cleanReg, effectiveSecrets).catch(() => 0);
+  const piMcp = await syncPiMcpConfigNow({
+    registry: cleanReg,
+    secrets: effectiveSecrets,
+    webSearch: projectWebSearchConfig(payload),
+  }).catch(error => ({count: 0, changed: false, error: error?.message || String(error)}));
   const skillStats = await syncSkillSymlinks(cleanReg);
   const instrStats = await syncAllInstructions(cleanReg).catch(() => ({}));
   const subagentStats = await syncAllSubagents(cleanReg).catch(() => ({}));
   const hookStats = await syncAllHooks(cleanReg).catch(() => ({}));
-  return {ok: true, codexMcpCount, codexConfigChanged, antigravityMcpCount, ...skillStats, ...instrStats, ...subagentStats, ...hookStats};
+  return {
+    ok: true, codexMcpCount, codexConfigChanged, antigravityMcpCount,
+    piMcpCount: piMcp.count, piMcpChanged: piMcp.changed, ...(piMcp.error ? {piMcpError: piMcp.error} : {}),
+    ...skillStats, ...instrStats, ...subagentStats, ...hookStats,
+  };
 }
 
 /** 供不支持原生 Skill 发现的外部 CLI Agent 注入精简技能索引。 */

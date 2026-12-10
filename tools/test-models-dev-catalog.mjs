@@ -26,6 +26,31 @@ try {
   assert.equal(sameModelId("deepseek-v4p1"), "deepseek-v4-1");
   assert.equal(sameModelId("GPT-6 Sol"), "gpt-6-sol");
   assert.equal(sameModelId("qwen3-2507"), "qwen3-2507");
+  // A relay's channel tag is not the model's id (magpie's untagged).
+  assert.equal(sameModelId("[CM]DeepSeek-V4.1-Flash-1017"), "deepseek-v4-1-flash-1017");
+  assert.equal(sameModelId("[OC]DeepSeek-V4.1-Flash-1017"), "deepseek-v4-1-flash-1017");
+  assert.equal(sameModelId("[WB] deepseek-v4.1-flash"), "deepseek-v4-1-flash");
+  assert.equal(sameModelId("deepseek-v4.1-flash (WB)"), "deepseek-v4-1-flash");
+  assert.equal(sameModelId("DeepSeek-V4.1-Flash（WB）"), "deepseek-v4-1-flash");
+  assert.equal(sameModelId("deepseek-v4.1-flash [relay] (2)"), "deepseek-v4-1-flash");
+  // A bracket written onto the id may be a variant, and a window mark is
+  // not a channel tag.
+  assert.equal(sameModelId("deepseek-v4.1-flash[fast]"), "deepseek-v4-1-flash[fast]");
+  assert.ok(sameModelId("deepseek-v4.1-flash [1M]").endsWith("[1m]"));
+
+  for (const id of ["DeepSeek-V4.1-Flash-1017", "[CM]DeepSeek-V4.1-Flash-1017", "[OC]DeepSeek-V4.1-Flash-1017"]) {
+    const capability = modelsDevCapability({id: "relay", name: "混池"}, id);
+    assert.ok(capability, `${id} must match its model in models.dev`);
+    assert.ok(capability.contextWindow >= 500_000, `${id}: window ${capability.contextWindow}`);
+    assert.ok(capability.maxOutputTokens >= 64_000, `${id}: output ${capability.maxOutputTokens}`);
+    assert.ok(capability.inputTypes.includes("image"), `${id}: ${capability.inputTypes}`);
+    assert.equal(capability.supportsReasoning, true, id);
+  }
+  for (const id of ["[WB] deepseek-v4.1-flash", "deepseek-v4.1-flash (WB)", "deepseek-v4.1-flash [relay] (2)"]) {
+    const capability = modelsDevCapability({id: "relay"}, id);
+    assert.ok(capability?.contextWindow >= 500_000, `${id} must match its model`);
+    assert.ok(capability?.maxOutputTokens >= 64_000, `${id}: output`);
+  }
 
   const normalized = normalizeModelsDevCatalog({
     fixture: {

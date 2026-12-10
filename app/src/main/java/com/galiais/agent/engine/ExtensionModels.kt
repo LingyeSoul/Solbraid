@@ -170,7 +170,7 @@ data class ManagedPlugin(
     }
 }
 
-/** 资源库托管全局/项目级指令块（自动无损同步至 CLAUDE.md / AGENTS.md / GEMINI.md，保留手写内容）。 */
+/** 资源库托管全局/项目级指令块（自动无损同步至 CLAUDE.md / AGENTS.md / GEMINI.md 及各 Agent 原生指令文件，保留手写内容）。 */
 @Immutable
 data class ManagedInstruction(
     val id: String,
@@ -210,7 +210,7 @@ data class ManagedInstruction(
     }
 }
 
-/** 资源库托管子代理定义（自动投影到 .claude/agents / .codex/agents / .agents/agents，支持完整 Frontmatter）。 */
+/** 资源库托管子代理定义（自动投影到 .claude/agents / .codex/agents / .agents/agents / .opencode/agents / .omp/agents，支持完整 Frontmatter）。 */
 @Immutable
 data class ManagedSubagent(
     val id: String,

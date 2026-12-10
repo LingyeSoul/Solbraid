@@ -80,6 +80,8 @@ class ExtensionRepository(
             val payload = jsonOf(
                 "registry" to registryFlow.value.toJson(),
                 "secrets" to settings.exportExtensionSecretsJson(),
+                "webSearchEnabled" to settings.state.value.webSearchEnabled,
+                "webSearchConfig" to settings.webSearchProxyConfig(),
             )
             val res = runtime.hubRequest("extensions/sync", payload, timeoutMs = 20_000)
             check(res.optBoolean("ok")) { res.str("message") ?: "扩展同步失败" }

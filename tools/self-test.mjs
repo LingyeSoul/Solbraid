@@ -1528,6 +1528,11 @@ async function testSelfEvolvingPluginPipeline() {
       const geminiNative = JSON.parse(fs.readFileSync(path.join(tmpHome, ".gemini", "config", "mcp_config.json"), "utf8"));
       assert.equal(geminiNative.mcpServers?.solbraid_plugin_ctl, undefined, "native mode must NOT inject solbraid_plugin_ctl into Antigravity");
       assert.equal(geminiNative.mcpServers?.["solbraid-delegation"], undefined, "native mode must prune stale solbraid-delegation");
+      // Pi 只认原生 mcp.json（pi-acp 丢弃 ACP mcpServers），托管服务器必须落到这里
+      const piNativeFile = path.join(tmpHome, ".pi", "agent", "mcp.json");
+      const piNative = JSON.parse(fs.readFileSync(piNativeFile, "utf8"));
+      assert.equal(piNative.mcpServers?.solbraid_custom_demo?.command, "echo", "native mode must project user MCP into Pi's mcp.json");
+      assert.deepEqual(piNative.mcpServers?.solbraid_custom_demo?.args, ["hi"]);
       assert.ok(fs.existsSync(path.join(tmpHome, ".galiais", "extensions", "builtin-skills", "plugin-sdk", "SKILL.md")));
       assert.ok(fs.existsSync(path.join(tmpHome, ".galiais", "extensions", "builtin-skills", "native-ctl", "SKILL.md")));
 
@@ -1538,6 +1543,8 @@ async function testSelfEvolvingPluginPipeline() {
       assert.ok(codexToml.includes("tool_timeout_sec = 900"), "compat mode solbraid_plugin_ctl must use 900s timeout");
       const geminiMcp = JSON.parse(fs.readFileSync(path.join(tmpHome, ".gemini", "config", "mcp_config.json"), "utf8"));
       assert.ok(geminiMcp.mcpServers?.solbraid_plugin_ctl, "compat mode Antigravity mcp_config.json must include solbraid_plugin_ctl");
+      const piCompat = JSON.parse(fs.readFileSync(path.join(tmpHome, ".pi", "agent", "mcp.json"), "utf8"));
+      assert.ok(piCompat.mcpServers?.solbraid_plugin_ctl, "compat mode must project solbraid_plugin_ctl into Pi's mcp.json");
       const claudeMcps = await extSyncMod.loadMcpServersForClaude();
       assert.ok(claudeMcps.solbraid_plugin_ctl, "compat mode Claude MCP loader must include solbraid_plugin_ctl");
       const acpMcps = await extSyncMod.loadMcpServersForAcp("antigravity", wsDir);
@@ -5278,4 +5285,6 @@ await testDownloadableAgentNpmUninstall();
 const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();
 await testDesktopParity();
+await import("./test-pi-mcp-sync.mjs");
+await import("./test-resource-projection.mjs");
 console.log("ALL_SELF_TESTS_PASSED");

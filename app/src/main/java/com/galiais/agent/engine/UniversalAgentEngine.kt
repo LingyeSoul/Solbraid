@@ -3023,6 +3023,8 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             "agentName" to if (isAgy) st.antigravityAgent else null,
             "transport" to if (isAgy) st.antigravityTransport else "acp",
             "allowDelegation" to options.allowDelegation,
+            "webSearchEnabled" to st.webSearchEnabled,
+            "webSearchConfig" to settings.webSearchProxyConfig(),
             "provider" to hub.providerPayload(kind.id, resolvedProviderId, resolvedModel),
             "apiKey" to directApiKey,
         ))

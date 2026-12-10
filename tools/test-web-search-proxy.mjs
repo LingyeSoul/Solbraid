@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import {spawn} from "node:child_process";
+import {createInterface} from "node:readline";
+import {fileURLToPath} from "node:url";
 import {normalizeWebSearchConfig, webSearch, webSearchConfigured, createWebSearchMcpHandler, MAX_SEARCH_COUNT} from "../runtime/web-search-proxy.mjs";
 
 const received = [];
@@ -160,6 +163,45 @@ try {
   const noMethod = await handle({jsonrpc: "2.0", id: 5, method: "resources/list"});
   assert.equal(noMethod.error.code, -32601);
   assert.equal(await handle({jsonrpc: "2.0", method: "notifications/initialized"}), null, "notifications are not answered");
+
+  // stdio MCP 包装层：Pi 等外部 Agent 通过换行分隔的 JSON-RPC 调用同一组宿主工具。
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../runtime/web-tools-mcp.mjs", import.meta.url))], {
+    env: {...process.env, SOLBRAID_WEB_SEARCH_CONFIG: JSON.stringify({api: "tavily", key: "good-key", url: `${base}/search`})},
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const pending = new Map();
+  let rpcId = 0;
+  const lines = createInterface({input: child.stdout});
+  lines.on("line", line => {
+    let message;
+    try { message = JSON.parse(line); } catch { return; }
+    const resolve = pending.get(message.id);
+    if (resolve) {
+      pending.delete(message.id);
+      resolve(message);
+    }
+  });
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const id = ++rpcId;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`MCP 超时：${method} ${stderr}`)); }, 5000);
+    pending.set(id, message => { clearTimeout(timer); resolve(message); });
+    child.stdin.write(JSON.stringify({jsonrpc: "2.0", id, method, params}) + "\n");
+  });
+  try {
+    const initStdio = await rpc("initialize", {protocolVersion: "2025-06-18"});
+    assert.equal(initStdio.result.serverInfo.name, "solbraid-websearch");
+    const listedStdio = await rpc("tools/list");
+    assert.deepEqual(listedStdio.result.tools.map(tool => tool.name), ["web_search", "web_fetch"]);
+    const calledStdio = await rpc("tools/call", {name: "web_search", arguments: {query: "stdio mcp", count: 2}});
+    assert(calledStdio.result.content[0].text.includes("Release notes"), "the stdio server must run the host search");
+    const resourcesStdio = await rpc("resources/list");
+    assert.deepEqual(resourcesStdio.result.resources, [], "Pi probes resources/list; answer with an empty list");
+  } finally {
+    child.stdin.end();
+    child.kill("SIGTERM");
+  }
 
   console.log("web-search-proxy: ok");
 } finally {

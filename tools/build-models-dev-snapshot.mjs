@@ -1,4 +1,4 @@
-// Refresh runtime/models-dev.json.gz from models.dev.
+// Refresh runtime/models-dev.bin from models.dev.
 //
 //   node tools/build-models-dev-snapshot.mjs                 # fetch api.json
 //   node tools/build-models-dev-snapshot.mjs /path/api.json  # use a local copy
@@ -12,7 +12,7 @@ import {fileURLToPath} from "node:url";
 import {normalizeModelsDevCatalog} from "../runtime/models-dev-catalog.mjs";
 
 const DEFAULT_URL = "https://models.dev/api.json";
-const output = fileURLToPath(new URL("../runtime/models-dev.json.gz", import.meta.url));
+const output = fileURLToPath(new URL("../runtime/models-dev.bin", import.meta.url));
 const input = process.argv[2] || DEFAULT_URL;
 const raw = /^https?:\/\//i.test(input)
   ? await (await fetch(input, {headers: {accept: "application/json"}})).json()

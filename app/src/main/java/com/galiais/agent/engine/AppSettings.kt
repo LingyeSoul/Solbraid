@@ -1108,6 +1108,13 @@ class AppSettings(context: Context) {
         putOrRemove("webSearch.url", value?.trim()?.takeIf { it.isNotEmpty() })
     }
     fun webSearchApiKey(): String? = prefs.getString(SECRET_PREFIX + "webSearch.apiKey", null)?.let(::decrypt)
+
+    /** 宿主侧网页工具的运行配置；关闭或未选 API 时返回 null（外部 ACP Agent 据此撤下 web_search/web_fetch）。 */
+    fun webSearchProxyConfig(): JSONObject? {
+        val st = state.value
+        if (!st.webSearchEnabled || st.webSearchApi == "none") return null
+        return jsonOf("api" to st.webSearchApi, "url" to st.webSearchUrl, "key" to webSearchApiKey())
+    }
     fun setWebSearchApiKey(value: String?) {
         val key = value?.trim()?.takeIf { it.isNotEmpty() }
         require(key == null || (key.length <= 4096 && !key.contains('\n') && !key.contains('\r'))) { "搜索 API Key 格式无效" }

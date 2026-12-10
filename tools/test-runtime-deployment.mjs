@@ -9,6 +9,12 @@ export async function testRuntimeDeployment() {
   if (process.platform === "win32") return;
   const runtime = fileURLToPath(new URL("../runtime/", import.meta.url));
   const manifest = JSON.parse(fs.readFileSync(path.join(runtime, "components.json"), "utf8"));
+  // AGP decompresses a ".gz" asset and drops the suffix; a runtime file
+  // shipped under such a name is missing from the guest runtime.
+  assert.ok(!manifest.runtimeFiles.some(name => name.endsWith(".gz")),
+    "runtime files must not end in .gz: Android's asset step renames them");
+  assert.ok(manifest.runtimeFiles.includes("models-dev.bin"), "models.dev snapshot must ship with the runtime");
+  assert.ok(fs.existsSync(path.join(runtime, "models-dev.bin")), "models-dev.bin must exist");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-deploy-test-"));
   try {
     const source = path.join(home, "source");
