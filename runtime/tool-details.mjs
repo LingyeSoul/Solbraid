@@ -14,9 +14,25 @@ function meaningfulToolKeys(value) {
   return Object.keys(value).filter(key => !TOOL_TRANSPORT_KEYS.has(key));
 }
 
+// Pi and OMP return tool results as `{content, details}` envelopes: content is
+// the model-visible output, details is client bookkeeping (timings, cwd,
+// traces). Rendering the envelope verbatim hides the real output behind JSON.
+const TOOL_RESULT_ENVELOPE_KEYS = new Set(["content", "details", "isError"]);
+
+function isToolResultEnvelope(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return keys.includes("content") && keys.includes("details") &&
+    keys.every(key => TOOL_RESULT_ENVELOPE_KEYS.has(key));
+}
+
 export function toolValueText(value) {
   if (value == null) return "";
   if (typeof value === "string") {
+    if (value.trimStart().startsWith("{") && value.includes('"details"')) {
+      const parsed = toolInputObject(value);
+      if (isToolResultEnvelope(parsed)) return toolValueText(parsed.content);
+    }
     if (!value.includes('"metadata"')) return value;
     const parsed = toolInputObject(value);
     // Only a pure transport envelope is dropped; real JSON content that happens
@@ -27,6 +43,7 @@ export function toolValueText(value) {
   }
   if (Array.isArray(value)) return value.map(toolValueText).filter(Boolean).join("\n");
   if (typeof value !== "object") return String(value);
+  if (isToolResultEnvelope(value)) return toolValueText(value.content);
   const keys = meaningfulToolKeys(value);
   if (keys.length === 0) return "";
   if (keys.length !== Object.keys(value).length) {
@@ -35,6 +52,7 @@ export function toolValueText(value) {
   }
   const type = String(value.type || "").toLowerCase();
   if (type === "diff") return "";
+  if (type === "terminal") return "";
   if (type === "image" || type === "audio") return `[${type}]${value.mimeType ? ` ${value.mimeType}` : ""}`;
   if (type === "content") return toolValueText(value.content ?? value.text);
   if (type === "resource") return toolValueText(value.resource?.text ?? value.resource?.uri);

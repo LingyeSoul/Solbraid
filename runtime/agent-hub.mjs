@@ -4308,6 +4308,16 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
     : ["cancelled", "canceled", "declined"].includes(statusValue) ? "declined"
     : statusValue ? "running" : existing?.status || "running";
   const contentBlocks = Array.isArray(upd.content) ? upd.content : [];
+  const meta = upd._meta && typeof upd._meta === "object" ? upd._meta : {};
+  const terminalInfo = meta.terminal_info && typeof meta.terminal_info === "object" ? meta.terminal_info : null;
+  const terminalOutputMeta = meta.terminal_output && typeof meta.terminal_output === "object" ? meta.terminal_output : null;
+  const terminalOutput = typeof terminalOutputMeta?.data === "string" ? terminalOutputMeta.data : "";
+  const terminalExit = meta.terminal_exit && typeof meta.terminal_exit === "object" ? meta.terminal_exit : null;
+  const terminalEvent = Boolean(terminalInfo || terminalOutputMeta || terminalExit ||
+    contentBlocks.some(b => String(b?.type || "").toLowerCase() === "terminal"));
+  if (!turn.terminalToolIds) turn.terminalToolIds = new Set();
+  if (terminalEvent) turn.terminalToolIds.add(tid);
+  const terminalCall = turn.terminalToolIds.has(tid);
   const diffs = [];
   for (const b of contentBlocks) {
     if (String(b?.type || "").toLowerCase() === "diff" && b.path) {
@@ -4325,8 +4335,13 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
   }
   const outputText = toolOutputText(upd.rawOutput, contentBlocks);
   const inputText = upd.rawInput == null ? "" : typeof upd.rawInput === "string" ? upd.rawInput : JSON.stringify(upd.rawInput);
-  const command = rawInput?.command || rawInput?.cmd || rawInput?.CommandLine;
-  const cwd = rawInput?.cwd || rawInput?.Cwd;
+  // pi-acp carries the shell command in `title` and puts bash output/exit code in `_meta`.
+  const command = rawInput?.command || rawInput?.cmd || rawInput?.CommandLine
+    || (terminalCall ? commandTitleFromAcp(upd.title) : "");
+  const cwd = rawInput?.cwd || rawInput?.Cwd || terminalInfo?.cwd;
+  const terminalExitCode = typeof terminalExit?.exit_code === "number" ? terminalExit.exit_code
+    : typeof terminalExit?.exitCode === "number" ? terminalExit.exitCode : undefined;
+  const initialResult = outputText ? outputText.slice(0, 24_000) : terminalOutput.slice(0, 24_000);
   if (existing) {
     if (title) existing.name = title;
     if (kindStr) existing.kind = kindStr;
@@ -4334,6 +4349,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
     if (command) existing.command = String(command).slice(0, 4000);
     if (cwd) existing.cwd = String(cwd);
     if (outputText) existing.result = outputText.slice(0, 24_000);
+    if (terminalOutput) existing.result = `${existing.result || ""}${terminalOutput}`.slice(0, 24_000);
     if (diffs.length) existing.diffs = diffs;
     existing.status = status;
     if (status === "completed" || status === "failed") {
@@ -4343,6 +4359,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       const ec = upd.rawOutput.exitCode ?? upd.rawOutput.exit_code;
       if (typeof ec === "number") existing.exitCode = ec;
     }
+    if (typeof terminalExitCode === "number") existing.exitCode = terminalExitCode;
   } else {
     const rec = {
       id: tid,
@@ -4351,15 +4368,27 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       command: command ? String(command).slice(0, 4000) : undefined,
       cwd: cwd ? String(cwd) : undefined,
       input: inputText.slice(0, 12_000),
-      result: outputText ? outputText.slice(0, 24_000) : "",
+      result: initialResult,
       diffs,
       status,
       startedAtMs: now,
       ts: now,
+      ...(typeof terminalExitCode === "number" ? {exitCode: terminalExitCode} : {}),
     };
     turn.toolMap.set(tid, rec);
     turn.timelineOrder.push({type: "tool", ref: rec});
   }
+  if (status === "completed" || status === "failed" || status === "declined") turn.terminalToolIds.delete(tid);
+}
+
+const GENERIC_COMMAND_TITLES = new Set([
+  "bash", "run_command", "run_command_line", "run_shell_command", "shell_command",
+]);
+
+function commandTitleFromAcp(title) {
+  const clean = typeof title === "string" ? title.trim() : "";
+  if (!clean) return "";
+  return GENERIC_COMMAND_TITLES.has(clean.toLowerCase().replace(/[- ]/g, "_")) ? "" : clean;
 }
 
 function isSyntheticHubContinuation(text) {

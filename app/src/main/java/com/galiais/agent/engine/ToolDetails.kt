@@ -9,6 +9,48 @@ internal fun toolInputObject(value: Any?): JSONObject? = when (value) {
     else -> null
 }
 
+/** pi-acp streams bash output through ACP terminal metadata instead of rawOutput/content blocks. */
+internal data class AcpTerminalEvent(
+    val outputDelta: String?,
+    val exitCode: Int?,
+    val cwd: String?,
+    val isTerminal: Boolean,
+)
+
+internal fun acpTerminalEvent(update: JSONObject, contentBlocks: List<JSONObject>): AcpTerminalEvent {
+    val meta = update.optJSONObject("_meta")
+    val info = meta?.optJSONObject("terminal_info")
+    val outputObject = meta?.optJSONObject("terminal_output")
+    val output = outputObject?.str("data")?.takeIf { it.isNotEmpty() }
+    val exit = meta?.optJSONObject("terminal_exit")
+    val exitCode = exit?.let { value ->
+        when {
+            !value.isNull("exit_code") && value.has("exit_code") -> value.optInt("exit_code")
+            !value.isNull("exitCode") && value.has("exitCode") -> value.optInt("exitCode")
+            else -> null
+        }
+    }
+    val hasTerminalBlock = contentBlocks.any { it.optString("type").equals("terminal", ignoreCase = true) }
+    return AcpTerminalEvent(
+        outputDelta = output,
+        exitCode = exitCode,
+        cwd = info?.cleanStr("cwd"),
+        isTerminal = hasTerminalBlock || info != null || outputObject != null || exit != null,
+    )
+}
+
+private val GENERIC_COMMAND_TITLES = setOf(
+    "bash", "run_command", "run_command_line", "run_shell_command", "shell_command",
+)
+
+/** pi-acp carries the shell command in `title`; generic tool names must not overwrite it. */
+internal fun acpCommandTitle(title: String?, hasRawCommand: Boolean): String? {
+    val clean = title?.trim().orEmpty()
+    if (clean.isEmpty() || hasRawCommand) return null
+    val normalized = clean.lowercase().replace('-', '_').replace(' ', '_')
+    return clean.takeUnless { normalized in GENERIC_COMMAND_TITLES }
+}
+
 // ACP tool adapters (OpenCode among them) put transport bookkeeping in a
 // `metadata` wrapper and the real output in content blocks. The wrapper is
 // not model output, so it must never reach the timeline.
@@ -17,11 +59,25 @@ private val TOOL_TRANSPORT_KEYS = setOf("metadata", "status", "truncated", "exit
 private fun meaningfulToolKeys(value: JSONObject): List<String> =
     value.keys().asSequence().filterNot { it in TOOL_TRANSPORT_KEYS }.toList()
 
+// Pi and OMP wrap tool results as `{content, details}`: content is the
+// model-visible output and details is client bookkeeping (timings, cwd,
+// traces). The envelope must never be rendered as JSON in the timeline.
+private val TOOL_RESULT_ENVELOPE_KEYS = setOf("content", "details", "isError")
+
+private fun isToolResultEnvelope(value: JSONObject): Boolean {
+    val keys = value.keys().asSequence().toSet()
+    return "content" in keys && "details" in keys && keys.all { it in TOOL_RESULT_ENVELOPE_KEYS }
+}
+
 /** Tool results may contain structured errors, embedded resources or both output streams. */
 internal fun toolValueText(value: Any?): String {
     when (value) {
         null, JSONObject.NULL -> return ""
         is String -> {
+            if (value.trimStart().startsWith("{") && value.contains("\"details\"")) {
+                val parsed = runCatching { JSONObject(value) }.getOrNull()
+                if (parsed != null && isToolResultEnvelope(parsed)) return toolValueText(parsed.opt("content"))
+            }
             if (!value.contains("\"metadata\"")) return value
             val parsed = runCatching { JSONObject(value) }.getOrNull()
             // Only a pure transport envelope is dropped; real JSON content that
@@ -31,6 +87,7 @@ internal fun toolValueText(value: Any?): String {
         is JSONArray -> return (0 until value.length()).map { toolValueText(value.opt(it)) }
             .filter { it.isNotBlank() }.joinToString("\n")
         is JSONObject -> {
+            if (isToolResultEnvelope(value)) return toolValueText(value.opt("content"))
             val keys = meaningfulToolKeys(value)
             if (keys.isEmpty()) return ""
             if (keys.size != value.length()) {
@@ -39,6 +96,7 @@ internal fun toolValueText(value: Any?): String {
             }
             return when (value.optString("type").lowercase()) {
                 "diff" -> ""
+                "terminal" -> ""
                 "image", "inputimage", "image_url" -> "[图片]"
                 "audio" -> "[音频]"
                 "content" -> toolValueText(value.opt("content")?.takeUnless { it == JSONObject.NULL } ?: value.str("text"))

@@ -191,6 +191,7 @@ class AgentHubController(val repo: ConversationRepository) {
     private val activeThoughtMsgId = mutableMapOf<ConversationKey, String>()
     private val interceptedMetaTools = mutableMapOf<ConversationKey, AcpPlanToolTracker>()
     private val commandStartedAt = mutableMapOf<String, Long>()
+    private val terminalAcpCalls = mutableMapOf<ConversationKey, MutableSet<String>>()
     private val adapters = mutableMapOf<String, UniversalAgentAdapter>()
     private val networkMutex = Mutex()
     private val aptMutex = Mutex()
@@ -650,6 +651,7 @@ class AgentHubController(val repo: ConversationRepository) {
         activeStreamMsgId.clear()
         activeThoughtMsgId.clear()
         commandStartedAt.clear()
+        terminalAcpCalls.clear()
     }
 
     private fun parseStatus(obj: JSONObject) = AgentRuntimeStatus(
@@ -1285,6 +1287,7 @@ class AgentHubController(val repo: ConversationRepository) {
         activeStreamMsgId.remove(key)
         activeThoughtMsgId.remove(key)
         interceptedMetaTools.remove(key)
+        terminalAcpCalls.remove(key)
     }
 
     internal fun addTurnNotice(key: ConversationKey, notice: TimelineItem.Notice) {
@@ -2103,8 +2106,8 @@ class AgentHubController(val repo: ConversationRepository) {
                 clearTransientNetworkFocusIfPresent(repo, key)
                 val callId = update.str("toolCallId") ?: ("tool-" + newId())
                 val existing = repo.findItem(key, callId)
-                val title = update.str("title")?.takeIf { it.isNotBlank() }
-                    ?: (existing as? TimelineItem.ToolCall)?.name.orEmpty()
+                val incomingTitle = update.str("title")?.takeIf { it.isNotBlank() }
+                val title = incomingTitle ?: (existing as? TimelineItem.ToolCall)?.name.orEmpty()
                 val kindStr = update.str("kind")?.takeIf { it.isNotBlank() }?.lowercase()
                     ?: (existing as? TimelineItem.ToolCall)?.kind.orEmpty()
                 val rawInputObj = toolInputObject(update.opt("rawInput"))
@@ -2142,6 +2145,9 @@ class AgentHubController(val repo: ConversationRepository) {
                     ?: update.optJSONArray("locations")?.takeIf { it.length() > 0 }?.let { jsonOf("locations" to it).toString() }.orEmpty()
                 val rawOutputAny = update.opt("rawOutput")?.takeUnless { it == JSONObject.NULL }
                 val contentBlocks = update.arr("content").objects()
+                val terminal = acpTerminalEvent(update, contentBlocks)
+                val terminalCalls = terminalAcpCalls.getOrPut(key) { mutableSetOf() }
+                if (terminal.isTerminal) terminalCalls.add(callId)
                 val diffBlocks = extractAcpFileDiffs(kindStr, rawInputObj, contentBlocks)
                 val outputText = extractAcpOutputText(rawOutputAny, contentBlocks)
 
@@ -2166,7 +2172,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 // Keep edit calls with no diff as tools so their parameters and errors remain visible.
                 val isFileEdit = existing is TimelineItem.FileEdit || diffBlocks.isNotEmpty()
                 val rawCommand = rawInputObj?.str("command") ?: rawInputObj?.str("cmd") ?: rawInputObj?.str("CommandLine")
-                val isCommand = existing is TimelineItem.CommandRun || (!isFileEdit && (kindStr == "execute" || rawCommand != null))
+                val isCommand = existing is TimelineItem.CommandRun || (!isFileEdit && (kindStr == "execute" || rawCommand != null || terminal.isTerminal))
 
                 when {
                     isFileEdit -> {
@@ -2174,17 +2180,32 @@ class AgentHubController(val repo: ConversationRepository) {
                     }
                     isCommand -> {
                         commandStartedAt.putIfAbsent(callId, System.currentTimeMillis())
-                        val cmd = rawCommand ?: (existing as? TimelineItem.CommandRun)?.command ?: title.ifBlank { "执行命令" }
-                        val cmdCwd = rawInputObj?.str("cwd") ?: rawInputObj?.str("Cwd")
-                        val exitCode = (rawOutputAny as? JSONObject)?.let { o ->
+                        val titleCommand = if (terminal.isTerminal || callId in terminalCalls) {
+                            acpCommandTitle(incomingTitle, rawCommand?.isNotBlank() == true)
+                        } else null
+                        val previousCommand = (existing as? TimelineItem.CommandRun)?.command?.takeIf { it.isNotBlank() }
+                        val cmd = rawCommand?.takeIf { it.isNotBlank() } ?: titleCommand ?: previousCommand
+                            ?: title.ifBlank { "执行命令" }
+                        val cmdCwd = rawInputObj?.str("cwd") ?: rawInputObj?.str("Cwd") ?: terminal.cwd
+                            ?: (existing as? TimelineItem.CommandRun)?.cwd
+                        val exitCode = terminal.exitCode ?: (rawOutputAny as? JSONObject)?.let { o ->
                             if (o.has("exitCode")) o.optInt("exitCode") else if (o.has("exit_code")) o.optInt("exit_code") else null
                         } ?: if (st == ItemStatus.COMPLETED) 0 else null
                         val durMs = if (st == ItemStatus.COMPLETED || st == ItemStatus.FAILED) {
                             commandStartedAt.remove(callId)?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
                         } else null
-                        val output = outputText ?: (existing as? TimelineItem.ToolCall)?.result
+                        val previousOutput = (existing as? TimelineItem.CommandRun)?.output.orEmpty()
+                        // pi-acp streams bash output as `_meta.terminal_output.data` deltas.
+                        val output = when {
+                            terminal.outputDelta != null -> (previousOutput + terminal.outputDelta).takeLast(200_000)
+                            outputText != null -> outputText
+                            else -> previousOutput.ifBlank { (existing as? TimelineItem.ToolCall)?.result.orEmpty() }
+                        }
                         repo.upsertItem(key, TimelineItem.CommandRun(callId, cmd, cmdCwd,
-                            output.orEmpty().takeLast(200_000), exitCode, st, durationMs = durMs).preserveToolDetails(existing))
+                            output, exitCode, st, durationMs = durMs).preserveToolDetails(existing))
+                        if (st == ItemStatus.COMPLETED || st == ItemStatus.FAILED || st == ItemStatus.DECLINED) {
+                            terminalCalls.remove(callId)
+                        }
                     }
                     else -> {
                         val normalizedName = when (kindStr) {

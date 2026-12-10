@@ -71,6 +71,44 @@ export async function testToolDetails() {
   assert.equal(toolOutputText('{"metadata":{"owner":"app"},"value":42}'), '{"metadata":{"owner":"app"},"value":42}');
   assert.equal(toolOutputText({metadata: {status: "completed"}, output: "real output"}), "real output");
   assert.equal(toolOutputText({metadata: {status: "completed"}, stdout: "OUT", stderr: "ERR", exitCode: 0}), "OUT\nstderr:\nERR");
+
+  // Pi and OMP wrap the real output as {content, details}. Details are client
+  // bookkeeping; they must not turn every tool result into raw JSON.
+  const ompEnvelope = {
+    content: [{type: "text", text: "authheader.go\nbundled.go"}],
+    details: {wallTimeNoticeEmitted: false, timeoutSeconds: 300, wallTimeMs: 210, cwd: "/home/agent/workspace"},
+  };
+  const ompBlocks = [{type: "content", content: {type: "text", text: "authheader.go\nbundled.go"}}];
+  assert.equal(toolOutputText(ompEnvelope, ompBlocks), "authheader.go\nbundled.go");
+  assert.equal(toolOutputText(ompEnvelope), "authheader.go\nbundled.go");
+  assert.equal(toolOutputText(JSON.stringify(ompEnvelope)), "authheader.go\nbundled.go");
+  assert.equal(toolOutputText({content: [{type: "text", text: "Noted"}], details: {}, isError: true}), "Noted");
+  // Real JSON that merely shares these keys is output, not an envelope.
+  assert.equal(toolOutputText('{"content":"literal","details":{},"extra":1}'), '{"content":"literal","details":{},"extra":1}');
+  record(turn, "omp", {sessionUpdate: "tool_call", title: "grep", kind: "search", status: "in_progress", rawInput: {pattern: "auth"}}, 15);
+  record(turn, "omp", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: ompEnvelope, content: ompBlocks}, 16);
+  assert.equal(turn.toolMap.get("omp").result, "authheader.go\nbundled.go");
+
+  // pi-acp 0.0.36 streams bash through ACP terminal metadata: the actual command
+  // arrives in `title`, output deltas in `_meta.terminal_output.data`, and the
+  // exit code in `_meta.terminal_exit`.
+  record(turn, "pi-bash", {sessionUpdate: "tool_call", title: "bash", kind: "execute", status: "in_progress",
+    content: [{type: "terminal", terminalId: "pi-bash"}],
+    _meta: {terminal_info: {terminal_id: "pi-bash", cwd: "/workspace"}}}, 11);
+  record(turn, "pi-bash", {sessionUpdate: "tool_call_update", title: "printf HELLO", kind: "execute", status: "pending"}, 12);
+  record(turn, "pi-bash", {sessionUpdate: "tool_call_update", status: "in_progress",
+    _meta: {terminal_output: {terminal_id: "pi-bash", data: "HEL"}}}, 13);
+  record(turn, "pi-bash", {sessionUpdate: "tool_call_update", status: "in_progress",
+    _meta: {terminal_output: {terminal_id: "pi-bash", data: "LO\n"}}}, 14);
+  record(turn, "pi-bash", {sessionUpdate: "tool_call_update", status: "completed",
+    _meta: {terminal_exit: {terminal_id: "pi-bash", exit_code: 0, signal: null}}}, 15);
+  const piBash = JSON.parse(JSON.stringify(turn.toolMap.get("pi-bash")));
+  assert.equal(piBash.command, "printf HELLO");
+  assert.equal(piBash.cwd, "/workspace");
+  assert.equal(piBash.result, "HELLO\n");
+  assert.equal(piBash.exitCode, 0);
+  assert.equal(piBash.status, "completed");
+  assert.equal(toolOutputText(null, [{type: "terminal", terminalId: "pi-bash"}]), "");
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

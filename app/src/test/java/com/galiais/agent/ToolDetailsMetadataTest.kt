@@ -45,4 +45,20 @@ class ToolDetailsMetadataTest {
         assertEquals(raw, toolValueText(raw))
         assertEquals(raw, toolOutputText(raw))
     }
+
+    @Test fun ompToolResultEnvelopeKeepsContentOnly() {
+        val envelope = JSONObject()
+            .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", "authheader.go\nbundled.go")))
+            .put("details", JSONObject().put("wallTimeNoticeEmitted", false)
+                .put("timeoutSeconds", 300).put("cwd", "/home/agent/workspace"))
+        assertEquals("authheader.go\nbundled.go", toolValueText(envelope))
+        assertEquals("authheader.go\nbundled.go", toolOutputText(envelope, JSONArray()))
+        assertEquals("authheader.go\nbundled.go", toolValueText(envelope.toString()))
+        assertEquals("authheader.go\nbundled.go", toolValueText(JSONObject(envelope.toString()).put("isError", true)))
+
+        // Real JSON that merely shares these keys is output, not an envelope.
+        val literal = """{"content":"literal","details":{},"extra":1}"""
+        assertEquals(literal, toolValueText(literal))
+        assertEquals(literal, toolOutputText(literal))
+    }
 }

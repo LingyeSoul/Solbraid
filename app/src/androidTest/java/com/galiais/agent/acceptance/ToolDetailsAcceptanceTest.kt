@@ -81,6 +81,29 @@ class ToolDetailsAcceptanceTest {
         assertEquals(ItemStatus.COMPLETED, command.status)
     }
 
+    @Test fun piBashTerminalMetadataRendersCommandOutputAndExitCode() {
+        show(EngineKind.of("pi"))
+        acp(JSONObject().put("sessionUpdate", "tool_call").put("title", "bash").put("kind", "execute")
+            .put("status", "in_progress")
+            .put("content", JSONArray().put(JSONObject().put("type", "terminal").put("terminalId", toolId)))
+            .put("_meta", JSONObject().put("terminal_info", JSONObject()
+                .put("terminal_id", toolId).put("cwd", "/workspace"))))
+        acp(JSONObject().put("sessionUpdate", "tool_call_update").put("title", "printf TOOL_STDOUT")
+            .put("kind", "execute").put("status", "in_progress"))
+        acp(JSONObject().put("sessionUpdate", "tool_call_update").put("status", "in_progress")
+            .put("_meta", JSONObject()
+                .put("terminal_output", JSONObject().put("terminal_id", toolId).put("data", "TOOL_STDOUT\n"))))
+        acp(JSONObject().put("sessionUpdate", "tool_call_update").put("status", "completed")
+            .put("_meta", JSONObject()
+                .put("terminal_exit", JSONObject().put("terminal_id", toolId).put("exit_code", 0))))
+        val command = app.conversations.state(key)!!.items.filterIsInstance<TimelineItem.CommandRun>().single()
+        assertEquals("printf TOOL_STDOUT", command.command)
+        assertEquals("TOOL_STDOUT\n", command.output)
+        assertEquals("/workspace", command.cwd)
+        assertEquals(0, command.exitCode)
+        assertEquals(ItemStatus.COMPLETED, command.status)
+    }
+
     @Test fun recordsWithoutSourceDetailsExplainTheMissingContent() {
         show(EngineKind.of("antigravity"))
         acp(JSONObject().put("sessionUpdate", "tool_call").put("title", "read_file").put("status", "completed"))

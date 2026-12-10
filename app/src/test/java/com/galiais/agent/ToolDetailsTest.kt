@@ -40,4 +40,25 @@ class ToolDetailsTest {
         assertEquals("cat sample.txt", toolInputObject("{\"CommandLine\":\"cat sample.txt\"}")?.getString("CommandLine"))
         assertNull(toolInputObject("unstructured arguments"))
     }
+
+    @Test fun piBashTerminalMetadataSuppliesCommandOutputCwdAndExitCode() {
+        val update = JSONObject()
+            .put("sessionUpdate", "tool_call_update")
+            .put("title", "printf HELLO")
+            .put("_meta", JSONObject()
+                .put("terminal_info", JSONObject().put("terminal_id", "pi-bash").put("cwd", "/workspace"))
+                .put("terminal_output", JSONObject().put("terminal_id", "pi-bash").put("data", "HELLO\n"))
+                .put("terminal_exit", JSONObject().put("terminal_id", "pi-bash").put("exit_code", 0)))
+        val blocks = JSONArray().put(JSONObject().put("type", "terminal").put("terminalId", "pi-bash")).objects()
+        val terminal = acpTerminalEvent(update, blocks)
+        assertEquals("HELLO\n", terminal.outputDelta)
+        assertEquals(0, terminal.exitCode)
+        assertEquals("/workspace", terminal.cwd)
+        assertTrue(terminal.isTerminal)
+        // A terminal content block only references the pty; it is not output text.
+        assertEquals("", toolValueText(blocks.first()))
+        assertEquals("printf HELLO", acpCommandTitle("printf HELLO", false))
+        assertNull(acpCommandTitle("bash", false))
+        assertNull(acpCommandTitle("printf HELLO", true))
+    }
 }
