@@ -146,6 +146,13 @@ private val OPEN_SOURCE_ENTRIES = listOf(
         notice = BSD_NOTICE,
     ),
     OpenSourceEntry(
+        name = "models.dev",
+        license = "MIT",
+        copyright = "Copyright (C) 2025 models.dev",
+        url = "https://models.dev",
+        notice = MIT_NOTICE,
+    ),
+    OpenSourceEntry(
         name = "JSch (mwiede fork)",
         license = "BSD-3-Clause / ISC",
         copyright = "Copyright (C) ymnk, JCraft, Inc. & Matthias Wiedemann",

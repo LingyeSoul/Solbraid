@@ -1000,7 +1000,10 @@ fun ProviderEditorDialog(
                                     }
                                     val fetchedCaps = parseModelCatalogCapabilities(res.optJSONArray("catalog"))
                                     fetchedCaps.forEach { (id, capability) ->
-                                        if (id in list) modelCapabilities.putIfAbsent(id, capability)
+                                        if (id in list) {
+                                            val existing = modelCapabilities[id]
+                                            modelCapabilities[id] = existing?.mergedWith(capability) ?: capability
+                                        }
                                     }
                                     if (list.isEmpty()) {
                                         statusText = "连接正常（${ms}ms），未返回模型列表，可手动添加"

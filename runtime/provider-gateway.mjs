@@ -32,6 +32,8 @@ import {
   isCustomToolRefusal, isAnthropicBetaRefusal, isHealableUpstreamError,
 } from "./provider-quirks.mjs";
 import {queryProviderBalance} from "./provider-balance.mjs";
+import {normalizeInputTypes} from "./model-input-types.mjs";
+import {modelsDevCapability, warmModelsDevCatalog} from "./models-dev-catalog.mjs";
 
 if (typeof process.getuid === "function" && process.getuid() === 0) throw new Error("Provider gateway must not run as root");
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
@@ -2500,15 +2502,39 @@ function positiveModelNumber(value) {
   return Number.isFinite(number) && number > 0 ? Math.round(number) : undefined;
 }
 
-function catalogInputTypes(value) {
-  if (!Array.isArray(value)) return undefined;
-  const allowed = [...new Set(value.map(item => String(item || "").trim().toLowerCase()).filter(item => ["text", "image", "audio", "video", "pdf"].includes(item)))];
-  if (!allowed.length) return undefined;
-  return allowed.includes("text") ? allowed : ["text", ...allowed];
+const CATALOG_MERGE_KEYS = ["contextWindow", "maxOutputTokens", "inputTypes", "supportsReasoning"];
+
+/** The input kinds a /models row names, in the shapes vendors list them. */
+function catalogInputs(raw) {
+  const modalities = raw.modalities;
+  const candidates = [
+    raw.architecture?.input_modalities,
+    modalities?.input,
+    modalities?.input_modalities,
+    Array.isArray(modalities) ? modalities : undefined,
+    raw.input_modalities,
+    raw.input,
+  ];
+  for (const value of candidates) {
+    const inputs = normalizeInputTypes(value);
+    if (inputs.length) return inputs;
+  }
+  if (raw.supports_images === true) return ["text", "image"];
+  if (raw.supports_images === false) return ["text"];
+  return undefined;
+}
+
+/** Fill what the live list left out from models.dev; live fields always win. */
+function mergeModelsDevCapability(entry, provider) {
+  const known = modelsDevCapability(provider, entry.id);
+  if (!known) return;
+  for (const key of CATALOG_MERGE_KEYS) {
+    if (entry[key] === undefined && known[key] !== undefined) entry[key] = known[key];
+  }
 }
 
 /** Normalize the vendor-specific /models payload into the capability fields Solbraid edits. */
-function catalogEntry(raw, proto) {
+function catalogEntry(raw, proto, provider) {
   if (typeof raw === "string") return {id: raw};
   if (!raw || typeof raw !== "object") return null;
   const id = String(raw.id || raw.name || "").replace(/^models\//, "").trim();
@@ -2520,22 +2546,28 @@ function catalogEntry(raw, proto) {
     entry.contextWindow = positiveModelNumber(raw.inputTokenLimit);
     entry.maxOutputTokens = positiveModelNumber(raw.outputTokenLimit);
     if (raw.supportedGenerationMethods?.includes("embedContent")) entry.supportsReasoning = false;
-    return entry;
+  } else {
+    const contextWindow = raw.context_length ?? raw.context_window ?? raw.limit?.context ?? raw.inputTokenLimit ?? raw.max_input_tokens;
+    const maxOutputTokens = raw.top_provider?.max_completion_tokens ?? raw.max_completion_tokens ?? raw.max_output_tokens ?? raw.outputTokenLimit
+      ?? raw.limit?.output ?? raw.max_output_length;
+    const inputs = catalogInputs(raw);
+    const supported = Array.isArray(raw.supported_parameters) ? raw.supported_parameters.map(item => String(item).toLowerCase()) : [];
+    entry.contextWindow = positiveModelNumber(contextWindow);
+    entry.maxOutputTokens = positiveModelNumber(maxOutputTokens);
+    if (inputs) entry.inputTypes = inputs;
+    const nestedReasoning = raw.capabilities?.reasoning?.supported;
+    if (nestedReasoning === true || raw.reasoning === true || supported.includes("reasoning_effort") || supported.includes("reasoning") || supported.includes("thinking")) {
+      entry.supportsReasoning = true;
+    } else if (nestedReasoning === false) {
+      entry.supportsReasoning = false;
+    }
   }
-  const contextWindow = raw.context_length ?? raw.context_window ?? raw.limit?.context ?? raw.inputTokenLimit ?? raw.max_input_tokens;
-  const maxOutputTokens = raw.top_provider?.max_completion_tokens ?? raw.max_completion_tokens ?? raw.max_output_tokens ?? raw.outputTokenLimit;
-  const inputs = catalogInputTypes(raw.architecture?.input_modalities ?? raw.modalities?.input ?? raw.input_modalities ?? raw.input);
-  const supported = Array.isArray(raw.supported_parameters) ? raw.supported_parameters.map(item => String(item).toLowerCase()) : [];
-  entry.contextWindow = positiveModelNumber(contextWindow);
-  entry.maxOutputTokens = positiveModelNumber(maxOutputTokens);
-  if (inputs) entry.inputTypes = inputs;
-  if (raw.reasoning === true || supported.includes("reasoning_effort") || supported.includes("reasoning") || supported.includes("thinking")) {
-    entry.supportsReasoning = true;
-  }
+  mergeModelsDevCapability(entry, provider);
   return Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined));
 }
 
 async function fetchModelCatalog(provider) {
+  warmModelsDevCatalog();
   const plugMatch = PLUGIN_PROTOCOL_RE.exec(String(provider.protocol || ""));
   if (plugMatch) {
     const translatorId = plugMatch[1].toLowerCase();
@@ -2601,7 +2633,7 @@ async function fetchModelCatalog(provider) {
     const catalog = [];
     const seen = new Set();
     for (const raw of rawList) {
-      const entry = catalogEntry(raw, proto);
+      const entry = catalogEntry(raw, proto, provider);
       if (!entry || seen.has(entry.id)) continue;
       seen.add(entry.id);
       catalog.push(entry);

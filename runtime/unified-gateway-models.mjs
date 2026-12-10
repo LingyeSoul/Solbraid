@@ -3,11 +3,12 @@
 // own config files, not from the ACP model list, so the gateway sync must
 // carry the provider's capabilities across.
 
+import {normalizeInputTypes} from "./model-input-types.mjs";
+
 const MODEL_TOKEN_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
 const PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const PI_LEVEL_SET = new Set(PI_LEVELS);
 const OMP_LEVEL_SET = new Set([...PI_LEVELS, "auto"]);
-const INPUT_KINDS = new Set(["text", "image", "audio", "video", "pdf"]);
 
 function positiveInteger(value) {
   const number = Number(value);
@@ -17,12 +18,6 @@ function positiveInteger(value) {
 function uniqueStrings(value) {
   if (!Array.isArray(value)) return [];
   return [...new Set(value.map(item => String(item || "").trim()).filter(Boolean))];
-}
-
-function normalizeInputTypes(value) {
-  const allowed = uniqueStrings(value).map(item => item.toLowerCase()).filter(item => INPUT_KINDS.has(item));
-  if (!allowed.length) return [];
-  return allowed.includes("text") ? allowed : ["text", ...allowed];
 }
 
 function normalizeEfforts(value) {

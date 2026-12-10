@@ -19,4 +19,5 @@ gradlew text eol=lf
 *.webp binary
 *.so binary
 *.tgz binary
+*.gz binary
 *.jar binary

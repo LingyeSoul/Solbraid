@@ -9,6 +9,34 @@ import {fileURLToPath} from "node:url";
 
 const gateway = fileURLToPath(new URL("../runtime/provider-gateway.mjs", import.meta.url));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-catalog-"));
+const modelsDevDir = path.join(home, ".galiais", "models-dev");
+fs.mkdirSync(modelsDevDir, {recursive: true});
+fs.writeFileSync(path.join(modelsDevDir, "api.json"), JSON.stringify({
+  formatVersion: 1,
+  source: "https://models.dev/api.json",
+  fetchedAt: new Date().toISOString(),
+  providers: {
+    catalog: {
+      name: "Catalog",
+      api: "",
+      models: {
+        "catalog-only": {contextWindow: 300_000, maxOutputTokens: 32_000, inputTypes: ["text", "image"], supportsReasoning: true},
+        "gpt-6.2-sol": {contextWindow: 999, maxOutputTokens: 999, inputTypes: ["text"], supportsReasoning: false},
+        "shared-model": {contextWindow: 111},
+      },
+    },
+    openai: {
+      name: "OpenAI",
+      api: "https://api.openai.com/v1",
+      models: {"shared-model": {contextWindow: 222}},
+    },
+    anthropic: {
+      name: "Anthropic",
+      api: "https://api.anthropic.com",
+      models: {"claude-sonnet-4-6": {contextWindow: 200_000, maxOutputTokens: 64_000, inputTypes: ["text", "image"], supportsReasoning: true}},
+    },
+  },
+}));
 
 const upstream = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
@@ -35,6 +63,35 @@ const upstream = http.createServer((req, res) => {
       context_window: 131_072,
       input_modalities: ["text"],
       reasoning: false,
+    }, {
+      id: "mime-modalities",
+      modalities: {input: ["text", "image/png", "application/pdf"], output: ["text"]},
+    }, {
+      id: "flat-modalities",
+      modalities: ["text", "image"],
+    }, {
+      id: "ark-modalities",
+      modalities: {input_modalities: ["text", "image"]},
+    }, {
+      id: "supports-images",
+      supports_images: true,
+    }, {
+      id: "explicit-text-wins",
+      modalities: {input: ["text"]},
+      supports_images: true,
+    }, {
+      id: "limit-shape",
+      limit: {context: 200_000, output: 64_000},
+      capabilities: {reasoning: {supported: true}},
+    }, {
+      id: "text-only-flag",
+      supports_images: false,
+    }, {
+      id: "catalog-only",
+    }, {
+      id: "shared-model",
+    }, {
+      id: "anthropic/claude-sonnet-4-6-20260101",
     }]}));
     return;
   }
@@ -45,7 +102,7 @@ await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${upstream.address().port}`;
 
 const child = spawn(process.execPath, [gateway], {
-  env: {...process.env, HOME: home, USERPROFILE: home},
+  env: {...process.env, HOME: home, USERPROFILE: home, SOLBRAID_MODELS_DEV_REFRESH: "0"},
   stdio: ["pipe", "pipe", "pipe"],
 });
 let stderr = "";
@@ -76,7 +133,11 @@ try {
   const openAi = await rpc("providers/listModels", {
     provider: {id: "catalog", name: "Catalog", protocol: "openai_chat", baseUrl: `${base}/v1`, authMode: "none"},
   });
-  assert.deepEqual(openAi.models, ["gpt-6.2-sol", "text-only"]);
+  assert.deepEqual(openAi.models, [
+    "anthropic/claude-sonnet-4-6-20260101", "ark-modalities", "catalog-only", "explicit-text-wins",
+    "flat-modalities", "gpt-6.2-sol", "limit-shape", "mime-modalities", "shared-model",
+    "supports-images", "text-only", "text-only-flag",
+  ]);
   const gpt = openAi.catalog.find(entry => entry.id === "gpt-6.2-sol");
   assert.equal(gpt.contextWindow, 1_050_000);
   assert.equal(gpt.maxOutputTokens, 128_000);
@@ -86,6 +147,34 @@ try {
   assert.equal(text.contextWindow, 131_072);
   assert.deepEqual(text.inputTypes, ["text"]);
   assert.equal(text.supportsReasoning, undefined);
+  const mime = openAi.catalog.find(entry => entry.id === "mime-modalities");
+  assert.deepEqual(mime.inputTypes, ["text", "image", "pdf"]);
+  const flat = openAi.catalog.find(entry => entry.id === "flat-modalities");
+  assert.deepEqual(flat.inputTypes, ["text", "image"]);
+  const ark = openAi.catalog.find(entry => entry.id === "ark-modalities");
+  assert.deepEqual(ark.inputTypes, ["text", "image"]);
+  const flagged = openAi.catalog.find(entry => entry.id === "supports-images");
+  assert.deepEqual(flagged.inputTypes, ["text", "image"]);
+  const explicit = openAi.catalog.find(entry => entry.id === "explicit-text-wins");
+  assert.deepEqual(explicit.inputTypes, ["text"]);
+  const textFlag = openAi.catalog.find(entry => entry.id === "text-only-flag");
+  assert.deepEqual(textFlag.inputTypes, ["text"]);
+  const limited = openAi.catalog.find(entry => entry.id === "limit-shape");
+  assert.equal(limited.contextWindow, 200_000);
+  assert.equal(limited.maxOutputTokens, 64_000);
+  assert.equal(limited.supportsReasoning, true);
+  const catalogOnly = openAi.catalog.find(entry => entry.id === "catalog-only");
+  assert.equal(catalogOnly.contextWindow, 300_000);
+  assert.equal(catalogOnly.maxOutputTokens, 32_000);
+  assert.deepEqual(catalogOnly.inputTypes, ["text", "image"]);
+  assert.equal(catalogOnly.supportsReasoning, true);
+  const shared = openAi.catalog.find(entry => entry.id === "shared-model");
+  assert.equal(shared.contextWindow, 111);
+  const normalized = openAi.catalog.find(entry => entry.id === "anthropic/claude-sonnet-4-6-20260101");
+  assert.equal(normalized.contextWindow, 200_000);
+  assert.equal(normalized.maxOutputTokens, 64_000);
+  assert.deepEqual(normalized.inputTypes, ["text", "image"]);
+  assert.equal(normalized.supportsReasoning, true);
 
   const gemini = await rpc("providers/listModels", {
     provider: {id: "gemini", name: "Gemini", protocol: "google_gemini", baseUrl: `${base}/gemini`, authMode: "none"},

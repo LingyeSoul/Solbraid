@@ -2672,6 +2672,8 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     "runtime/claude-host.mjs",
     "runtime/guest-mux.mjs",
     "runtime/provider-gateway.mjs",
+    "runtime/model-input-types.mjs",
+    "runtime/models-dev-catalog.mjs",
     "runtime/plugin-kernel.mjs",
     "runtime/agent-hub.mjs",
     "runtime/plugin-mcp.mjs",

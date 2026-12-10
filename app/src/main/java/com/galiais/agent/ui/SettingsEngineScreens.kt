@@ -544,8 +544,11 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 val remoteSet = remoteModels.map { it.trim() }.toHashSet()
                 val manualKept = targetProvider.models.filterNot { it.trim() in remoteSet }
                 val merged = (manualKept + chosen).distinct()
-                // Fetched catalog values only fill models the user has not configured.
-                val inheritedCapabilities = remoteCapabilities.filterKeys { it in chosen && it !in targetProvider.modelCapabilities }
+                // Fetched catalog fills the fields the user has not set; explicit values stay.
+                val inheritedCapabilities = remoteCapabilities
+                    .filterKeys { it in chosen }
+                    .mapValues { (id, capability) -> targetProvider.modelCapabilities[id]?.mergedWith(capability) ?: capability }
+                    .filterValues { !it.isEmpty }
                 runCatching {
                     app.conversations.saveProvider(
                         targetProvider.copy(models = merged, modelCapabilities = targetProvider.modelCapabilities + inheritedCapabilities),
