@@ -318,7 +318,8 @@ fun RuntimeSettingsScreen(
                 val enabledProviders = settings.providers.count { it.enabled }
                 val codexVer = formatCodexRuntimeDetail(info?.optJSONObject("codex")?.str("userAgent"))
                 val claudeObj = info?.optJSONObject("claude")
-                val claudeVer = claudeObj?.let { "${it.optString("cliVersion")} · SDK ${it.optString("sdkVersion")}" }
+                val claudeInstalled = claudeObj?.optBoolean("installed", true) != false
+                val claudeVer = claudeObj?.takeIf { claudeInstalled }?.let { "${it.optString("cliVersion")} · SDK ${it.optString("sdkVersion")}" }
                 val hubErr = info?.optJSONObject("agentHub")?.str("error")
                 val installedExtCount = AgentCatalog.external().count { it.preinstalled || hubStatuses[it.id]?.installed == true }
 
@@ -342,7 +343,12 @@ fun RuntimeSettingsScreen(
                 ChannelStatusRow(
                     title = "Claude Code",
                     ok = runtime.ready && claudeVer != null,
-                    detail = claudeVer ?: if (runtime.ready) "已连接" else "未连接",
+                    detail = when {
+                        claudeObj != null && !claudeInstalled -> "未安装 · 可在 Agent 管理中下载"
+                        claudeVer != null -> claudeVer
+                        runtime.ready -> "已连接"
+                        else -> "未连接"
+                    },
                 )
                 Hairline(Modifier.padding(start = 38.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

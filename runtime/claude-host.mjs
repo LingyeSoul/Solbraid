@@ -30,7 +30,7 @@ async function loadSdkForInstallation(inst) {
   return await import(`${inst.sdkDirectory}/sdk.mjs`);
 }
 
-const CLAUDE_SDK_FREE_METHODS = new Set(["session/close", "session/active", "session/hasTranscript", "remote/controlStatus", "remote/controlStop"]);
+const CLAUDE_SDK_FREE_METHODS = new Set(["initialize", "session/close", "session/active", "session/hasTranscript", "remote/controlStatus", "remote/controlStop"]);
 
 async function ensureSdkLoaded() {
   if (sdk) return;
@@ -1171,9 +1171,18 @@ async function readHistory(params) {
 async function dispatch(method, params) {
   if (method === "initialize") {
     if (initialized) throw new Error("Claude Code bridge has already initialized");
-    const info = await verifyInstallationOrFallback();
-    initialized = true;
-    return {...info, ...(fallbackWarning ? {warning: fallbackWarning} : {})};
+    try {
+      const info = await verifyInstallationOrFallback();
+      initialized = true;
+      return {...info, installed: true, ...(fallbackWarning ? {warning: fallbackWarning} : {})};
+    } catch (error) {
+      // Keep the bridge alive for the rest of the runtime; Claude requests report the missing install.
+      if (installation && (!installation.binary || !installation.sdkDirectory)) {
+        initialized = true;
+        return {installed: false, cliVersion: "", sdkVersion: "", warning: "Claude Code 未安装，请在应用内下载安装后再试"};
+      }
+      throw error;
+    }
   }
   if (!initialized) throw new Error("Claude Code bridge has not initialized");
   switch(method) {
