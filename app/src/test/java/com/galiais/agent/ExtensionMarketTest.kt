@@ -17,8 +17,9 @@ class ExtensionMarketTest {
     @Test
     fun `market skill listing preserves repository path and install url`() {
         val json = JSONObject()
-            .put("id", "skill:anthropic-skills:skills-pdf")
-            .put("skillId", "skills-pdf")
+            .put("id", "skill:anthropics/skills:pdf")
+            .put("skillId", "anthropics-skills-pdf")
+            .put("sourceSkillId", "pdf")
             .put("name", "pdf")
             .put("description", "PDF 处理")
             .put("source", "Anthropic Skills")
@@ -29,7 +30,8 @@ class ExtensionMarketTest {
             .put("homepage", "https://github.com/anthropics/skills")
 
         val listing = MarketSkillListing.fromJson(json)
-        assertEquals("skills-pdf", listing.skillId)
+        assertEquals("anthropics-skills-pdf", listing.skillId)
+        assertEquals("pdf", listing.sourceSkillId)
         assertEquals("skills/pdf", listing.path)
         assertTrue(listing.installUrl.contains("/tree/main/skills/pdf"))
     }

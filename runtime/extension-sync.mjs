@@ -7,7 +7,7 @@ import {fileURLToPath} from "node:url";
 import {execFile, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {randomUUID} from "node:crypto";
-import {readDownloadNetwork, downloadEnvironment, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
+import {readDownloadNetwork, downloadEnvironment, downloadText, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
 import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -42,6 +42,9 @@ const CODEX_HOOKS_FILE = path.join(HOME, ".codex", "hooks.json");
 const AGY_HOOKS_FILE = path.join(HOME, ".gemini", "config", "hooks.json");
 const CLAUDE_SETTINGS_FILE = path.join(HOME, ".claude", "settings.json");
 const MANAGED_HOOKS_STATE_FILE = path.join(EXT_ROOT, "managed-hooks.json");
+const SKILLS_SH_DOWNLOAD_URL = "https://www.skills.sh/api/download";
+const MARKET_SKILL_REPO = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const MARKET_SKILL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
 const TOML_START = "# >>> solbraid-managed-mcp-start >>>";
 const TOML_END = "# <<< solbraid-managed-mcp-end <<<";
@@ -1528,6 +1531,162 @@ async function replaceImportedDirectory(staged, destination) {
   if (backedUp) {
     try { await fs.rm(backup, {recursive: true, force: true}); }
     catch (error) { throw new Error("扩展已安装，但旧版本清理失败，请检查扩展目录", {cause: error}); }
+  }
+}
+
+function marketSkillRelativePath(rawPath) {
+  const normalized = path.posix.normalize(String(rawPath || "").replace(/\\/g, "/"));
+  if (!normalized || normalized === "." || normalized.startsWith("../") || path.posix.isAbsolute(normalized) || normalized.includes("\0")) {
+    throw new Error(`技能文件路径无效：${rawPath}`);
+  }
+  return normalized;
+}
+
+async function writeMarketSkillFiles(files, staged) {
+  if (!Array.isArray(files) || files.length === 0) throw new Error("skills.sh 没有返回技能文件");
+  if (files.length > 500) throw new Error(`技能文件过多：${files.length}`);
+  await fs.mkdir(staged, {recursive: true});
+  let total = 0;
+  for (const entry of files) {
+    if (!entry || typeof entry.path !== "string" || typeof entry.contents !== "string") {
+      throw new Error("skills.sh 技能文件格式无效");
+    }
+    const relative = marketSkillRelativePath(entry.path);
+    total += Buffer.byteLength(entry.contents);
+    if (total > 32 * 1024 * 1024) throw new Error("技能文件超过 32MB，已停止安装");
+    const destination = path.join(staged, relative);
+    if (destination !== staged && !destination.startsWith(staged + path.sep)) {
+      throw new Error(`技能文件路径越界：${entry.path}`);
+    }
+    await fs.mkdir(path.dirname(destination), {recursive: true});
+    await fs.writeFile(destination, entry.contents, "utf8");
+  }
+  try {
+    await fs.access(path.join(staged, "SKILL.md"));
+  } catch {
+    throw new Error("skills.sh 技能缺少 SKILL.md");
+  }
+}
+
+async function downloadMarketSkillFiles(source, sourceSkillId, env) {
+  const [owner, repo] = source.split("/");
+  if (!owner || !repo) throw new Error(`技能来源仓库无效：${source}`);
+  const url = `${SKILLS_SH_DOWNLOAD_URL}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(sourceSkillId)}`;
+  const config = await readDownloadNetwork();
+  const raw = await downloadText(url, {config, env, timeoutMs: 30_000});
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`skills.sh 技能下载响应不是 JSON：${redactNetworkText(raw).slice(0, 200)}`, {cause: error});
+  }
+  if (!Array.isArray(parsed?.files)) throw new Error("skills.sh 技能下载响应缺少 files 数组");
+  return parsed.files;
+}
+
+const MARKET_SKILL_SCAN_SKIP = new Set([".git", "node_modules", ".next", "dist", "build", ".venv", "venv", "vendor"]);
+
+function marketSkillNameMatches(entryName, parsedName, wanted) {
+  const target = String(wanted || "").trim().toLowerCase();
+  if (!target) return false;
+  for (const value of [entryName, parsedName]) {
+    const name = String(value || "").trim();
+    if (!name) continue;
+    if (name.toLowerCase() === target) return true;
+    try {
+      if (sanitizeId(name) === sanitizeId(target)) return true;
+    } catch {
+      // A name that cannot become an extension id is not a match.
+    }
+  }
+  return false;
+}
+
+async function findSkillDirectory(repoDir, wanted) {
+  const matches = [];
+  async function walk(dir, depth) {
+    if (depth > 5) return;
+    const entries = await fs.readdir(dir, {withFileTypes: true}).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory() || MARKET_SKILL_SCAN_SKIP.has(entry.name) || entry.name.startsWith(".")) continue;
+      const child = path.join(dir, entry.name);
+      let parsed = null;
+      try {
+        parsed = parseSkillFrontmatter(await fs.readFile(path.join(child, "SKILL.md"), "utf8"), entry.name);
+      } catch {
+        // Not every folder is a skill; keep walking.
+      }
+      if (parsed && marketSkillNameMatches(entry.name, parsed.name, wanted)) matches.push(child);
+      await walk(child, depth + 1);
+    }
+  }
+  await walk(repoDir, 0);
+  matches.sort((left, right) => left.length - right.length);
+  return matches[0] || null;
+}
+
+/**
+ * Installs a market skill from skills.sh's file API, falling back to a
+ * shallow GitHub clone when that API is unavailable, then publishes it
+ * into the managed skill directory.
+ */
+export async function importMarketSkill({source, sourceSkillId, skillId, name, installUrl, path: subPath, env, githubMirrorPrefix}) {
+  const repo = String(source || "").trim();
+  if (!MARKET_SKILL_REPO.test(repo)) throw new Error(`技能来源仓库无效：${source}`);
+  const rawSkillId = String(sourceSkillId || "").trim();
+  if (rawSkillId && !MARKET_SKILL_ID.test(rawSkillId)) throw new Error(`技能标识无效：${rawSkillId}`);
+  const requestedId = sanitizeId(skillId || rawSkillId || name || "skill");
+  const tmpDir = path.join(EXT_ROOT, `.tmp-market-skill-${randomUUID()}`);
+  const stagedDir = path.join(EXT_ROOT, `.stage-market-skill-${randomUUID()}`);
+  let downloadError = null;
+  try {
+    let downloaded = false;
+    if (rawSkillId) {
+      try {
+        await writeMarketSkillFiles(await downloadMarketSkillFiles(repo, rawSkillId, env), stagedDir);
+        downloaded = true;
+      } catch (error) {
+        downloadError = error;
+      }
+    }
+    if (!downloaded) {
+      await fs.rm(stagedDir, {recursive: true, force: true});
+      const url = String(installUrl || "").trim() || `https://github.com/${repo}`;
+      const {cloneUrl, branch, subPath: parsedPath} = parseGitHubUrl(url);
+      const effectiveUrl = githubDownloadUrl(cloneUrl, {githubMirrorPrefix});
+      const args = ["clone", "--depth", "1", ...(branch ? ["--branch", branch] : []), effectiveUrl, tmpDir];
+      await execFileAsync("git", args, {timeout: 120_000, env: {...(env || process.env), GIT_TERMINAL_PROMPT: "0"}});
+      const wanted = rawSkillId || name;
+      let srcDir = null;
+      const exactPath = subPath || parsedPath;
+      if (exactPath) {
+        srcDir = await importSourceDirectory(tmpDir, exactPath, true);
+      } else if (wanted) {
+        srcDir = await findSkillDirectory(tmpDir, wanted);
+      }
+      if (!srcDir) {
+        try {
+          await fs.access(path.join(tmpDir, "SKILL.md"));
+          srcDir = tmpDir;
+        } catch {
+          // A repository root without SKILL.md cannot be installed whole.
+        }
+      }
+      if (!srcDir) {
+        const downloadDetail = downloadError ? `；skills.sh 下载失败：${downloadError.message}` : "";
+        throw new Error(`仓库 ${repo} 中未找到技能 ${wanted || ""}${downloadDetail}`);
+      }
+      await copySafeDir(srcDir, stagedDir);
+    }
+    const raw = await fs.readFile(path.join(stagedDir, "SKILL.md"), "utf8");
+    const parsed = parseSkillFrontmatter(raw, name || rawSkillId || repo);
+    const safeId = requestedId;
+    const dstDir = path.join(SKILLS_DIR, safeId);
+    await publishImportedDirectory(stagedDir, dstDir);
+    return {id: safeId, name: parsed.name, description: parsed.description, body: parsed.body, dirPath: dstDir, sourceUrl: `https://github.com/${repo}`};
+  } finally {
+    await fs.rm(stagedDir, {recursive: true, force: true});
+    await fs.rm(tmpDir, {recursive: true, force: true}).catch(() => {});
   }
 }
 

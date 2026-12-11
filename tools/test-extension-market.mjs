@@ -14,7 +14,7 @@ delete process.env.PI_CONFIG_DIR;
 delete process.env.OMP_PROFILE;
 
 const market = await import(new URL(`../runtime/extension-market.mjs?market-test=${Date.now()}`, import.meta.url).href);
-const {mcpListing, parseSkillFrontmatter} = market.marketInternals;
+const {mcpListing, parseSkillFrontmatter, parseSkillsShPage, skillsShListing, marketSkillInstallId} = market.marketInternals;
 
 const readJson = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const openCodeFile = path.join(home, ".config", "opencode", "opencode.json");
@@ -73,6 +73,27 @@ const remoteListing = mcpListing({
 assert.equal(remoteListing.transport, "http");
 assert.equal(remoteListing.url, "https://example.com/mcp");
 assert.equal(remoteListing.command, null);
+
+// ── skills.sh catalog parsing ────────────────────────────────────────────
+
+const skillsShPayload = JSON.stringify([
+  {source: "anthropics/skills", skillId: "pdf", name: "pdf", installs: 1200, isOfficial: true},
+  {source: "openai/skills", skillId: "pdf", name: "pdf", installs: 300},
+]);
+const skillsShHtml = `<script>self.__next_f.push([1,"{\\"initialSkills\\":${skillsShPayload.replace(/"/g, '\\"')},\\"initialTotal\\":2}"])</script>`;
+const skillsShPage = parseSkillsShPage(skillsShHtml);
+assert.equal(skillsShPage.length, 2, "the embedded skills.sh list is read whole");
+const skillsShItem = skillsShListing(skillsShPage[0]);
+assert.equal(skillsShItem.sourceSkillId, "pdf");
+assert.equal(skillsShItem.repo, "anthropics/skills");
+assert.equal(skillsShItem.skillId, "anthropics-skills-pdf", "the installed id is unique to the repository");
+assert.equal(skillsShItem.installUrl, "https://github.com/anthropics/skills");
+assert.equal(skillsShListing(skillsShPage[1]).skillId, "openai-skills-pdf", "both repositories' pdf skills are listed");
+const longRepo = "syncfusion/react-ui-components-skills";
+const firstLongId = marketSkillInstallId(longRepo, "syncfusion-react-dropdown");
+const secondLongId = marketSkillInstallId(longRepo, "syncfusion-react-rich-text-editor");
+assert.notEqual(firstLongId, secondLongId, "long ids stay unique after the extension-length limit");
+assert.ok(firstLongId.length <= 60 && secondLongId.length <= 60);
 
 // ── Install argument validation ──────────────────────────────────────────
 

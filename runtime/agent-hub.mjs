@@ -7558,6 +7558,12 @@ async function dispatchRequest(method, params = {}) {
     case "extensions/uninstallPlugin":
       return await extSync.uninstallPluginFiles(params);
 
+    case "extensions/marketInstallSkill":
+      return await extSync.importMarketSkill({
+        ...params,
+        env: baseEnv(null, null),
+        githubMirrorPrefix: networkConfig.githubMirrorPrefix,
+      });
     case "extensions/marketSearchSkills":
       return await extMarket.searchSkills({...params, env: baseEnv(null, null)});
     case "extensions/marketSearchMcp":

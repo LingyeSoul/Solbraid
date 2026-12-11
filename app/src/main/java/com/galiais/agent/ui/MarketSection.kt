@@ -77,9 +77,60 @@ fun MarketSection(
     var installedAgent by remember { mutableStateOf("") }
     var pendingInstall by remember { mutableStateOf<MarketInstallTarget?>(null) }
     var pendingUninstall by remember { mutableStateOf<Pair<String, AgentPluginEntry>?>(null) }
+    var visibleCount by remember { mutableStateOf(40) }
+    var mcpCursor by remember { mutableStateOf("") }
+    var pluginCursor by remember { mutableStateOf("") }
+    var loadingMore by remember { mutableStateOf(false) }
 
     fun reload() {
         refreshTick++
+    }
+
+    fun loadMoreMcp() {
+        val cursor = mcpCursor
+        val requestedQuery = query
+        if (cursor.isBlank() || loadingMore) return
+        scope.launch {
+            loadingMore = true
+            try {
+                val result = app.extensions.searchMarketMcp(requestedQuery, 100, cursor)
+                if (query != requestedQuery) return@launch
+                val known = mcps.map { it.id }.toSet()
+                mcps = mcps + result.items.filterNot { it.id in known }
+                mcpCursor = result.nextCursor
+                visibleCount += 40
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                error = e.message ?: "加载更多 MCP 失败"
+            } finally {
+                loadingMore = false
+            }
+        }
+    }
+
+    fun loadMorePlugins() {
+        val cursor = pluginCursor
+        val requestedQuery = query
+        val requestedAgent = agent
+        if (cursor.isBlank() || loadingMore) return
+        scope.launch {
+            loadingMore = true
+            try {
+                val result = app.extensions.searchMarketPlugins(requestedAgent, requestedQuery, 250, cursor)
+                if (query != requestedQuery || agent != requestedAgent) return@launch
+                val known = plugins.map { it.id }.toSet()
+                plugins = plugins + result.items.filterNot { it.id in known }
+                pluginCursor = result.nextCursor
+                visibleCount += 40
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                error = e.message ?: "加载更多插件失败"
+            } finally {
+                loadingMore = false
+            }
+        }
     }
 
     fun installSkill(listing: MarketSkillListing, targets: List<String>, scopeValue: String) {
@@ -163,6 +214,9 @@ fun MarketSection(
         loading = true
         error = ""
         warning = ""
+        visibleCount = 40
+        mcpCursor = ""
+        pluginCursor = ""
         if (kind == "skill") mcps = emptyList()
         if (kind == "mcp") skills = emptyList()
         if (kind == "agent") {
@@ -172,18 +226,20 @@ fun MarketSection(
         try {
             when (kind) {
                 "skill" -> {
-                    val result = app.extensions.searchMarketSkills(query, 40)
+                    val result = app.extensions.searchMarketSkills(query, 1200)
                     skills = result.items
                     warning = result.warning
                 }
                 "mcp" -> {
-                    val result = app.extensions.searchMarketMcp(query, 30)
+                    val result = app.extensions.searchMarketMcp(query, 100, "")
                     mcps = result.items
+                    mcpCursor = result.nextCursor
                     warning = result.warning
                 }
                 else -> {
-                    val result = app.extensions.searchMarketPlugins(agent, query, 60)
+                    val result = app.extensions.searchMarketPlugins(agent, query, 250, "")
                     plugins = result.items
+                    pluginCursor = result.nextCursor
                     warning = result.warning
                     try {
                         installedPlugins = app.extensions.listAgentPlugins(agent)
@@ -227,7 +283,7 @@ fun MarketSection(
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("在线市场", style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "技能来自 GitHub SKILL.md，MCP 来自官方 Registry，插件通过各 Agent 自己的安装器写入原生配置。",
+                        "技能来自 skills.sh 榜单与 GitHub SKILL.md，MCP 来自官方 Registry，插件通过各 Agent 自己的安装器写入原生配置。",
                         style = MaterialTheme.typography.bodySmall,
                         color = G.inkMuted,
                     )
@@ -246,7 +302,7 @@ fun MarketSection(
                     }
                 }
             }
-            SearchBar(value = query, onValueChange = { query = it }, placeholder = "搜索市场（留空显示精选）")
+            SearchBar(value = query, onValueChange = { query = it }, placeholder = "搜索市场（留空浏览全部）")
         }
     }
 
@@ -255,6 +311,9 @@ fun MarketSection(
         Text(warning, style = MaterialTheme.typography.bodySmall, color = G.warning, fontFamily = Mono, fontSize = 11.sp)
     }
     val visibleInstalled = if (installedAgent == agent) installedPlugins else emptyList()
+    val shownSkills = skills.take(visibleCount)
+    val shownMcps = mcps.take(visibleCount)
+    val shownPlugins = plugins.take(visibleCount)
 
     if (error.isNotBlank()) {
         CrispCard(background = G.dangerTint, padding = PaddingValues(12.dp)) {
@@ -274,13 +333,13 @@ fun MarketSection(
                 EmptyStateView(
                     icon = GaliaisIcons.BookOpen,
                     title = "没有匹配的技能",
-                    description = "尝试搜索 pdf、review、debug 或清空关键词查看精选技能。",
+                    description = "尝试搜索 pdf、review、debug 或清空关键词浏览 skills.sh 榜单。",
                     compact = true,
                 )
             }
             if (skills.isNotEmpty()) {
                 CrispCard(padding = PaddingValues(0.dp)) {
-                    skills.forEachIndexed { index, listing ->
+                    shownSkills.forEachIndexed { index, listing ->
                         val installed = registry.skills.any { it.id == listing.skillId }
                         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -301,8 +360,16 @@ fun MarketSection(
                                 }
                             }
                         }
-                        if (index < skills.lastIndex) Hairline()
+                        if (index < shownSkills.lastIndex) Hairline()
                     }
+                }
+                if (skills.size > visibleCount) {
+                    CompactActionButton(
+                        text = "加载更多（还有 ${skills.size - visibleCount} 个）",
+                        tonal = true,
+                        enabled = !loading,
+                        onClick = { visibleCount += 40 },
+                    )
                 }
             }
         }
@@ -315,13 +382,13 @@ fun MarketSection(
                 EmptyStateView(
                     icon = GaliaisIcons.Server,
                     title = "没有匹配的 MCP 服务",
-                    description = "搜索 browser、github、database 或清空关键词查看官方 Registry 精选。",
+                    description = "搜索 browser、github、database 或清空关键词浏览官方 Registry。",
                     compact = true,
                 )
             }
             if (mcps.isNotEmpty()) {
                 CrispCard(padding = PaddingValues(0.dp)) {
-                    mcps.forEachIndexed { index, listing ->
+                    shownMcps.forEachIndexed { index, listing ->
                         val installed = registry.mcpServers.any { it.id == listing.serverId }
                         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -350,8 +417,23 @@ fun MarketSection(
                                 listing.secretEnvKeys.forEach { key -> TagPill("密钥 $key", fg = G.accent, bg = G.accentContainer) }
                             }
                         }
-                        if (index < mcps.lastIndex) Hairline()
+                        if (index < shownMcps.lastIndex) Hairline()
                     }
+                }
+                if (visibleCount < mcps.size || mcpCursor.isNotBlank()) {
+                    val remaining = mcps.size - visibleCount
+                    CompactActionButton(
+                        text = when {
+                            remaining > 0 -> "加载更多（还有 $remaining 个）"
+                            loadingMore -> "正在从 Registry 加载…"
+                            else -> "从 Registry 加载更多"
+                        },
+                        tonal = true,
+                        enabled = !loading && !loadingMore,
+                        onClick = {
+                            if (visibleCount < mcps.size) visibleCount += 40 else loadMoreMcp()
+                        },
+                    )
                 }
             }
         }
@@ -369,13 +451,13 @@ fun MarketSection(
                 EmptyStateView(
                     icon = GaliaisIcons.Layers,
                     title = "没有匹配的插件",
-                    description = if (agent == "pi") "Pi 插件来自 npm 的 pi-package 关键词。" else "搜索技能、MCP、review 或浏览精选插件目录。",
+                    description = if (agent == "pi") "Pi 插件来自 npm 的 pi-package 关键词。" else "搜索技能、MCP、review 或浏览插件目录。",
                     compact = true,
                 )
             }
             if (plugins.isNotEmpty()) {
                 CrispCard(padding = PaddingValues(0.dp)) {
-                    plugins.forEachIndexed { index, listing ->
+                    shownPlugins.forEachIndexed { index, listing ->
                         val installed = listing.installed || visibleInstalled.any { it.id == listing.id || it.name == listing.name }
                         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -400,8 +482,23 @@ fun MarketSection(
                                 }
                             }
                         }
-                        if (index < plugins.lastIndex) Hairline()
+                        if (index < shownPlugins.lastIndex) Hairline()
                     }
+                }
+                if (visibleCount < plugins.size || pluginCursor.isNotBlank()) {
+                    val remaining = plugins.size - visibleCount
+                    CompactActionButton(
+                        text = when {
+                            remaining > 0 -> "加载更多（还有 $remaining 个）"
+                            loadingMore -> "正在加载插件…"
+                            else -> "加载更多插件"
+                        },
+                        tonal = true,
+                        enabled = !loading && !loadingMore,
+                        onClick = {
+                            if (visibleCount < plugins.size) visibleCount += 40 else loadMorePlugins()
+                        },
+                    )
                 }
             }
 

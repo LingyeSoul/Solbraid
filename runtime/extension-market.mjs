@@ -14,7 +14,7 @@ import {statSync} from "node:fs";
 import path from "node:path";
 import {execFile} from "node:child_process";
 import {fileURLToPath} from "node:url";
-import {randomUUID} from "node:crypto";
+import {createHash, randomUUID} from "node:crypto";
 import {redactNetworkText} from "./download-network.mjs";
 import {promisify} from "node:util";
 
@@ -30,9 +30,22 @@ const REGISTRY_URL = "https://raw.githubusercontent.com/LingyeSoul/Solbraid/main
 const NPM_SEARCH_URL = "https://registry.npmjs.org/-/v1/search";
 const GITHUB_API = "https://api.github.com";
 const GITHUB_RAW = "https://raw.githubusercontent.com";
+const SKILLS_SH_URL = "https://www.skills.sh";
+const SKILLS_SH_POPULAR_LIMIT = 1200;
+const SKILLS_SH_SEARCH_LIMIT = 200;
+const SKILLS_SH_MAX_DESCRIPTIONS = 40;
+const SKILLS_SH_DESCRIPTION_WORKERS = 16;
 const MARKET_CACHE_TTL_MS = 30 * 60 * 1000;
 const SKILL_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const MCP_SEARCH_TIMEOUT_MS = 60_000;
+const MCP_PAGE_LIMIT = 100;
+const NPM_PLUGIN_LIMIT = 250;
+const PLUGIN_PAGE_LIMIT = 500;
 const MAX_MARKET_ITEM_DESCRIPTION = 420;
+const SKILLS_SH_HEADERS = {
+  accept: "text/html,application/json;q=0.9,*/*;q=0.8",
+  "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 magpie",
+};
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const PLUGIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const NPM_SPEC = /^npm:(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[A-Za-z0-9._~^+*-]+)?$/;
@@ -46,6 +59,16 @@ function sanitizeId(raw) {
   const value = String(raw || "").trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
   if (!value || !SAFE_ID.test(value)) throw new Error(`无效的扩展标识：${raw}`);
   return value;
+}
+
+// A market skill's install id must stay unique after the 60-character
+// extension limit; two long repositories otherwise collapse to the same
+// truncated prefix.
+function marketSkillInstallId(repo, sourceSkillId) {
+  const raw = `${repo}-${sourceSkillId}`.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  if (raw.length <= 60) return sanitizeId(raw);
+  const digest = createHash("sha256").update(`${repo}/${sourceSkillId}`).digest("hex").slice(0, 12);
+  return sanitizeId(`${raw.slice(0, 47).replace(/-+$/g, "")}-${digest}`);
 }
 
 function expandHome(raw) {
@@ -274,10 +297,11 @@ async function loadRepoSkillIndex(source) {
         const raw = await requestText(githubRawUrl(source.repo, source.ref, filePath), {timeoutMs: 15_000, retries: 1});
         const parsed = parseSkillFrontmatter(raw, fallbackName);
         const name = cleanText(parsed.name || fallbackName, 80) || fallbackName;
-        const skillId = sanitizeId(`${source.repo.split("/")[1] || "skill"}-${name}`);
+        const skillId = marketSkillInstallId(source.repo, name);
         skills.push({
           id: `skill:${source.id}:${skillId}`,
           skillId,
+          sourceSkillId: path.posix.basename(dir) || name,
           source: source.name,
           name,
           description: cleanText(parsed.description),
@@ -300,30 +324,218 @@ async function loadRepoSkillIndex(source) {
   return {skills, warning: failures.length ? `${source.repo} 有 ${failures.length} 个技能读取失败` : ""};
 }
 
+// skills.sh's front page holds its 600 most installed skills in one JSON
+// array embedded in the Next.js payload; its legacy search API lists up to
+// 200 matches. Both are read the same way magpie reads them.
+function parseJsonArrayPrefix(text) {
+  const start = String(text).indexOf("[");
+  if (start < 0) throw new Error("skills.sh 数据缺少技能数组");
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < text.length; index++) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === "[" || char === "{") depth++;
+    else if (char === "]" || char === "}") {
+      depth--;
+      if (depth === 0) return JSON.parse(text.slice(start, index + 1));
+    }
+  }
+  throw new Error("skills.sh 技能列表不完整");
+}
+
+function parseSkillsShPage(html) {
+  const source = String(html || "");
+  const key = 'initialSkills\\":';
+  const index = source.indexOf(key);
+  if (index < 0) throw new Error("skills.sh 页面缺少技能列表");
+  // The array is escaped once into the page's JavaScript string.
+  const decoded = source.slice(index + key.length).replace(/\\\\/g, "\\").replace(/\\"/g, '"');
+  const list = parseJsonArrayPrefix(decoded);
+  if (!Array.isArray(list)) throw new Error("skills.sh 技能列表格式无效");
+  return list.filter(entry => entry && typeof entry.source === "string" && REPO_SLUG.test(entry.source) && typeof entry.skillId === "string" && entry.skillId.trim());
+}
+
+function skillsShListing(entry) {
+  const repo = entry.source.trim();
+  const sourceSkillId = entry.skillId.trim();
+  if (!PLUGIN_NAME.test(sourceSkillId)) return null;
+  const installId = marketSkillInstallId(repo, sourceSkillId);
+  return {
+    id: `skill:${repo}:${sourceSkillId}`,
+    skillId: installId,
+    sourceSkillId,
+    source: repo,
+    name: cleanText(entry.name || sourceSkillId, 80) || sourceSkillId,
+    description: "",
+    repo,
+    ref: "",
+    path: "",
+    installUrl: `https://github.com/${repo}`,
+    homepage: `${SKILLS_SH_URL}/${repo}/${encodeURIComponent(sourceSkillId)}`,
+    installs: Number(entry.installs) || 0,
+  };
+}
+
+function interleaveSkillsByRepo(entries) {
+  const rounds = [];
+  const seen = new Map();
+  for (const entry of entries) {
+    const index = seen.get(entry.source) || 0;
+    seen.set(entry.source, index + 1);
+    if (!rounds[index]) rounds[index] = [];
+    rounds[index].push(entry);
+  }
+  return rounds.flat();
+}
+
+async function loadSkillsShPopular() {
+  const cacheKey = "skills-sh-popular";
+  const cached = await readTimedCache(cacheKey, SKILL_CACHE_TTL_MS);
+  if (Array.isArray(cached) && cached.length > 0) return cached;
+  const [front, trending] = await Promise.allSettled([
+    requestText(`${SKILLS_SH_URL}/`, {timeoutMs: 25_000, retries: 1, headers: SKILLS_SH_HEADERS}),
+    requestText(`${SKILLS_SH_URL}/trending`, {timeoutMs: 25_000, retries: 1, headers: SKILLS_SH_HEADERS}),
+  ]);
+  const entries = [];
+  const seen = new Set();
+  const add = list => {
+    for (const entry of list) {
+      const key = `${entry.source}/${entry.skillId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push(entry);
+    }
+  };
+  const failures = [];
+  for (const result of [front, trending]) {
+    if (result.status === "rejected") {
+      failures.push(cleanText(result.reason?.message || result.reason, 160));
+      continue;
+    }
+    try {
+      add(parseSkillsShPage(result.value));
+    } catch (error) {
+      failures.push(cleanText(error?.message || error, 160));
+    }
+  }
+  if (entries.length === 0) {
+    throw new Error(`skills.sh 榜单加载失败：${failures.join("；") || "没有技能"}`);
+  }
+  const value = interleaveSkillsByRepo(entries).slice(0, SKILLS_SH_POPULAR_LIMIT);
+  await writeTimedCache(cacheKey, value);
+  return value;
+}
+
+async function searchSkillsSh(query) {
+  const params = new URLSearchParams({q: query, limit: String(SKILLS_SH_SEARCH_LIMIT)});
+  const data = await requestJson(`${SKILLS_SH_URL}/api/search?${params.toString()}`, {timeoutMs: 25_000, retries: 1, headers: SKILLS_SH_HEADERS});
+  if (!Array.isArray(data?.skills)) throw new Error("skills.sh 搜索响应缺少 skills 数组");
+  return data.skills.filter(entry => entry && typeof entry.source === "string" && REPO_SLUG.test(entry.source) && typeof entry.skillId === "string" && entry.skillId.trim());
+}
+
+function decodeHtmlEntities(value) {
+  return String(value || "")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function parseMetaDescription(html) {
+  const match = /<meta\s+name="description"\s+content="([^"]*)"/i.exec(String(html || ""));
+  return match ? cleanText(decodeHtmlEntities(match[1])) : "";
+}
+
+async function enrichSkillDescriptions(items, limit) {
+  const cached = await readTimedCache("skills-sh-about", SKILL_CACHE_TTL_MS);
+  const about = cached && typeof cached === "object" && !Array.isArray(cached) ? cached : {};
+  const missing = items.slice(0, limit).filter(item => item.homepage && !item.description && !about[item.id]);
+  let changed = false;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < missing.length) {
+      const item = missing[cursor++];
+      try {
+        const html = await requestText(item.homepage, {timeoutMs: 12_000, retries: 0, headers: SKILLS_SH_HEADERS});
+        const description = parseMetaDescription(html);
+        if (description) {
+          about[item.id] = description;
+          changed = true;
+        }
+      } catch {
+        // A missing description must not hide the skill itself.
+      }
+    }
+  }
+  await Promise.all(Array.from({length: Math.min(SKILLS_SH_DESCRIPTION_WORKERS, missing.length)}, worker));
+  if (changed) await writeTimedCache("skills-sh-about", about);
+  return items.map(item => ({...item, description: cleanText(about[item.id] || item.description)}));
+}
+
 async function searchSkills({query, limit}) {
   const {registry, warning} = await readMarketRegistry();
   const q = cleanText(query, 120).toLowerCase();
-  const cap = Math.max(1, Math.min(80, Number(limit) || 40));
+  const cap = Math.max(1, Math.min(SKILLS_SH_POPULAR_LIMIT, Number(limit) || 40));
   const warnings = warning ? [warning] : [];
   const items = [];
-  const sources = await Promise.allSettled(registry.skills.map(source => loadRepoSkillIndex(source)));
-  sources.forEach((result, index) => {
-    const source = registry.skills[index];
-    if (result.status === "rejected") {
-      warnings.push(`${source.name}：${cleanText(result.reason?.message || result.reason, 160)}`);
-      return;
+  const seen = new Set();
+  const add = list => {
+    for (const item of list) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      items.push(item);
     }
-    if (result.value.warning) warnings.push(result.value.warning);
-    for (const skill of result.value.skills) {
-      if (q && !`${skill.name} ${skill.description} ${skill.path} ${skill.source}`.toLowerCase().includes(q)) continue;
-      items.push(skill);
+  };
+  let remoteLoaded = false;
+
+  if (q.length >= 2) {
+    try {
+      add((await searchSkillsSh(q)).map(skillsShListing).filter(Boolean));
+      remoteLoaded = true;
+    } catch (error) {
+      warnings.push(`skills.sh 搜索：${cleanText(error?.message || error, 160)}`);
     }
-  });
-  if (items.length === 0 && sources.length > 0 && sources.every(result => result.status === "rejected")) {
-    throw new Error(`技能市场加载失败：${warnings.join("；")}`);
   }
-  items.sort((left, right) => left.name.localeCompare(right.name));
-  return {items: items.slice(0, cap), warning: warnings.join("；")};
+
+  try {
+    const popular = await loadSkillsShPopular();
+    add(popular
+      .filter(entry => !q || `${entry.name} ${entry.source} ${entry.skillId}`.toLowerCase().includes(q))
+      .map(skillsShListing)
+      .filter(Boolean));
+    remoteLoaded = true;
+  } catch (error) {
+    warnings.push(`skills.sh 榜单：${cleanText(error?.message || error, 160)}`);
+  }
+
+  if (!remoteLoaded) {
+    const sources = await Promise.allSettled(registry.skills.map(source => loadRepoSkillIndex(source)));
+    sources.forEach((result, index) => {
+      const source = registry.skills[index];
+      if (result.status === "rejected") {
+        warnings.push(`${source.name}：${cleanText(result.reason?.message || result.reason, 160)}`);
+        return;
+      }
+      if (result.value.warning) warnings.push(result.value.warning);
+      add(result.value.skills.filter(skill => !q || `${skill.name} ${skill.description} ${skill.path} ${skill.source}`.toLowerCase().includes(q)));
+    });
+    if (items.length === 0 && sources.length > 0 && sources.every(result => result.status === "rejected")) {
+      throw new Error(`技能市场加载失败：${warnings.join("；")}`);
+    }
+  }
+
+  const page = items.slice(0, cap);
+  const enriched = await enrichSkillDescriptions(page, SKILLS_SH_MAX_DESCRIPTIONS);
+  return {items: enriched, warning: warnings.join("；")};
 }
 
 // ── MCP registry ──────────────────────────────────────────────────────────
@@ -411,17 +623,20 @@ function mcpListing(server) {
 }
 
 async function fetchMcpServers({registry, query, limit, cursor}) {
-  const params = new URLSearchParams({limit: String(limit)});
+  const params = new URLSearchParams({limit: String(limit), version: "latest"});
   if (query) params.set("search", query);
   if (cursor) params.set("cursor", String(cursor));
-  const data = await requestJson(`${registry.mcpRegistry}/v0/servers?${params.toString()}`, {timeoutMs: 20_000, retries: 1});
+  // The registry's search often answers in 13-37s; a shorter deadline
+  // empties the market with a timeout.
+  const data = await requestJson(`${registry.mcpRegistry}/v0/servers?${params.toString()}`, {timeoutMs: MCP_SEARCH_TIMEOUT_MS, retries: 0});
   if (!Array.isArray(data?.servers)) throw new Error("MCP 注册表响应缺少 servers 数组");
   const items = [];
   for (const entry of data.servers) {
     const server = entry?.server;
     if (!server || typeof server !== "object") continue;
-    const latest = entry?._meta?.["io.modelcontextprotocol.registry/official"]?.isLatest;
-    if (latest === false) continue;
+    const meta = entry?._meta?.["io.modelcontextprotocol.registry/official"];
+    if (meta?.isLatest === false) continue;
+    if (meta?.status && meta.status !== "active") continue;
     if (typeof server.name !== "string") continue;
     const listing = mcpListing(server);
     if (listing) items.push(listing);
@@ -429,41 +644,47 @@ async function fetchMcpServers({registry, query, limit, cursor}) {
   return {items, nextCursor: String(data?.metadata?.nextCursor || "")};
 }
 
+function mergeMcpListings(target, seen, list) {
+  for (const listing of list) {
+    if (seen.has(listing.packageName)) continue;
+    seen.add(listing.packageName);
+    target.push(listing);
+  }
+}
+
 async function searchMcp({query, limit, cursor}) {
   const {registry, warning} = await readMarketRegistry();
-  const cap = Math.max(1, Math.min(50, Number(limit) || 30));
+  const cap = Math.max(1, Math.min(MCP_PAGE_LIMIT, Number(limit) || MCP_PAGE_LIMIT));
   const q = cleanText(query, 120);
   const warnings = [];
   if (warning) warnings.push(warning);
 
-  if (q || cursor || registry.featuredMcpQueries.length === 0) {
+  if (q || cursor) {
     const page = await fetchMcpServers({registry, query: q, limit: cap, cursor});
     return {items: page.items, nextCursor: page.nextCursor, warning: warnings.join("；")};
   }
 
-  // An empty query would list the registry alphabetically; aggregate a few
-  // curated searches instead so the market opens on useful servers.
+  // The registry lists every server alphabetically. Mix its first page
+  // with the curated searches so the market opens useful and keeps the
+  // cursor for everything else instead of stopping at the curated set.
+  const raw = await Promise.allSettled([
+    fetchMcpServers({registry, query: "", limit: cap, cursor: ""}),
+    ...registry.featuredMcpQueries.map(term => fetchMcpServers({registry, query: term, limit: 20, cursor: ""})),
+  ]);
   const seen = new Set();
   const items = [];
-  const pages = await Promise.allSettled(
-    registry.featuredMcpQueries.map(term => fetchMcpServers({registry, query: term, limit: 10, cursor: ""})),
-  );
-  pages.forEach((result, index) => {
+  const addPage = (result, label) => {
     if (result.status === "rejected") {
-      warnings.push(`${registry.featuredMcpQueries[index]}：${cleanText(result.reason?.message || result.reason, 160)}`);
+      warnings.push(`${label}：${cleanText(result.reason?.message || result.reason, 160)}`);
       return;
     }
-    for (const listing of result.value.items) {
-      if (seen.has(listing.packageName)) continue;
-      seen.add(listing.packageName);
-      items.push(listing);
-    }
-  });
-  if (items.length === 0 && pages.every(page => page.status === "rejected")) {
-    throw new Error(`MCP 市场加载失败：${warnings.join("；")}`);
-  }
-  items.sort((left, right) => left.name.localeCompare(right.name));
-  return {items: items.slice(0, cap), nextCursor: "", warning: warnings.join("；")};
+    mergeMcpListings(items, seen, result.value.items);
+  };
+  raw.slice(1).forEach((result, index) => addPage(result, registry.featuredMcpQueries[index]));
+  addPage(raw[0], "官方 Registry");
+  if (items.length === 0) throw new Error(`MCP 市场加载失败：${warnings.join("；")}`);
+  const registryPage = raw[0].status === "fulfilled" ? raw[0].value : null;
+  return {items, nextCursor: registryPage?.nextCursor || "", warning: warnings.join("；")};
 }
 
 // ── Agent plugins ─────────────────────────────────────────────────────────
@@ -624,10 +845,12 @@ function npmSearchText(keyword, query) {
   return `${q ? `${q} ` : ""}keywords:${keyword}`;
 }
 
-async function searchPiPlugins({query, limit}) {
+async function searchPiPlugins({query, limit, cursor}) {
   const {registry, warning} = await readMarketRegistry();
-  const cap = Math.max(1, Math.min(50, Number(limit) || 30));
+  const cap = Math.max(1, Math.min(NPM_PLUGIN_LIMIT, Number(limit) || 30));
+  const offset = Math.max(0, Number(cursor) || 0);
   const params = new URLSearchParams({text: npmSearchText(registry.npmPluginKeyword, query), size: String(cap)});
+  if (offset > 0) params.set("from", String(offset));
   const data = await requestJson(`${NPM_SEARCH_URL}?${params.toString()}`, {timeoutMs: 20_000, retries: 1});
   const items = [];
   for (const entry of Array.isArray(data?.objects) ? data.objects : []) {
@@ -648,7 +871,9 @@ async function searchPiPlugins({query, limit}) {
       downloads: Number(entry?.downloads?.weekly) || 0,
     });
   }
-  return {items, warning};
+  const total = Number(data?.total) || 0;
+  const nextCursor = items.length > 0 && offset + items.length < total ? String(offset + items.length) : "";
+  return {items, warning, nextCursor};
 }
 
 function marketplaceCacheKey(source) {
@@ -687,10 +912,11 @@ async function loadMarketplaceCatalog(source) {
   return value;
 }
 
-async function searchMarketplacePlugins({agent, query, limit, env, claudeBinary}) {
+async function searchMarketplacePlugins({agent, query, limit, env, claudeBinary, cursor}) {
   const {registry, warning} = await readMarketRegistry();
   const q = cleanText(query, 120).toLowerCase();
-  const cap = Math.max(1, Math.min(120, Number(limit) || 60));
+  const cap = Math.max(1, Math.min(PLUGIN_PAGE_LIMIT, Number(limit) || 60));
+  const offset = Math.max(0, Number(cursor) || 0);
   const warnings = warning ? [warning] : [];
   let installed = new Set();
   try {
@@ -699,41 +925,45 @@ async function searchMarketplacePlugins({agent, query, limit, env, claudeBinary}
     warnings.push(`已安装插件读取失败：${cleanText(error?.message || error, 160)}`);
   }
   const items = [];
-  for (const source of registry.pluginMarketplaces) {
-    if (!source.agents.includes(agent)) continue;
-    try {
-      const catalog = await loadMarketplaceCatalog(source);
-      for (const plugin of catalog.plugins) {
-        if (q && !`${plugin.name} ${plugin.description} ${plugin.category} ${catalog.name}`.toLowerCase().includes(q)) continue;
-        const id = `${plugin.name}@${catalog.name}`;
-        items.push({
-          id,
-          agent,
-          name: plugin.name,
-          description: plugin.description,
-          version: plugin.version,
-          author: plugin.author,
-          category: plugin.category,
-          homepage: plugin.homepage || plugin.sourceUrl,
-          package: "",
-          marketplace: catalog.name,
-          marketplaceRepo: source.repo,
-          sourceName: source.name,
-          installed: installed.has(id),
-        });
-      }
-    } catch (error) {
-      warnings.push(`${source.name}：${cleanText(error?.message || error, 160)}`);
+  const sources = registry.pluginMarketplaces.filter(source => source.agents.includes(agent));
+  const catalogs = await Promise.allSettled(sources.map(source => loadMarketplaceCatalog(source)));
+  catalogs.forEach((result, index) => {
+    const source = sources[index];
+    if (result.status === "rejected") {
+      warnings.push(`${source.name}：${cleanText(result.reason?.message || result.reason, 160)}`);
+      return;
     }
-  }
+    const catalog = result.value;
+    for (const plugin of catalog.plugins) {
+      if (q && !`${plugin.name} ${plugin.description} ${plugin.category} ${catalog.name}`.toLowerCase().includes(q)) continue;
+      const id = `${plugin.name}@${catalog.name}`;
+      items.push({
+        id,
+        agent,
+        name: plugin.name,
+        description: plugin.description,
+        version: plugin.version,
+        author: plugin.author,
+        category: plugin.category,
+        homepage: plugin.homepage || plugin.sourceUrl,
+        package: "",
+        marketplace: catalog.name,
+        marketplaceRepo: source.repo,
+        sourceName: source.name,
+        installed: installed.has(id),
+      });
+    }
+  });
   items.sort((left, right) => left.name.localeCompare(right.name));
-  return {items: items.slice(0, cap), warning: warnings.join("；")};
+  const page = items.slice(offset, offset + cap);
+  const nextCursor = offset + page.length < items.length ? String(offset + page.length) : "";
+  return {items: page, warning: warnings.join("；"), nextCursor};
 }
 
-async function searchAgentPlugins({agent, query, limit, env, claudeBinary}) {
+async function searchAgentPlugins({agent, query, limit, env, claudeBinary, cursor}) {
   const target = String(agent || "").trim().toLowerCase();
-  if (target === "pi") return searchPiPlugins({query, limit});
-  if (target === "omp" || target === "claude") return searchMarketplacePlugins({agent: target, query, limit, env, claudeBinary});
+  if (target === "pi") return searchPiPlugins({query, limit, cursor});
+  if (target === "omp" || target === "claude") return searchMarketplacePlugins({agent: target, query, limit, env, claudeBinary, cursor});
   throw new Error(`不支持的插件市场目标：${agent}`);
 }
 
@@ -1134,6 +1364,9 @@ async function resetAgentPermissions({agent, env}) {
 // Exposed for tools/test-extension-market.mjs; the hub never calls this object.
 export const marketInternals = {
   parseSkillFrontmatter,
+  parseSkillsShPage,
+  skillsShListing,
+  marketSkillInstallId,
   normalizeRules,
   mcpListing,
   OPENCODE_PRESETS,

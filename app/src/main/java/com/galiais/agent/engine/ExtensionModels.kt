@@ -303,6 +303,7 @@ data class ManagedHook(
 data class MarketResult<T>(
     val items: List<T> = emptyList(),
     val warning: String = "",
+    val nextCursor: String = "",
 )
 
 /** Agents whose default permission policy Solbraid can edit in their native config. */
@@ -313,6 +314,7 @@ val PERMISSION_CAPABLE_AGENTS: Set<String> = setOf("pi", "omp", "opencode2")
 data class MarketSkillListing(
     val id: String,
     val skillId: String,
+    val sourceSkillId: String = "",
     val name: String,
     val description: String = "",
     val source: String = "",
@@ -326,6 +328,7 @@ data class MarketSkillListing(
         fun fromJson(obj: JSONObject) = MarketSkillListing(
             id = obj.getString("id"),
             skillId = obj.getString("skillId"),
+            sourceSkillId = obj.optString("sourceSkillId", obj.optString("skillId")),
             name = obj.getString("name"),
             description = obj.optString("description"),
             source = obj.optString("source"),

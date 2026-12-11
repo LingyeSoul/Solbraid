@@ -481,34 +481,63 @@ class ExtensionRepository(
         )
     }
 
-    suspend fun searchMarketMcp(query: String, limit: Int): MarketResult<MarketMcpListing> {
+    suspend fun searchMarketMcp(query: String, limit: Int, cursor: String): MarketResult<MarketMcpListing> {
         requireMarketRuntime()
         val res = runtime.hubRequest(
             "extensions/marketSearchMcp",
-            jsonOf("query" to query, "limit" to limit),
+            jsonOf("query" to query, "limit" to limit, "cursor" to cursor),
             timeoutMs = 90_000,
         )
         return MarketResult(
             items = res.arr("items").objects().map(MarketMcpListing::fromJson),
             warning = res.optString("warning"),
+            nextCursor = res.optString("nextCursor"),
         )
     }
 
-    suspend fun searchMarketPlugins(agent: String, query: String, limit: Int): MarketResult<MarketPluginListing> {
+    suspend fun searchMarketPlugins(agent: String, query: String, limit: Int, cursor: String): MarketResult<MarketPluginListing> {
         requireMarketRuntime()
         val res = runtime.hubRequest(
             "extensions/marketSearchPlugins",
-            jsonOf("agent" to agent, "query" to query, "limit" to limit),
+            jsonOf("agent" to agent, "query" to query, "limit" to limit, "cursor" to cursor),
             timeoutMs = 150_000,
         )
         return MarketResult(
             items = res.arr("items").objects().map(MarketPluginListing::fromJson),
             warning = res.optString("warning"),
+            nextCursor = res.optString("nextCursor"),
         )
     }
 
     suspend fun installMarketSkill(listing: MarketSkillListing, targets: List<String>, scope: String) = skillMutex.withLock {
-        registerSkillFromGitHub(url = listing.installUrl, targets = targets, scope = scope, skillId = listing.skillId)
+        check(runtime.snapshot.value.ready && runtime.hubAvailable) { "请先启动本地运行环境" }
+        require(targets.isNotEmpty()) { "请至少选择一个生效 Agent" }
+        val res = runtime.hubRequest(
+            "extensions/marketInstallSkill",
+            jsonOf(
+                "source" to listing.repo,
+                "sourceSkillId" to listing.sourceSkillId.ifBlank { listing.skillId },
+                "skillId" to listing.skillId,
+                "name" to listing.name,
+                "installUrl" to listing.installUrl,
+                "path" to listing.path,
+            ),
+            timeoutMs = 130_000,
+        )
+        val skill = ManagedSkill(
+            id = res.getString("id"),
+            name = res.optString("name", res.getString("id")),
+            description = res.optString("description"),
+            body = res.optString("body"),
+            dirPath = res.getString("dirPath"),
+            source = "github",
+            sourceUrl = listing.installUrl,
+            enabled = true,
+            scope = scope,
+            targets = targets,
+        )
+        commit { reg -> reg.copy(skills = reg.skills.filterNot { it.id == skill.id } + skill) }
+        onNotify("已安装技能：${skill.name}")
     }
 
     fun installMarketMcp(listing: MarketMcpListing, targets: List<String>, scope: String) {
