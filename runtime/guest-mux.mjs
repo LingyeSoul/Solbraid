@@ -4,7 +4,7 @@ import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
-import {resolveCliInstallation, bundledCliInstallation, cliPathDirectories} from "./cli-components.mjs";
+import {resolveCliInstallation, cliPathDirectories} from "./cli-components.mjs";
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {RemoteEndpointStore} from "./native-remote-bridges.mjs";
 
@@ -93,7 +93,7 @@ function classifyTurnSignal(msgOrMethod, direction) {
 
 const CHANNELS = {
   "codex": {
-    cmd: "/opt/galiais-codex/usr/lib/chatgpt/resources/codex",
+    cmd: "codex",
     // Android 使用原生执行，初始化时也必须覆盖沙箱默认值，避免检查 bubblewrap；同步开启 ultrafast_mode 特性门控。
     args: ["-c", "sandbox_mode=\"danger-full-access\"", "-c", "thread_unload_delay_secs=0", "-c", "features.ultrafast_mode=true", "app-server", "--listen", "stdio://"],
   },
@@ -149,18 +149,10 @@ function canConnect(sockPath) {
   });
 }
 
-async function resolveCodexBinaryWithFallback() {
+async function resolveCodexBinary() {
   const inst = await resolveCliInstallation("codex");
-  try {
-    fs.accessSync(inst.binary, fs.constants.X_OK);
-    return inst.binary;
-  } catch {
-    if (!inst.bundled) {
-      const fallback = bundledCliInstallation("codex");
-      return fallback.binary;
-    }
-    return inst.binary;
-  }
+  if (!inst.binary) throw new Error("Codex 未安装，请先在首次启动引导或 Agent 管理页下载安装");
+  return inst.binary;
 }
 
 async function resolveCodexChannelSpec() {
@@ -182,7 +174,7 @@ async function resolveCodexChannelSpec() {
       }
     }
   } catch {}
-  return {...CHANNELS.codex, cmd: await resolveCodexBinaryWithFallback()};
+  return {...CHANNELS.codex, cmd: await resolveCodexBinary()};
 }
 
 async function acquireStartupLock(lockPath) {

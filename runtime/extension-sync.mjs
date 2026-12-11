@@ -370,7 +370,7 @@ function projectWebSearchConfig(payload) {
 }
 
 /**
- * 把托管 MCP 与宿主网页工具写入 Pi 原生 `mcp.json`（pi-acp 0.0.36 丢弃 ACP
+ * 把托管 MCP 与宿主网页工具写入 Pi 原生 `mcp.json`（Pi RPC 直接读取该文件）
  * session/new 的 mcpServers，只有原生配置能到达 pi）。仅替换 `solbraid_`
  * 前缀的条目，用户手写服务器与顶层设置原样保留。
  */

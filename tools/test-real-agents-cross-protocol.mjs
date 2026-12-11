@@ -7,7 +7,7 @@ import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 
 const BINS = {
-  codex: "/opt/galiais-codex/usr/lib/chatgpt/resources/codex",
+  codex: process.env.SOLBRAID_CODEX_BIN || "codex",
   claude: process.env.SOLBRAID_CLAUDE_BIN || "claude",
   agy: process.env.SOLBRAID_AGY_BIN || "agy",
 };

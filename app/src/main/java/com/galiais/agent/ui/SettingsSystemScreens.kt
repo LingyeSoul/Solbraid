@@ -148,10 +148,9 @@ fun AboutSettingsScreen(
             }
         }
 
-        SectionLabel("Agent 参考版本（Codex 随包内置，其余应用内下载）")
+        SectionLabel("Agent 参考版本（应用内下载安装）")
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                AgentVersionRow("Codex", BuildConfig.BUNDLED_CODEX_VERSION)
                 AgentVersionRow("Claude Code", BuildConfig.BUNDLED_CLAUDE_VERSION)
                 AgentVersionRow("Antigravity CLI", BuildConfig.BUNDLED_ANTIGRAVITY_VERSION)
                 SecondaryPillButton("管理 Agent", onClick = { onNavigate("settings/agents") })

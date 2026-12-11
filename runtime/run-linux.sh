@@ -14,8 +14,7 @@ test "$#" -gt 0
 test -f "$root/.galiais-ready"
 test -f "$base/native-lib.path"
 IFS= read -r nlib < "$base/native-lib.path"
-test -d "$nlib" && test -f "$nlib/libbin_codex.so"
-test -f "$nlib/libbin_codex_code_mode_host.so"
+test -d "$nlib" && test -f "$nlib/libbin_node.so"
 runtime_generation="$nlib"
 if test -f "$base/vm-runtime/runtime-generation"; then
     IFS= read -r runtime_hash < "$base/vm-runtime/runtime-generation" || runtime_hash=""
@@ -181,14 +180,8 @@ setup_mounts() {
         done < "$GALIAIS_EXTRA_MOUNTS_FILE"
     fi
 
-    # Codex 按 /proc/self/exe 查找同目录的 Code Mode Host，文件挂载可保留入口路径。
     resources="$root/opt/galiais-codex/usr/lib/chatgpt/resources"
-    codex_entry="$resources/codex"
     mkdir -p "$resources"
-    if test -L "$codex_entry"; then rm -f "$codex_entry"; fi
-    if ! test -e "$codex_entry"; then : > "$codex_entry"; fi
-    test -f "$codex_entry"
-    ln -sf /opt/galiais-native/libbin_codex_code_mode_host.so "$resources/codex-code-mode-host"
 
     # 非默认发行版只读挂载宿主运行脚本并生成自动适配 glibc/musl 的 node/rg/solbraid 包装入口
     if test "$env_id" != "default"; then
@@ -206,23 +199,10 @@ EOF
     if test -f "$root/opt/.galiais-nlib"; then
         IFS= read -r prev_nlib < "$root/opt/.galiais-nlib" || true
     fi
-    if test "$prev_nlib" != "$nlib" || ! test "$root/opt/galiais-native/libbin_codex.so" -ef "$nlib/libbin_codex.so"; then
-        if is_mounted "/opt/galiais-codex/usr/lib/chatgpt/resources/codex"; then
-            umount "$codex_entry" 2>/dev/null || umount -l "$codex_entry" || true
-        fi
+    if test "$prev_nlib" != "$nlib" || ! test "$root/opt/galiais-native/libbin_node.so" -ef "$nlib/libbin_node.so"; then
         umount "$root/opt/galiais-native" 2>/dev/null || umount -l "$root/opt/galiais-native" 2>/dev/null || true
         mount -o bind "$nlib" "$root/opt/galiais-native"
         printf '%s\n' "$nlib" > "$root/opt/.galiais-nlib"
-    fi
-    if ! test "$codex_entry" -ef "$nlib/libbin_codex.so"; then
-        if is_mounted "/opt/galiais-codex/usr/lib/chatgpt/resources/codex"; then
-            umount "$codex_entry" 2>/dev/null || umount -l "$codex_entry" || true
-        fi
-        mount -o bind "$nlib/libbin_codex.so" "$codex_entry"
-    fi
-    if ! test "$codex_entry" -ef "$nlib/libbin_codex.so" || ! test -x "$codex_entry"; then
-        echo 'Codex 启动组件加载失败' >&2
-        exit 1
     fi
 }
 

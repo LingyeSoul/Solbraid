@@ -10,6 +10,7 @@ enum class AgentProtocol(val wireId: String, val badge: String, val description:
     CODEX_NATIVE("codex-native", "Codex Native", "官方 Codex app-server v2 原生协议"),
     CLAUDE_NATIVE("claude-native", "Claude SDK", "官方 Claude Agent SDK 原生协议"),
     ACP("acp", "ACP", "开放标准 Agent Client Protocol（JSON-RPC 2.0 over stdio）"),
+    PI_RPC("pi-rpc", "Pi RPC", "Pi 原生 JSONL RPC（stdin/stdout 双向长驻）"),
     NDJSON("ndjson", "NDJSON", "通用 stream-json / JSONL 流式命令行桥接"),
     EXEC_STREAM("exec-stream", "CLI Exec", "通用命令行标准输出流式桥接");
 
@@ -113,7 +114,7 @@ data class AgentCapabilities(
 
 @Immutable
 data class AgentInstallSpec(
-    /** builtin / cli / npm / script / custom */
+    /** cli / npm / script / custom */
     val strategy: String = "custom",
     val packageName: String? = null,
     val packages: List<String> = emptyList(),
@@ -124,7 +125,6 @@ data class AgentInstallSpec(
     val requiredCommands: List<String> = emptyList(),
 ) {
     fun previewCommand(): String = when (strategy) {
-        "builtin" -> "内置组件，随运行环境安装"
         "cli" -> "应用内下载并校验官方 CLI"
         "npm" -> "npm install --prefix ~/.galiais/npm-global -g " +
             (packages.ifEmpty { listOfNotNull(packageName) }).joinToString(" ")
@@ -303,7 +303,7 @@ data class AgentManifest(
             val capFallback = when (protocol) {
                 AgentProtocol.CODEX_NATIVE -> AgentCapabilities.CODEX
                 AgentProtocol.CLAUDE_NATIVE -> AgentCapabilities.CLAUDE
-                AgentProtocol.ACP -> AgentCapabilities.ACP_DEFAULT
+                AgentProtocol.ACP, AgentProtocol.PI_RPC -> AgentCapabilities.ACP_DEFAULT
                 else -> AgentCapabilities.BRIDGE_DEFAULT
             }
             return AgentManifest(
@@ -392,7 +392,7 @@ data class CliAuthStatus(
     val raw: String = "",
 )
 
-/** 应用内置 Agent 清单：Codex 随 APK 内置，其余 Agent 在应用内下载安装。 */
+/** 应用内置 Agent 清单：所有 Agent 均在应用内下载安装。 */
 object BuiltInAgents {
     /** Marker bridge: these agents reach custom providers through the local unified gateway. */
     private val UNIFIED_GATEWAY = AgentProviderBridge(gatewayRoute = "openai-chat")
@@ -405,9 +405,9 @@ object BuiltInAgents {
         accentHex = 0xFF10A37F,
         protocol = AgentProtocol.CODEX_NATIVE,
         builtIn = true,
-        preinstalled = true,
+        preinstalled = false,
         homepage = "https://github.com/openai/codex",
-        install = AgentInstallSpec(strategy = "builtin"),
+        install = AgentInstallSpec(strategy = "cli", versionArgs = listOf("--version")),
         capabilities = AgentCapabilities.CODEX,
     )
 
@@ -491,22 +491,21 @@ object BuiltInAgents {
         vendor = "Earendil Works",
         description = "轻量可扩展的编码 Agent，支持技能、提示模板与会话恢复。",
         accentHex = 0xFF6366F1,
-        protocol = AgentProtocol.ACP,
+        protocol = AgentProtocol.PI_RPC,
         builtIn = true,
         preinstalled = false,
         homepage = "https://pi.dev",
         install = AgentInstallSpec(
             strategy = "npm",
-            packages = listOf("@earendil-works/pi-coding-agent@1.9.0", "pi-acp@0.0.36"),
+            packages = listOf("@earendil-works/pi-coding-agent@1.9.0"),
             binaryPath = "pi",
             versionArgs = listOf("--version"),
             requiredCommands = listOf("node", "npm"),
         ),
         launch = AgentLaunchSpec(
-            command = "pi-acp",
-            args = emptyList(),
-            authLoginCommand = "pi-acp --terminal-login",
-            env = mapOf("PI_ACP_ENABLE_EMBEDDED_CONTEXT" to "true"),
+            command = "pi",
+            args = listOf("--mode", "rpc", "--approve"),
+            authLoginCommand = "pi",
         ),
         providerBridge = UNIFIED_GATEWAY,
         capabilities = AgentCapabilities(

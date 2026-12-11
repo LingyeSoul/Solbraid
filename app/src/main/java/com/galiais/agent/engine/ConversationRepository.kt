@@ -406,6 +406,9 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                             try { superAgent.loadPersisted() }
                             catch (cancel: CancellationException) { throw cancel }
                             catch (error: Exception) { Log.w("GALIAIS", "恢复工单失败", error) }
+                            try { cliUpdates.refresh() }
+                            catch (cancel: CancellationException) { throw cancel }
+                            catch (error: Exception) { Log.w("GALIAIS", "读取 Agent 版本状态失败", error) }
                             if (runtime.isServiceReady) refresh().join()
                         } finally {
                             initialSyncDoneFlow.value = true
@@ -554,10 +557,16 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
             loadingFlow.value = true
             try {
+                // Codex 不随 APK 打包；未安装时跳过其通道，避免每次刷新都产生连接错误。
+                val codexAvailable = cliUpdates.states.value["codex"]?.installedVersion?.isNotBlank() != false
                 val cloneEngines = settings.state.value.agentProfiles
-                    .filter { it.baseEngineId in setOf("codex", "claude") }
+                    .filter { it.baseEngineId == "claude" || (it.baseEngineId == "codex" && codexAvailable) }
                     .map { adapter(EngineKind.of(it.id)) }
-                val nativeEngines = listOf<EngineAdapter>(codex, claude) + cloneEngines
+                val nativeEngines = buildList {
+                    if (codexAvailable) add(codex)
+                    add(claude)
+                    addAll(cloneEngines)
+                }
                 val nativeEngineIds = nativeEngines.mapTo(HashSet()) { it.kind.id }
                 for (engine in nativeEngines) {
                     if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch

@@ -147,7 +147,7 @@ internal class RuntimeCheckpoint(private val context: Context, private val mode:
             }
             val installed = File(context.applicationInfo.nativeLibraryDir)
             val entries = zip.entries().asSequence().filter { !it.isDirectory && it.name.startsWith("lib/$abi/") }.toList()
-            check(entries.any { it.name.endsWith("/libbin_codex.so") } && entries.any { it.name.endsWith("/libbin_node.so") }) { "安全模式原生组件不完整" }
+            check(entries.any { it.name.endsWith("/libbin_node.so") } && entries.any { it.name.endsWith("/libbin_rg.so") }) { "安全模式原生组件不完整" }
             for (entry in entries) {
                 check(!cancelled()) { "已取消恢复" }
                 val name = entry.name.removePrefix("lib/$abi/")

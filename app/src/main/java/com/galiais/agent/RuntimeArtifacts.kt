@@ -135,19 +135,6 @@ class RuntimeArtifacts(private val context: Context, private val cancelled: Atom
     companion object {
         val isArm64: Boolean get() = Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a"
 
-        private val codexAmd64 = RuntimeArtifact(
-            "codex-26.1117.41037-amd64.deb",
-            "https://persistent.oaistatic.com/codex-app-prod/linux/deb/pool/main/c/chatgpt/chatgpt_26.1117.41037_amd64.deb",
-            "830e251b6ca4ad45fe6904127a790e8f00f7c26ed4c8039473f7323c7c4e2692",
-            534451850,
-        )
-        private val codexArm64 = RuntimeArtifact(
-            "codex-0.174.0-linux-arm64.tgz",
-            "https://registry.npmmirror.com/@openai/codex/-/codex-0.174.0-linux-arm64.tgz",
-            "f31e3687226ad881b746dae00d8398c00883c694c69b5f8672bcf1ef0534b4f2",
-            155233583,
-            fallbackUrls = listOf("https://registry.npmjs.org/@openai/codex/-/codex-0.174.0-linux-arm64.tgz"),
-        )
         val nodeArm64 = RuntimeArtifact(
             "node-v22.14.0-linux-arm64.tar.gz",
             "https://npmmirror.com/mirrors/node/v22.14.0/node-v22.14.0-linux-arm64.tar.gz",
@@ -182,7 +169,6 @@ class RuntimeArtifacts(private val context: Context, private val cancelled: Atom
             fallbackUrls = listOf("https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261105/ubuntu-24.04-minimal-cloudimg-arm64.img"),
         )
 
-        val codex: RuntimeArtifact get() = if (isArm64) codexArm64 else codexAmd64
         val claude: RuntimeArtifact get() = if (isArm64) claudeArm64 else claudeAmd64
         val image: RuntimeArtifact get() = if (isArm64) imageArm64 else imageAmd64
     }

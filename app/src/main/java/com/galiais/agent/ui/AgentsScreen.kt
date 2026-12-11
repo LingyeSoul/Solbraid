@@ -40,7 +40,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.galiais.agent.BuildConfig
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.AgentManifest
@@ -150,7 +149,7 @@ fun AgentsScreen(
         }
 
         SectionHeader(
-            title = "内置编码 Agent（${installedAgents.size}）",
+            title = "编码 Agent（${installedAgents.size}）",
             trailing = {
                 CompactActionButton("网页搜索", onClick = { showWebSearch = true })
                 CompactActionButton("镜像与代理", onClick = { showAcceleration = true })
@@ -160,8 +159,7 @@ fun AgentsScreen(
             installedAgents.forEachIndexed { idx, agent ->
                 val status = statuses[agent.id]
                 val cliStateId = agent.baseEngineId ?: agent.id
-                val bundledVer = if (cliStateId == "codex") BuildConfig.BUNDLED_CODEX_VERSION else null
-                val cliVer = cliStates[cliStateId]?.currentVersion?.takeIf { it.isNotBlank() } ?: bundledVer
+                val cliVer = cliStates[cliStateId]?.currentVersion?.takeIf { it.isNotBlank() }
                 val cliInstalled = cliStates[cliStateId]?.installedVersion?.isNotBlank() == true
                 val provName = settings.provider(settings.defaultProviderIdFor(agent.engineKind))?.name
                 val modelName = settings.defaultModelFor(agent.engineKind)
@@ -205,7 +203,7 @@ fun AgentsScreen(
         Column(modifier.fillMaxSize().galiaisCanvasBackground()) {
             GaliaisTopBar(
                 title = "Agent 管理",
-                subtitle = "Codex 随包内置，其余 Agent 应用内下载安装",
+                subtitle = "所有 Agent 均在应用内下载安装",
                 loading = refreshing,
                 actions = headerActions,
             )

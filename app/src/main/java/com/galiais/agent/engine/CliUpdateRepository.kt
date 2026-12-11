@@ -20,12 +20,10 @@ data class CliUpdateState(
     val phase: String,
     val updateAvailable: Boolean,
     val pendingRestart: Boolean,
-    val bundled: Boolean,
     val downloadedBytes: Long,
     val totalBytes: Long?,
     val checkedAt: Long?,
     val error: String?,
-    val canRestore: Boolean,
     val speedBytesPerSec: Long = 0L,
     val cachedBytes: Long = 0L,
     val detail: String? = null,
@@ -49,10 +47,9 @@ data class CliUpdateState(
             return CliUpdateState(
                 id, value.optString("currentVersion"), value.optString("installedVersion"),
                 value.str("latestVersion"), value.optString("phase", "idle"),
-                value.optBoolean("updateAvailable"), value.optBoolean("pendingRestart"), value.optBoolean("bundled", true),
+                value.optBoolean("updateAvailable"), value.optBoolean("pendingRestart"),
                 value.optLong("downloadedBytes"), value.optLong("totalBytes").takeUnless { value.isNull("totalBytes") },
                 value.optLong("checkedAt").takeUnless { value.isNull("checkedAt") }, value.str("error"),
-                value.optBoolean("canRestore"),
                 value.optLong("speedBytesPerSec", 0L).coerceAtLeast(0L),
                 value.optLong("cachedBytes", 0L).coerceAtLeast(0L),
                 value.str("detail"),
@@ -125,49 +122,52 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
         val response = runtime.hubRequest("cli/check", jsonOf("agentId" to agentId), timeoutMs = 100_000)
         response.arr("updates").objects().forEach(::accept)
     }
+    private suspend fun installNow(id: String, version: String) {
+        val response = runtime.hubRequest("cli/install", jsonOf("agentId" to id, "version" to version), timeoutMs = com.galiais.agent.CliRpcConnection.NO_TIMEOUT_MS)
+        val updated = CliUpdateState.fromJson(response.getJSONObject("update"))
+        statesFlow.value = statesFlow.value + (updated.id to updated)
+        if (!updated.pendingRestart) {
+            repo.notify("${engineLabel(id)} ${updated.installedVersion} 已生效")
+        } else if (id in setOf("codex", "claude")) {
+            if (isEngineBusy(id)) {
+                synchronized(deferredReloadIds) { deferredReloadIds.add(id) }
+                repo.notify("${engineLabel(id)} ${updated.installedVersion} 已安装，本轮结束后生效")
+            } else {
+                performSingleEngineHotReload(id, automatic = true)
+            }
+        } else {
+            repo.notify("更新已安装（${updated.installedVersion}），待重启生效；请在合适时机点击「重启生效」")
+        }
+    }
+
     fun install(id: String, version: String) = repo.scope.launch {
         try {
-            val response = runtime.hubRequest("cli/install", jsonOf("agentId" to id, "version" to version), timeoutMs = com.galiais.agent.CliRpcConnection.NO_TIMEOUT_MS)
-            val updated = CliUpdateState.fromJson(response.getJSONObject("update"))
-            statesFlow.value = statesFlow.value + (updated.id to updated)
-            if (!updated.pendingRestart) {
-                repo.notify("${engineLabel(id)} ${updated.installedVersion} 已生效")
-            } else if (id in setOf("codex", "claude")) {
-                if (isEngineBusy(id)) {
-                    synchronized(deferredReloadIds) { deferredReloadIds.add(id) }
-                    repo.notify("${engineLabel(id)} ${updated.installedVersion} 已安装，本轮结束后生效")
-                } else {
-                    performSingleEngineHotReload(id, automatic = true)
-                }
-            } else {
-                repo.notify("更新已安装（${updated.installedVersion}），待重启生效；请在合适时机点击「重启生效」")
-            }
+            installNow(id, version)
         } catch (cancel: CancellationException) { throw cancel }
         catch (error: Exception) {
             if (statesFlow.value[id]?.phase !in setOf("cancelled", "cancelling")) repo.notify("CLI 更新失败：" + (error.message ?: "请重试"))
         }
     }
+
+    /** 未安装时一键检查并安装最新版本，避免用户先点检查再点安装。 */
+    fun installLatest(id: String) = repo.scope.launch {
+        try {
+            check(runtime.hubAvailable) { "请先启动运行环境" }
+            repo.envSsh.syncBeforeLaunch()
+            val response = runtime.hubRequest("cli/check", jsonOf("agentId" to id), timeoutMs = 100_000)
+            response.arr("updates").objects().forEach(::accept)
+            val current = statesFlow.value[id]
+            val latest = current?.latestVersion?.takeIf { it.isNotBlank() }
+                ?: error(current?.error ?: "未找到可安装版本")
+            installNow(id, latest)
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (error: Exception) {
+            if (statesFlow.value[id]?.phase !in setOf("cancelled", "cancelling")) repo.notify("CLI 安装失败：" + (error.message ?: "请重试"))
+        }
+    }
     fun cancel(id: String) = repo.launchOperation("取消更新失败") {
         runtime.hubRequest("cli/cancel", jsonOf("agentId" to id), timeoutMs = 10_000)
     }
-    fun restore(id: String) = repo.launchOperation("恢复内置版本失败") {
-        val response = runtime.hubRequest("cli/restore", jsonOf("agentId" to id), timeoutMs = 15_000)
-        val updated = CliUpdateState.fromJson(response.getJSONObject("update"))
-        statesFlow.value = statesFlow.value + (updated.id to updated)
-        if (!updated.pendingRestart) {
-            repo.notify("已热切回内置版本 ${engineLabel(id)} ${updated.installedVersion}，无需重启")
-        } else if (id in setOf("codex", "claude")) {
-            if (isEngineBusy(id)) {
-                synchronized(deferredReloadIds) { deferredReloadIds.add(id) }
-                repo.notify("已选择内置版本 ${updated.installedVersion}，当前任务结束后切换")
-            } else {
-                performSingleEngineHotReload(id, automatic = true)
-            }
-        } else {
-            repo.notify("已选择内置版本（${updated.installedVersion}），待重启生效；请在合适时机点击「重启生效」")
-        }
-    }
-
     /** 立即对单个引擎（codex / claude）执行无感热重载，不重启运行环境、不中断终端 PTY 与 SSH。 */
     fun reloadEngine(id: String) = repo.launchOperation("热重载引擎失败") {
         require(id in setOf("codex", "claude")) { "仅支持 Codex 与 Claude Code 单引擎热重载" }
@@ -187,7 +187,7 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
         }
         reloadingEngineFlow.value = id
         try {
-            val res = runtime.reloadSingleEngine(id)
+            runtime.reloadSingleEngine(id)
             when (id) {
                 "codex" -> {
                     repo.codex.reset()
@@ -200,13 +200,7 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
             val appliedResp = runtime.hubRequest("cli/markApplied", jsonOf("agentId" to id), timeoutMs = 15_000)
             val applied = CliUpdateState.fromJson(appliedResp.getJSONObject("update"))
             statesFlow.value = statesFlow.value + (applied.id to applied)
-            val rolledBack = res.optBoolean("rolledBack", false)
-            val warn = res.str("warning")
-            if (rolledBack) {
-                repo.notify(warn ?: "${engineLabel(id)} 启动失败，已恢复内置版本 ${applied.currentVersion}")
-            } else {
-                repo.notify("${engineLabel(id)} ${applied.currentVersion} 已生效")
-            }
+            repo.notify("${engineLabel(id)} ${applied.currentVersion} 已生效")
         } finally {
             reloadingEngineFlow.value = null
         }

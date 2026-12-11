@@ -432,7 +432,7 @@ is_our_runtime_pid() {
     cmd=$(read_proc_cmdline "$target_pid" || true)
     [ -n "$cmd" ] || return 1
     case "$cmd" in
-        *guest-mux.mjs*|*claude-host.mjs*|*provider-gateway.mjs*|*agent-hub.mjs*|*/chatgpt/resources/codex*|*/chatgpt/resources/node*|*/chatgpt/resources/agy*|*/chatgpt/resources/claude*|*chroot-keepalive.sh*|*libbin_codex*|*libbin_claude*|*libbin_node*|*libbin_antigravity*)
+        *guest-mux.mjs*|*claude-host.mjs*|*provider-gateway.mjs*|*agent-hub.mjs*|*/chatgpt/resources/node*|*/chatgpt/resources/agy*|*/chatgpt/resources/claude*|*chroot-keepalive.sh*|*libbin_claude*|*libbin_node*|*libbin_antigravity*)
             return 0
             ;;
         *)

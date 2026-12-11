@@ -22,7 +22,7 @@ fi
 test "$#" -gt 0
 test -x "$nlib/libproot.so"
 test -x "$nlib/libproot-loader.so"
-test -f "$nlib/libbin_codex.so" && test -f "$nlib/libbin_codex_code_mode_host.so"
+test -f "$nlib/libbin_node.so"
 test -f "$root/.galiais-ready"
 
 run_user="${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}"
@@ -31,14 +31,8 @@ case "$run_user" in
 esac
 mkdir -p "$cache/proot-tmp" "$base/ap" "$root/opt/galiais-native" "$root/opt/solbraid-profiles" "$root/home/$run_user/workspace"
 
-# 文件映射保留 Codex 的入口目录，使其能找到同目录的 Code Mode Host。
-codex_path=/opt/galiais-codex/usr/lib/chatgpt/resources/codex
 resources="$root/opt/galiais-codex/usr/lib/chatgpt/resources"
 mkdir -p "$resources"
-if test -L "$root$codex_path"; then rm -f "$root$codex_path"; fi
-if ! test -e "$root$codex_path"; then : > "$root$codex_path"; fi
-test -f "$root$codex_path"
-ln -sf /opt/galiais-native/libbin_codex_code_mode_host.so "$resources/codex-code-mode-host"
 
 write_musl_aware_wrapper() {
     local target_path="$1"
@@ -130,7 +124,7 @@ fi
 if test "${GALIAIS_PROOT_LINK2SYMLINK:-1}" != "0"; then
     set -- --link2symlink "$@"
 fi
-set -- -r "$root" -b /dev -b /proc -b /sys -b "$nlib:/opt/galiais-native" -b "$nlib/libbin_codex.so:$codex_path" "$@"
+set -- -r "$root" -b /dev -b /proc -b /sys -b "$nlib:/opt/galiais-native" "$@"
 if [ "$(uname -m)" = x86_64 ] && { [ "${GALIAIS_HOST_PAGE_SIZE:-4096}" -gt 4096 ] || [ "$(getprop ro.build.version.sdk)" = 28 ]; }; then
     export PROOT_FORCE_FOREIGN_BINARY=1
     set -- -q "$nlib/libbin_qemu_x86_64.so" "$@"

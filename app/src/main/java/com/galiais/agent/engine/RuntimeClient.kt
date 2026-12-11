@@ -537,8 +537,8 @@ class RuntimeClient(val app: Application) {
     }
 
     /** 单引擎进程级热重载（仅重启 codex 或 claude 守护通道，不中断本地终端 PTY、SSH、SFTP 与其它引擎）。 */
-    suspend fun reloadSingleEngine(channel: String, failRuntimeOnError: Boolean = true): JSONObject = try {
-        connected().reloadSingleEngine(channel, failRuntimeOnError).await()
+    suspend fun reloadSingleEngine(channel: String): JSONObject = try {
+        connected().reloadSingleEngine(channel).await()
     } catch (error: CliRpcException) {
         throw EngineException(error.code, error.message ?: "单引擎热重载失败")
     } catch (error: java.util.concurrent.CompletionException) {

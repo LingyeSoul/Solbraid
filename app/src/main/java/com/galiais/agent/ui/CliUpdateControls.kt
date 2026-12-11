@@ -43,10 +43,16 @@ fun CliUpdateControls(
     val isThisReloading = reloadingEngine == agentId
     val supportsHotReload = agentId in setOf("codex", "claude")
     val state = states[agentId]
+    val notInstalled = state?.installedVersion.isNullOrBlank() == true
+    val isWorking = state?.working == true
+    val agentLabel = when (agentId) {
+        "codex" -> "Codex"
+        "claude" -> "Claude Code"
+        else -> "Antigravity"
+    }
     val anyInstall = states.values.any { it.installing }
     val scope = rememberCoroutineScope()
     var confirmInstall by remember { mutableStateOf(false) }
-    var confirmRestore by remember { mutableStateOf(false) }
     var confirmRestart by remember { mutableStateOf(false) }
     var changelogText by remember { mutableStateOf<String?>(null) }
     var loadingChangelog by remember { mutableStateOf(false) }
@@ -58,7 +64,7 @@ fun CliUpdateControls(
         }
     }
     val hasActionable = state != null && (
-        state.updateAvailable || state.pendingRestart || state.working || state.error != null || state.canRestore || isThisReloading
+        state.updateAvailable || state.pendingRestart || state.working || state.error != null || notInstalled || isThisReloading
     )
     if (onlyWhenActionable && !hasActionable && !showCheck) return
 
@@ -67,7 +73,7 @@ fun CliUpdateControls(
             if (showVersionLine) {
                 Text(
                     if (it.installedVersion.isBlank()) "尚未安装"
-                    else "当前版本 ${it.currentVersion}" + if (it.bundled) "（内置默认）" else "（在线更新）",
+                    else "当前版本 ${it.currentVersion}",
                     style = MaterialTheme.typography.bodySmall,
                     color = G.inkMuted,
                 )
@@ -126,14 +132,14 @@ fun CliUpdateControls(
             it.error?.let { message -> Text(message, style = MaterialTheme.typography.bodySmall, color = G.danger) }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (showCheck) CompactActionButton("检查更新", icon = GaliaisIcons.Refresh, enabled = runtime.ready && state?.working != true && !isThisReloading, onClick = { updater.check(agentId) })
-            if (state?.updateAvailable == true && !state.pendingRestart) {
+            if (showCheck && !notInstalled) CompactActionButton("检查更新", icon = GaliaisIcons.Refresh, enabled = runtime.ready && !isWorking && !isThisReloading, onClick = { updater.check(agentId) })
+            if (state != null && !state.pendingRestart && !state.working && (state.updateAvailable || notInstalled)) {
                 val installBtnText = when {
                     state.cachedBytes > 0L -> "继续下载"
-                    state.installedVersion.isBlank() -> "下载安装"
+                    notInstalled -> "安装"
                     else -> "安装更新"
                 }
-                CompactActionButton(installBtnText, primary = true, enabled = runtime.ready && !anyInstall && !state.working && !isThisReloading, onClick = { confirmInstall = true })
+                CompactActionButton(installBtnText, primary = true, enabled = runtime.ready && !anyInstall && !isThisReloading, onClick = { confirmInstall = true })
             }
             if (state?.installing == true && state.phase != "publishing") {
                 CompactActionButton(
@@ -159,9 +165,6 @@ fun CliUpdateControls(
                         onClick = { confirmRestart = true },
                     )
                 }
-            }
-            if (state?.canRestore == true && !state.working && !isThisReloading) {
-                CompactActionButton("恢复内置", enabled = runtime.ready && !anyInstall && reloadingEngine == null, onClick = { confirmRestore = true })
             }
             if (showCheck && agentId == "antigravity" && runtime.ready) {
                 CompactActionButton(
@@ -196,25 +199,22 @@ fun CliUpdateControls(
     if (confirmInstall) {
         val hasCache = (state?.cachedBytes ?: 0L) > 0L
         val cachedMb = String.format(Locale.ROOT, "%.1f", (state?.cachedBytes ?: 0L) / 1048576.0)
+        val latestVersion = state?.latestVersion?.takeIf { it.isNotBlank() }
         GaliaisConfirmDialog(
-            title = if (hasCache) "继续断点下载并安装？" else "安装组件更新？",
+            title = if (hasCache) "继续断点下载并安装？" else if (notInstalled || latestVersion == null) "安装 $agentLabel？" else "安装组件更新？",
             message = if (hasCache) {
-                "将从已缓存的 $cachedMb MB 断点续传并校验 " + state?.latestVersion.orEmpty() + "，安装完成后生效。"
+                "将从已缓存的 $cachedMb MB 断点续传并校验 " + latestVersion.orEmpty() + "，安装完成后生效。"
+            } else if (latestVersion != null) {
+                "从官方来源多线程断点下载并校验 $latestVersion，安装完成后生效。"
             } else {
-                "从官方来源多线程断点下载并校验 " + state?.latestVersion.orEmpty() + "，安装完成后生效。"
+                "从官方来源下载并校验最新版本，安装完成后生效。"
             },
             confirmText = if (hasCache) "继续下载" else "安装",
-            onConfirm = { confirmInstall = false; state?.latestVersion?.let { updater.install(agentId, it) } },
+            onConfirm = {
+                confirmInstall = false
+                if (latestVersion != null) updater.install(agentId, latestVersion) else updater.installLatest(agentId)
+            },
             onDismiss = { confirmInstall = false },
-        )
-    }
-    if (confirmRestore) {
-        GaliaisConfirmDialog(
-            title = "恢复内置版本？",
-            message = "恢复使用安装包内的内置版本，保留配置和会话。",
-            confirmText = "恢复",
-            onConfirm = { confirmRestore = false; updater.restore(agentId) },
-            onDismiss = { confirmRestore = false },
         )
     }
     if (confirmRestart) {

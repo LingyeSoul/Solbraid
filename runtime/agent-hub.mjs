@@ -43,6 +43,7 @@ import {
   revertFileCheckpoint,
 } from "./acp-driver.mjs";
 import {CliBridgeDriver} from "./cli-bridge-driver.mjs";
+import {PiRpcDriver} from "./pi-rpc-driver.mjs";
 import {createDevToolsHub} from "./dev-tools-hub.mjs";
 import {createDebugHub} from "./debug-hub.mjs";
 import * as profileMgr from "./profile-manager.mjs";
@@ -151,7 +152,7 @@ let networkConfig = normalizeDownloadNetwork();
 async function resolveAntigravityWithFallback() {
   const inst = await resolveCliInstallation("antigravity");
   if (!inst.binary) {
-    return {id: "antigravity", version: cliComponents.engines.antigravity, bundled: false, installed: false,
+    return {id: "antigravity", version: cliComponents.engines.antigravity, installed: false,
       release: null, binary: "agy", warning: null};
   }
   try {
@@ -959,6 +960,7 @@ async function resolveAuthCommand(agentId, manifest, mode = "oauth") {
   }
   if (agentId === "codex") {
     const inst = await resolveCliInstallation("codex");
+    if (!inst.binary) throw new Error("Codex 未安装，请先在应用内下载安装");
     const bin = "'" + inst.binary.replace(/'/g, "'\\''") + "'";
     return mode === "device" ? `${bin} login --device-auth` : `${bin} login`;
   }
@@ -1382,6 +1384,11 @@ function applyGoHttp1FallbackEnv(env, forceHttp1) {
 }
 
 const UNIFIED_GATEWAY_AGENTS = new Set(["opencode2", "pi", "omp"]);
+
+/** Session-attach transports: ACP and Pi's native JSONL RPC share the hub lifecycle. */
+function usesSessionProtocol(protocol) {
+  return protocol === "acp" || protocol === "pi-rpc";
+}
 const UNIFIED_GATEWAY_PROVIDER_PREFIX = "solbraid";
 const UNIFIED_GATEWAY_REF_RE = new RegExp(`^${UNIFIED_GATEWAY_PROVIDER_PREFIX}-[a-z0-9][a-z0-9_-]*/`);
 
@@ -1981,6 +1988,21 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     }
     notify("agent/event", {...forwardEvt, agentId: id, sessionId});
   };
+  const onPermissionRequest = async (agentId, params) => {
+    if (launchOpts.bypassPermissions === true) {
+      const options = Array.isArray(params?.options) ? params.options : [];
+      const allow = options.find(option => option.kind === "allow_always")
+        || options.find(option => option.kind === "allow_once")
+        || options.find(option => /allow|approve|accept|yes/i.test(String(option?.name || "")));
+      if (allow?.optionId) return {outcome: {outcome: "selected", optionId: allow.optionId}};
+      return {outcome: {outcome: "cancelled"}};
+    }
+    try {
+      return await askClient("agent/requestPermission", {...params, agentId, sessionId});
+    } catch {
+      return {outcome: {outcome: "cancelled"}};
+    }
+  };
   let drv;
   if (proto === "agy-stream-json") {
     drv = new AgyStreamJsonDriver({
@@ -1992,6 +2014,19 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       providerInfo,
       onEvent,
     });
+  } else if (proto === "pi-rpc") {
+    drv = new PiRpcDriver({
+      agentId: id,
+      manifest: effectiveManifest,
+      env,
+      cwd: cwd || path.join(HOME, "workspace"),
+      sessionId,
+      onEvent,
+      onPermissionRequest,
+      onExit: () => {
+        if (drivers.get(key) === drv) stopSessionDriver(key);
+      },
+    });
   } else if (proto === "acp") {
     drv = new AcpDriver({
       agentId: id,
@@ -2000,21 +2035,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       cwd: cwd || path.join(HOME, "workspace"),
       sessionId,
       onEvent,
-      onPermissionRequest: async (agentId, params) => {
-        if (launchOpts.bypassPermissions === true) {
-          const options = Array.isArray(params?.options) ? params.options : [];
-          const allow = options.find(option => option.kind === "allow_always")
-            || options.find(option => option.kind === "allow_once")
-            || options.find(option => /allow|approve|accept|yes/i.test(String(option?.name || "")));
-          if (allow?.optionId) return {outcome: {outcome: "selected", optionId: allow.optionId}};
-          return {outcome: {outcome: "cancelled"}};
-        }
-        try {
-          return await askClient("agent/requestPermission", {...params, agentId, sessionId});
-        } catch {
-          return {outcome: {outcome: "cancelled"}};
-        }
-      },
+      onPermissionRequest,
       onUserInputRequest: async (agentId, params) => {
         try {
           const decision = await askClient("agent/requestUserInput", {...params, agentId, sessionId});
@@ -2839,7 +2860,14 @@ function missingNativeConversation(message) {
 }
 
 async function attachAcpSession(driver, record, options = {}) {
-  await driver.start();
+  // Pi reads mcp.json once at process start, so refresh it before the RPC child spawns.
+  if (record.agentId === "pi") {
+    await extSync.syncPiMcpConfig({
+      cwd: record.cwd || path.join(HOME, "workspace"),
+      agentDir: piAgentDirectory(),
+    }).catch(error => console.warn(`[agent-hub] Pi MCP 配置同步失败：${error?.message || error}`));
+  }
+  await driver.start({resumeSessionId: record.remoteSessionId || null});
   if (driver._attachedSessionId === record.remoteSessionId && record.remoteSessionId) {
     if (!isAgyEngine(record.agentId) || driver._modelCatalogLoaded !== false) return;
   }
@@ -4342,7 +4370,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
   }
   const outputText = toolOutputText(upd.rawOutput, contentBlocks);
   const inputText = upd.rawInput == null ? "" : typeof upd.rawInput === "string" ? upd.rawInput : JSON.stringify(upd.rawInput);
-  // pi-acp carries the shell command in `title` and puts bash output/exit code in `_meta`.
+  // Legacy pi-acp sessions carry the shell command in `title` and put bash output/exit code in `_meta`.
   const command = rawInput?.command || rawInput?.cmd || rawInput?.CommandLine
     || (terminalCall ? commandTitleFromAcp(upd.title) : "");
   const cwd = rawInput?.cwd || rawInput?.Cwd || terminalInfo?.cwd;
@@ -4793,7 +4821,7 @@ async function dispatchRequest(method, params = {}) {
       }
     }
     initialized = true;
-    return {version: "guap-1.0", protocols: ["acp", "ndjson", "exec-stream"], capabilities: {asyncPrompt: true}, pluginGeneration: pluginKernel.generationId};
+    return {version: "guap-1.0", protocols: ["acp", "pi-rpc", "ndjson", "exec-stream"], capabilities: {asyncPrompt: true}, pluginGeneration: pluginKernel.generationId};
   }
   if (!initialized) throw new Error("Agent Hub 尚未初始化");
 
@@ -4821,10 +4849,11 @@ async function dispatchRequest(method, params = {}) {
       if (Array.isArray(params.manifests)) {
         const isAgyManifest = m => m?.id === "antigravity" || m?.baseEngineId === "antigravity" || /^ag_[a-z0-9_-]+$/i.test(String(m?.id || ""));
         const isAllowed = m => isAgyManifest(m) || DOWNLOADABLE_AGENT_IDS.has(m?.id);
-        if (params.manifests.some(manifest => !isAllowed(manifest))) throw new Error("仅支持内置 Codex、可下载 Agent 及其隔离克隆分身");
+        if (params.manifests.some(manifest => !isAllowed(manifest))) throw new Error("仅支持可下载 Agent 及其隔离克隆分身");
         manifests.clear();
         for (const m of params.manifests) {
-          const base = {...m, protocol: "acp", builtIn: m.builtIn === true, preinstalled: m.preinstalled === true};
+          const protocol = m.protocol === "pi-rpc" ? "pi-rpc" : "acp";
+          const base = {...m, protocol, builtIn: m.builtIn === true, preinstalled: m.preinstalled === true};
           if (isAgyManifest(m)) {
             const agyBin = antigravityInstallation.binary || "agy";
             const quoted = "'" + agyBin.replace(/'/g, "'\\''") + "'";
@@ -4900,13 +4929,12 @@ async function dispatchRequest(method, params = {}) {
 
     case "agents/install": {
       const m = params.manifest || manifests.get(params.agentId);
-      if (!m || !DOWNLOADABLE_AGENT_IDS.has(m.id)) throw new Error("该 Agent 由内置或 CLI 更新链路管理，请使用检查更新");
-      if (m.install?.strategy === "builtin") throw new Error("该 Agent 为内置组件，无需下载安装");
+      if (!m || !DOWNLOADABLE_AGENT_IDS.has(m.id)) throw new Error("该 Agent 由 CLI 更新链路管理，请使用检查更新");
       return await runInstall(m);
     }
     case "agents/uninstall": {
       const m = params.manifest || manifests.get(params.agentId);
-      if (!m || !DOWNLOADABLE_AGENT_IDS.has(m.id)) throw new Error("该 Agent 由内置或 CLI 更新链路管理，请使用恢复内置版本");
+      if (!m || !DOWNLOADABLE_AGENT_IDS.has(m.id)) throw new Error("该 Agent 由 CLI 更新链路管理，请使用检查更新");
       return await runUninstall(m);
     }
 
@@ -4922,15 +4950,6 @@ async function dispatchRequest(method, params = {}) {
       return res;
     }
     case "cli/cancel": return cliUpdater.cancel(params);
-    case "cli/restore": {
-      const res = await cliUpdater.restore(params);
-      CLI_DIRECTORIES = await cliPathDirectories();
-      if (params?.agentId === "antigravity") {
-        const updated = await hotReloadAntigravityCli();
-        return {update: updated};
-      }
-      return res;
-    }
     case "cli/markApplied": {
       const id = String(params?.agentId || "").trim();
       CLI_DIRECTORIES = await cliPathDirectories();
@@ -5047,7 +5066,7 @@ async function dispatchRequest(method, params = {}) {
       const useAgyStreamJson = isAgyM && (launchOpts.transport === "stream-json" || Boolean(params.provider?.id));
       if (typeof params.apiKey === "string" && params.apiKey.trim()) sessionApiKeys.set(key, params.apiKey.trim());
       try {
-        // pi-acp 0.0.36 会丢弃 ACP session/new 的 mcpServers；Pi 只认原生 mcp.json。
+        // Pi natively loads mcp.json; RPC has no per-session MCP registration command.
         if (m.id === "pi") {
           await extSync.syncPiMcpConfig({
             cwd,
@@ -5058,7 +5077,7 @@ async function dispatchRequest(method, params = {}) {
             if (result?.error) console.warn(`[agent-hub] ${result.error}`);
           }, error => console.warn(`[agent-hub] Pi MCP 配置同步失败：${error?.message || error}`));
         }
-        if (m.protocol === "acp" && !useAgyStreamJson) {
+        if (usesSessionProtocol(m.protocol) && !useAgyStreamJson) {
           const drv = await getDriver(m, cwd, params.provider || null, id, params.apiKey || null, launchOpts);
           const mcpServers = await mcpServersForSession(m.id, id, cwd, params.allowDelegation === true);
           const created = await drv.newSession(cwd, mcpServers);
@@ -5307,7 +5326,7 @@ async function dispatchRequest(method, params = {}) {
       const text = params.text;
       const images = Array.isArray(params.images) ? params.images : [];
       if (!text.trim() && !images.length) throw new Error("消息不能为空");
-      if (images.length && m.protocol !== "acp") throw new Error("此 CLI 驱动不支持图片输入");
+      if (images.length && !usesSessionProtocol(m.protocol)) throw new Error("此 CLI 驱动不支持图片输入");
       const sessKey = `${m.id}:${record.id}`;
       if (typeof params.apiKey === "string" && params.apiKey.trim()) sessionApiKeys.set(sessKey, params.apiKey.trim());
       let drv = null;
@@ -5630,7 +5649,7 @@ async function dispatchRequest(method, params = {}) {
                 replyText = res.text || turn.text || "";
                 stopReason = res.stopReason || "end_turn";
                 exactUsage = res.usage || null;
-              } else if (isAgyStreamJson || m.protocol === "acp") {
+              } else if (isAgyStreamJson || usesSessionProtocol(m.protocol)) {
                 const maxRetries = 5;
                 let activePromptText = promptTextForDriver;
                 let includeImages = true;
@@ -5648,7 +5667,7 @@ async function dispatchRequest(method, params = {}) {
                       drv = await getDriver(m, record.cwd, params.provider || null, record.id, params.apiKey || null, promptLaunchOpts || null);
                       isAgyStreamJson = drv instanceof AgyStreamJsonDriver;
                     }
-                    if (m.protocol === "acp" && !isAgyStreamJson && drv) {
+                    if (usesSessionProtocol(m.protocol) && !isAgyStreamJson && drv) {
                       const prevRemoteId = record.remoteSessionId;
                       await attachAcpSession(drv, record, {requireModelCatalog: isAgyPrompt && !params.provider?.id});
                       if (isAgyPrompt && record.remoteSessionId && (!turn.brainBaseline || record.remoteSessionId !== prevRemoteId)) {
@@ -5983,7 +6002,7 @@ async function dispatchRequest(method, params = {}) {
                   turn.usageEnd = cmpRes.contextUsage.used;
                   record.lastContextUsed = cmpRes.contextUsage.used;
                 }
-              } else if (m.protocol === "acp" && record.remoteSessionId) {
+              } else if (usesSessionProtocol(m.protocol) && record.remoteSessionId) {
                 await drv.prompt(record.remoteSessionId, [{type: "text", text: "/compact"}]);
                 if (turn.usageEnd !== null) record.lastContextUsed = turn.usageEnd;
               }
@@ -6342,7 +6361,7 @@ async function dispatchRequest(method, params = {}) {
       }
       pluginKernel.cancelPluginDriver(m?.driverId || agentId, params.sessionId);
       const drv = drivers.get(key);
-      if (drv) await drv.cancel(m?.protocol === "acp" ? (record?.remoteSessionId || params.sessionId) : params.sessionId).catch(() => {});
+      if (drv) await drv.cancel(usesSessionProtocol(m?.protocol) ? (record?.remoteSessionId || params.sessionId) : params.sessionId).catch(() => {});
       return {ok: true};
     }
 
@@ -6421,7 +6440,7 @@ async function dispatchRequest(method, params = {}) {
       for (const waiter of pendingClientReqs.values()) {
         if (`${waiter.params.agentId}:${waiter.params.sessionId}` === key) waiter.reject(new Error("会话已回退"));
       }
-      if (existingDrv && !existingDrv.closed && manifest?.protocol === "acp" && !(existingDrv instanceof AgyStreamJsonDriver)) {
+      if (existingDrv && !existingDrv.closed && usesSessionProtocol(manifest?.protocol) && !(existingDrv instanceof AgyStreamJsonDriver)) {
         // 复用已启动并完成鉴权的热 ACP 进程，仅解除旧远端会话绑定并在后台关闭旧远端会话，避免下次重试/编辑重发重新冷启动 3-6 秒。
         existingDrv._attachedSessionId = null;
         existingDrv.lastActivity = Date.now();
@@ -6793,8 +6812,8 @@ async function dispatchRequest(method, params = {}) {
       const previousModel = record.model;
       const previousConfigOptions = record.configOptions;
       const previousEffort = record.effort;
-      const rawSelected = params.model || (m.protocol === "acp" ? record.defaultModel : null);
-      if (m.protocol === "acp" && !rawSelected) throw new Error("此会话未记录默认模型，请选择具体模型");
+      const rawSelected = params.model || (usesSessionProtocol(m.protocol) ? record.defaultModel : null);
+      if (usesSessionProtocol(m.protocol) && !rawSelected) throw new Error("此会话未记录默认模型，请选择具体模型");
       const isAgyM = isAgyEngine(m);
       const normalizedModel = isAgyM && !record.providerId && rawSelected ? splitAgyModelEffort(rawSelected).baseId : toAppModel(m.id, record.providerId, rawSelected);
       const concreteModel = isAgyM && !record.providerId && normalizedModel
@@ -6802,7 +6821,7 @@ async function dispatchRequest(method, params = {}) {
         : normalizedModel;
       const wireModel = toWireModel(m.id, record.providerId, concreteModel);
       let appliedLive = false;
-      if (m.protocol === "acp" && record.remoteSessionId && wireModel) {
+      if (usesSessionProtocol(m.protocol) && record.remoteSessionId && wireModel) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setModel === "function") {
           let setErr = null;
@@ -6835,7 +6854,7 @@ async function dispatchRequest(method, params = {}) {
           ...(concreteSplit.effort ? {thought_level: concreteSplit.effort} : {}),
         });
       }
-      if (m.protocol === "acp" && normalizedModel && normalizedModel !== previousModel) {
+      if (usesSessionProtocol(m.protocol) && normalizedModel && normalizedModel !== previousModel) {
         if (appliedLive) delete record._pendingModelSync;
         else record._pendingModelSync = true;
       }
@@ -6861,11 +6880,11 @@ async function dispatchRequest(method, params = {}) {
       );
       if (!wantBypass && nextMode && !modeAdvertised) throw new Error(`此 Agent 不支持会话模式：${nextMode}`);
       let appliedLive = false;
-      if (m.protocol === "acp" && wantBypass !== wasBypass) {
+      if (usesSessionProtocol(m.protocol) && wantBypass !== wasBypass) {
         record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: wantBypass};
         record.bypassPermissions = wantBypass;
         stopSessionDriver(`${m.id}:${record.id}`);
-      } else if (m.protocol === "acp" && record.remoteSessionId && nextMode && !wantBypass && modeAdvertised) {
+      } else if (usesSessionProtocol(m.protocol) && record.remoteSessionId && nextMode && !wantBypass && modeAdvertised) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setMode === "function") {
           try {
@@ -6884,7 +6903,7 @@ async function dispatchRequest(method, params = {}) {
       if (nextMode && !wantBypass && Array.isArray(record.configOptions) && record.configOptions.length) {
         record.configOptions = updateConfigOptionValues(record.configOptions, {mode: nextMode});
       }
-      if (m.protocol === "acp" && nextMode && !wantBypass && nextMode !== previousMode) {
+      if (usesSessionProtocol(m.protocol) && nextMode && !wantBypass && nextMode !== previousMode) {
         if (appliedLive) delete record._pendingModeSync;
         else record._pendingModeSync = true;
       } else if (wantBypass) {
@@ -6904,7 +6923,7 @@ async function dispatchRequest(method, params = {}) {
       const previous = Boolean(record.launchOpts?.bypassPermissions ?? record.bypassPermissions);
       record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: enabled};
       record.bypassPermissions = enabled;
-      if (m.protocol === "acp" && enabled !== previous) stopSessionDriver(`${m.id}:${record.id}`);
+      if (usesSessionProtocol(m.protocol) && enabled !== previous) stopSessionDriver(`${m.id}:${record.id}`);
       await saveSession(record);
       return {ok: true, bypassPermissions: enabled};
     }
@@ -6924,7 +6943,7 @@ async function dispatchRequest(method, params = {}) {
       if (!configId || !value) throw new Error("配置参数不能为空");
       let updatedOptions = record.configOptions || [];
       let appliedLive = false;
-      if (m.protocol === "acp" && record.remoteSessionId) {
+      if (usesSessionProtocol(m.protocol) && record.remoteSessionId) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setConfigOption === "function") {
           let cfgErr = null;
@@ -6972,7 +6991,7 @@ async function dispatchRequest(method, params = {}) {
       record.configOptions = updatedOptions;
       if (configId === "thought_level") {
         record.effort = value;
-        if (m.protocol === "acp") {
+        if (usesSessionProtocol(m.protocol)) {
           if (appliedLive) delete record._pendingEffortSync;
           else {
             record._pendingEffortSync = true;
@@ -6982,7 +7001,7 @@ async function dispatchRequest(method, params = {}) {
       }
       if (configId === "model") {
         record.model = isAgyEngine(m) && !record.providerId ? (splitAgyModelEffort(value).baseId || value) : value;
-        if (m.protocol === "acp") {
+        if (usesSessionProtocol(m.protocol)) {
           if (appliedLive) delete record._pendingModelSync;
           else record._pendingModelSync = true;
         }

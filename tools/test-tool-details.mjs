@@ -89,7 +89,7 @@ export async function testToolDetails() {
   record(turn, "omp", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: ompEnvelope, content: ompBlocks}, 16);
   assert.equal(turn.toolMap.get("omp").result, "authheader.go\nbundled.go");
 
-  // pi-acp 0.0.36 streams bash through ACP terminal metadata: the actual command
+  // Legacy pi-acp 0.0.36 streams bash through ACP terminal metadata: the actual command
   // arrives in `title`, output deltas in `_meta.terminal_output.data`, and the
   // exit code in `_meta.terminal_exit`.
   record(turn, "pi-bash", {sessionUpdate: "tool_call", title: "bash", kind: "execute", status: "in_progress",

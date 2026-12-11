@@ -1528,7 +1528,7 @@ async function testSelfEvolvingPluginPipeline() {
       const geminiNative = JSON.parse(fs.readFileSync(path.join(tmpHome, ".gemini", "config", "mcp_config.json"), "utf8"));
       assert.equal(geminiNative.mcpServers?.solbraid_plugin_ctl, undefined, "native mode must NOT inject solbraid_plugin_ctl into Antigravity");
       assert.equal(geminiNative.mcpServers?.["solbraid-delegation"], undefined, "native mode must prune stale solbraid-delegation");
-      // Pi 只认原生 mcp.json（pi-acp 丢弃 ACP mcpServers），托管服务器必须落到这里
+      // Pi RPC 直接读取原生 mcp.json，托管服务器必须落到这里
       const piNativeFile = path.join(tmpHome, ".pi", "agent", "mcp.json");
       const piNative = JSON.parse(fs.readFileSync(piNativeFile, "utf8"));
       assert.equal(piNative.mcpServers?.solbraid_custom_demo?.command, "echo", "native mode must project user MCP into Pi's mcp.json");
@@ -2695,14 +2695,8 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   // 自定义服务商的环境隔离已抽到 cli-components.mjs，claude-host 与原生终端共用同一实现。
   assert.ok(claudeHostSrc.includes("applyClaudeProviderEnv(env, params, id)"), "claude-host must apply the shared provider environment");
   const cliComponentsSrc = fs.readFileSync(path.join(rootDir, "runtime", "cli-components.mjs"), "utf8");
-  assert.ok(
-    cliComponentsSrc.includes("compareCliVersions(active.version, fallback.version) <= 0"),
-    "cli-components must prefer bundled default when active.version <= bundled version (including equal)",
-  );
-  const {applyClaudeProviderEnv, bundledCliInstallation, publishCliPayload} = await import(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href);
-  assert.ok(bundledCliInstallation("codex"), "Codex must remain bundled with the APK");
-  assert.equal(bundledCliInstallation("claude"), null, "Claude Code must be downloaded in-app");
-  assert.equal(bundledCliInstallation("antigravity"), null, "Antigravity must be downloaded in-app");
+  assert.ok(!cliComponentsSrc.includes("bundledCliInstallation"), "Codex must not ship inside the APK");
+  const {applyClaudeProviderEnv, publishCliPayload} = await import(pathToFileURL(path.join(rootDir, "runtime", "cli-components.mjs")).href);
   // Downloaded CLIs must be independent copies: PRoot --link2symlink rewrites
   // link(2) into a symlink into the download cache, which is pruned afterwards.
   assert.ok(!cliComponentsSrc.includes("fs.link(res.path"), "CLI payloads must not be published through link(2)");
@@ -2775,7 +2769,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   assert.ok(!envSshSrc.includes("fs.link(staged, localTarget)"), "SFTP downloads must not publish through link(2)");
 
   const guestMuxSrc = fs.readFileSync(path.join(rootDir, "runtime", "guest-mux.mjs"), "utf8");
-  assert.ok(guestMuxSrc.includes("resolveCodexBinaryWithFallback"), "guest-mux must fallback to bundled codex if updated binary is unusable");
+  assert.ok(guestMuxSrc.includes("Codex 未安装"), "guest-mux must report a missing Codex CLI instead of using a bundled binary");
 
   const agentHubSrc = fs.readFileSync(path.join(rootDir, "runtime", "agent-hub.mjs"), "utf8");
   assert.ok(agentHubSrc.includes("resolveAntigravityWithFallback"), "agent-hub must fallback to bundled agy if updated binary fails");
@@ -5020,11 +5014,12 @@ async function testLatestThreeAgentProtocolAdaptations() {
 
   // 4. runtime/components.json 版本与内置 Node LTS 同步检查
   const manifest = JSON.parse(fs.readFileSync(path.resolve("runtime/components.json"), "utf8"));
-  assert.equal(manifest.engines.codex, "0.174.0");
+  assert.equal(manifest.engines.codex, undefined);
   assert.equal(manifest.engines.claude, "2.1.336");
   assert.equal(manifest.engines.antigravity, "1.5.24");
   assert.equal(manifest.buildComponents["arm64-v8a"]["libbin_node.so"].version, "26.15.0");
   assert.equal(manifest.native["x86_64"].find(item => item.name === "libbin_node.so")?.sha256, "8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6");
+  assert.ok(manifest.native["arm64-v8a"].every(item => !item.name.includes("codex")), "arm64 native bundle must not contain Codex");
 }
 
 async function testLiveUsageAndTelemetryRealtime() {

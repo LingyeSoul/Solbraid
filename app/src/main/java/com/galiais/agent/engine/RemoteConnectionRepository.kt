@@ -357,7 +357,7 @@ class RemoteConnectionRepository(
         val wasCodexActive = stateFlow.value.activeByEngine["codex"] == id
         runtime.hubRequest("remote/remove", jsonOf("id" to id))
         if (wasCodexActive && runtime.snapshot.value.ready) {
-            runCatching { runtime.reloadSingleEngine("codex", failRuntimeOnError = false) }
+            runCatching { runtime.reloadSingleEngine("codex") }
         }
         refresh()
     }
@@ -372,12 +372,12 @@ class RemoteConnectionRepository(
         runtime.hubRequest("remote/setActive", jsonOf("engine" to engine, "endpointId" to targetId))
         if (engine == "codex" && runtime.snapshot.value.ready) {
             try {
-                runtime.reloadSingleEngine("codex", failRuntimeOnError = false)
+                runtime.reloadSingleEngine("codex")
             } catch (e: Exception) {
                 // 回滚至先前配置并恢复本地通道，确保不影响本地运行环境
                 runCatching {
                     runtime.hubRequest("remote/setActive", jsonOf("engine" to engine, "endpointId" to (prevId ?: "")))
-                    runtime.reloadSingleEngine("codex", failRuntimeOnError = false)
+                    runtime.reloadSingleEngine("codex")
                 }
                 refresh()
                 throw IllegalStateException("切换 Codex 桌面通道失败，已自动回退：${e.message}", e)

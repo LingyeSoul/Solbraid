@@ -118,7 +118,7 @@ android {
         buildConfigField("String", "FORK_VERSION_NAME", groovy.json.JsonOutput.toJson(forkVersionName))
         buildConfigField("int", "FORK_VERSION_CODE", forkVersionCode.toString())
         val engines = componentConfig["engines"] as Map<*, *>
-        for (id in listOf("codex", "claude", "antigravity")) {
+        for (id in listOf("claude", "antigravity")) {
             val version = engines[id] as? String ?: error("Missing bundled version: $id")
             buildConfigField("String", "BUNDLED_${id.uppercase()}_VERSION", groovy.json.JsonOutput.toJson(version))
         }

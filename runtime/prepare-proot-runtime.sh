@@ -8,19 +8,15 @@ root="$base/linux-proot"
 source="$base/vm-runtime"
 . "$source/engine-versions.sh"
 test -f "$root/.galiais-ready"
-test -f "$nlib/libbin_codex.so" && test -f "$nlib/libbin_node.so" && test -f "$nlib/libpayload_npm.so"
-test -f "$nlib/libbin_codex_code_mode_host.so"
+test -f "$nlib/libbin_node.so" && test -f "$nlib/libpayload_npm.so"
 
 mkdir -p "$root/home/agent/.galiais/vm" "$root/home/agent/workspace" "$root/opt/galiais-native" "$root/tmp"
 chmod 1777 "$root/tmp"
 printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/etc/hosts"
 
-echo "GALIAIS_PROGRESS 30 正在配置 Codex 和 Node.js"
+echo "GALIAIS_PROGRESS 30 正在配置 Node.js"
 resources="$root/opt/galiais-codex/usr/lib/chatgpt/resources"
 mkdir -p "$resources"
-rm -f "$resources/codex" "$resources/codex-code-mode-host" 2>/dev/null || true
-: > "$resources/codex"
-ln -sf /opt/galiais-native/libbin_codex_code_mode_host.so "$resources/codex-code-mode-host"
 ln -sf /opt/galiais-native/libbin_node.so "$resources/node"
 ln -sf /opt/galiais-native/libbin_rg.so "$resources/rg"
 if ! test -f "$resources/lib/node_modules/npm/bin/npm-cli.js"; then

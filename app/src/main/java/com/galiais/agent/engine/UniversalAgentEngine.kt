@@ -332,7 +332,7 @@ class AgentHubController(val repo: ConversationRepository) {
         if (m != null) {
             if (m.protocol.isNative) {
                 val base = AgentCatalog.baseEngineOf(m.id)
-                return base == "codex" || repo.cliUpdates.states.value[base]?.installedVersion?.isNotBlank() == true
+                return repo.cliUpdates.states.value[base]?.installedVersion?.isNotBlank() == true
             }
             return statusesFlow.value[agentId]?.let { it.installed && it.error == null && !it.installing } == true
         }
@@ -1040,7 +1040,7 @@ class AgentHubController(val repo: ConversationRepository) {
         val targetEngine = if (clean == "codex") EngineKind.CODEX else EngineKind.CLAUDE
         val hasRunning = repo.conversations.value.values.any { it.summary.key.engine == targetEngine && it.running }
         if (!hasRunning && runtime.snapshot.value.ready) {
-            runCatching { runtime.reloadSingleEngine(clean, failRuntimeOnError = false) }
+            runCatching { runtime.reloadSingleEngine(clean) }
         }
         if (clean == "codex") repo.codex.notifyAccountChanged()
     }
@@ -2195,7 +2195,7 @@ class AgentHubController(val repo: ConversationRepository) {
                             commandStartedAt.remove(callId)?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
                         } else null
                         val previousOutput = (existing as? TimelineItem.CommandRun)?.output.orEmpty()
-                        // pi-acp streams bash output as `_meta.terminal_output.data` deltas.
+                        // Legacy pi-acp sessions stream bash output as `_meta.terminal_output.data` deltas.
                         val output = when {
                             terminal.outputDelta != null -> (previousOutput + terminal.outputDelta).takeLast(200_000)
                             outputText != null -> outputText

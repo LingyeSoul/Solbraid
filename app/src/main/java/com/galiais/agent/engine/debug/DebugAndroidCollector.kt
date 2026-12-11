@@ -248,7 +248,7 @@ internal class DebugAndroidCollector(private val app: GaliaisApplication) {
                 runtimeSnap.ready -> "运行中 · Agent Hub 异常"
                 else -> "未启动（${runtimeSnap.message}）"
             },
-            detail = "组件完整度：${if (env.fullyInstalled) "Ubuntu · Node · 内置 CLI 完整" else "部分待补齐"}",
+            detail = "组件完整度：${if (env.fullyInstalled) "Ubuntu · Node 完整" else "部分待补齐"}",
         )
 
         if (runtimeSnap.ready) {

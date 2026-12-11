@@ -9,7 +9,7 @@ internal fun toolInputObject(value: Any?): JSONObject? = when (value) {
     else -> null
 }
 
-/** pi-acp streams bash output through ACP terminal metadata instead of rawOutput/content blocks. */
+/** Legacy pi-acp sessions stream bash output through ACP terminal metadata instead of rawOutput/content blocks. */
 internal data class AcpTerminalEvent(
     val outputDelta: String?,
     val exitCode: Int?,
@@ -43,7 +43,7 @@ private val GENERIC_COMMAND_TITLES = setOf(
     "bash", "run_command", "run_command_line", "run_shell_command", "shell_command",
 )
 
-/** pi-acp carries the shell command in `title`; generic tool names must not overwrite it. */
+/** Legacy pi-acp sessions carry the shell command in `title`; generic tool names must not overwrite it. */
 internal fun acpCommandTitle(title: String?, hasRawCommand: Boolean): String? {
     val clean = title?.trim().orEmpty()
     if (clean.isEmpty() || hasRawCommand) return null

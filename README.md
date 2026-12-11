@@ -37,7 +37,7 @@ Solbraid 是面向 Android 的 AI 编程客户端，集成 Codex、Claude Code�
 | 免 Root 模式 | PRoot | 无需 Root 权限 |
 | Root 模式 | chroot | 设备已取得 Root 权限，并向 Solbraid 授权 |
 
-Ubuntu 环境与 Codex 随 APK 提供；Claude Code、Antigravity、OpenCode、Pi 与 OMP 在应用内下载安装。调用在线模型需要网络连接，以及所选服务支持的账号授权或 API 密钥。额外工具链和项目依赖按需下载。
+Ubuntu 环境随 APK 提供；首次启动时可选择并安装 Codex、Claude Code、Antigravity、OpenCode、Pi 与 OMP。调用在线模型需要网络连接，以及所选服务支持的账号授权或 API 密钥。额外工具链和项目依赖按需下载。
 
 ## 开始使用
 

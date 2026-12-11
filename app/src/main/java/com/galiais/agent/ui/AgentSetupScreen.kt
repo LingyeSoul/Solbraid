@@ -71,7 +71,7 @@ fun AgentSetupScreen(app: GaliaisApplication) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("选择你的 Agent", style = MaterialTheme.typography.headlineSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "先确认下载来源，再按需安装。Codex 已随包内置，可跳过本页稍后配置。",
+                        "先确认下载来源，再按需安装。所有 Agent 均在此页或设置中下载安装。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = G.inkMuted,
                     )
@@ -107,7 +107,7 @@ fun AgentSetupScreen(app: GaliaisApplication) {
                         agent = agent,
                         runtimeReady = runtime.ready,
                         status = statuses[agent.id],
-                        cliInstalled = cliStates[agent.id]?.installedVersion?.isNotBlank() == true || cliStates[agent.id]?.bundled == true,
+                        cliInstalled = cliStates[agent.id]?.installedVersion?.isNotBlank() == true,
                         cliWorking = cliStates[agent.id]?.working == true,
                         busyAgent = busyAgent,
                         onInstall = { manifest ->
@@ -172,13 +172,12 @@ private fun AgentSetupCard(
 ) {
     val hubInstallable = agent.id in setOf("opencode2", "pi", "omp")
     val installed = when (agent.id) {
-        "codex" -> true
-        "claude", "antigravity" -> cliInstalled
+        "codex", "claude", "antigravity" -> cliInstalled
         else -> status?.installed == true
     }
     val installing = status?.installing == true || cliWorking || busyAgent == agent.id
     val sizeLabel = when (agent.id) {
-        "codex" -> "随包内置 · 更新约 159 MB"
+        "codex" -> "约 159 MB"
         "claude" -> "约 157 MB"
         "antigravity" -> "约 102 MB（需要代理）"
         "opencode2" -> "约 131 MB"

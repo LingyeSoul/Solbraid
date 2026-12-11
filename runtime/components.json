@@ -1,7 +1,6 @@
 {
   "formatVersion": 1,
   "engines": {
-    "codex": "0.174.0",
     "claude": "2.1.336",
     "antigravity": "1.5.24"
   },
@@ -37,18 +36,6 @@
           "unzip": "6.0-28ubuntu4.1",
           "xz-utils": "5.6.1+really5.4.5-1ubuntu0.4"
         }
-      },
-      "libbin_codex.so": {
-        "engine": "codex",
-        "url": "https://github.com/openai/codex/releases/download/rust-v{version}/codex-aarch64-unknown-linux-musl.tar.gz",
-        "member": "codex-aarch64-unknown-linux-musl",
-        "sha256": "0e9d1672dababe7ff0acdb78126d44faefaba7481805e7f1adad6f96e371275f"
-      },
-      "libbin_codex_code_mode_host.so": {
-        "engine": "codex",
-        "url": "https://github.com/openai/codex/releases/download/rust-v{version}/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
-        "member": "codex-code-mode-host-aarch64-unknown-linux-musl",
-        "sha256": "3aa036ef5704bd69b6a879a2cd660269fb34419423773fbbe0fe491109b25198"
       }
     },
     "x86_64": {
@@ -81,7 +68,6 @@
     }
   },
   "sources": {
-    "codexDeb": "chatgpt_26.1117.41037_amd64.deb",
     "claudeDeb": "claude-desktop_6.28899.2_amd64.deb"
   },
   "plan": {
@@ -173,6 +159,7 @@
     "agent-hub.mjs",
     "safe-file-io.mjs",
     "acp-driver.mjs",
+    "pi-rpc-driver.mjs",
     "cli-bridge-driver.mjs",
     "dev-tools-hub.mjs",
     "debug-hub.mjs",
@@ -228,18 +215,6 @@
         "name": "libpayload_tools.so",
         "size": 15846118,
         "sha256": "a24eb19501c3aae32e71ab70bd73bf05fb4100eae6d050999e542998c0ec3469",
-        "source": "offline"
-      },
-      {
-        "name": "libbin_codex_code_mode_host.so",
-        "size": 61860184,
-        "sha256": "a3b6ddf0fd15f6d67ece389ff59d3f68813f7bb6d699c76c99cf9e297d6f7f03",
-        "source": "offline"
-      },
-      {
-        "name": "libbin_codex.so",
-        "size": 287978912,
-        "sha256": "33a9518a5c8a23bb9e6706f57dae81db0dd48c2f7defd024edb3e060411806f7",
         "source": "offline"
       },
       {
@@ -308,18 +283,6 @@
         "name": "libpayload_tools.so",
         "size": 17636554,
         "sha256": "8e56524dd2dbb3c8c6d9d24ce5b575725786a7f5f3eaf8f66b9ff0b14080edac",
-        "source": "offline"
-      },
-      {
-        "name": "libbin_codex_code_mode_host.so",
-        "size": 58882584,
-        "sha256": "97fccc459ee93f9592217edeb50b203165f7a30792d817afbe5759ce159c02b1",
-        "source": "offline"
-      },
-      {
-        "name": "libbin_codex.so",
-        "size": 292071096,
-        "sha256": "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f",
         "source": "offline"
       },
       {

@@ -40,17 +40,8 @@ const BIN_NAMES = {codex: "codex", claude: "claude", antigravity: "agy"};
 
 function assertId(id) { if (!IDS.includes(id)) throw new Error("未知 CLI"); return id; }
 function uninstalled(id) {
-  return {id, version: null, bundled: false, installed: false, release: null, binary: null, sdkDirectory: null, sdkVersion: null};
+  return {id, version: null, installed: false, release: null, binary: null, sdkDirectory: null, sdkVersion: null};
 }
-export function bundledCliInstallation(id) {
-  assertId(id);
-  if (id !== "codex") return null;
-  return {
-    id, version: cliComponents.engines[id], bundled: true, installed: true, release: null,
-    binary: "/opt/galiais-codex/usr/lib/chatgpt/resources/" + BIN_NAMES[id],
-  };
-}
-const bundled = bundledCliInstallation;
 async function readJson(file, fallback = null) {
   try { return JSON.parse(await fs.readFile(file, "utf8")); }
   catch (error) { if (error.code === "ENOENT") return fallback; throw error; }
@@ -74,13 +65,10 @@ async function overrideBinaryUnusable(id) {
 }
 
 export async function resolveCliInstallation(id) {
-  const fallback = bundled(id);
   try {
     const active = await readJson(activeFile(id));
-    if (!active) return fallback ?? uninstalled(id);
+    if (!active) return uninstalled(id);
     if (!VERSION.test(active.version) || !RELEASE_DIR.test(active.release)) throw new Error("更新记录格式无效");
-    // 若 APK 升级已内置同版本或更高版本的 CLI，优先采用内置默认版本，避免停留在冗余旧覆写或误显示「恢复内置」
-    if (fallback && compareCliVersions(active.version, fallback.version) <= 0) return fallback;
     const directory = path.join(CLI_ROOT, id, "versions", active.release);
     const actual = await fs.realpath(directory);
     if (actual !== directory) throw new Error("更新目录不能是符号链接");
@@ -95,10 +83,9 @@ export async function resolveCliInstallation(id) {
       const metadata = await readJson(path.join(sdkDirectory, "package.json"));
       if (!VERSION.test(complete.sdkVersion || "") || metadata?.version !== complete.sdkVersion || metadata?.claudeCodeVersion !== active.version) throw new Error("Claude CLI 与 SDK 不匹配");
     }
-    return {...(fallback || {id, bundled: false}), installed: true, version: active.version, bundled: false, binary, release: active.release,
+    return {...uninstalled(id), installed: true, version: active.version, binary, release: active.release,
       ...(sdkDirectory ? {sdkDirectory, sdkVersion: complete.sdkVersion} : {})};
   } catch (error) {
-    if (fallback) return {...fallback, warning: "更新版本不可用，已使用内置版本：" + error.message};
     return {...uninstalled(id), warning: "已安装版本不可用：" + error.message};
   }
 }
@@ -298,15 +285,10 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
           current = await resolveCliInstallation(id);
           running.set(id, current);
         }
-        if (!statuses.has(id)) publish(id, {currentVersion: current.version || "", installedVersion: current.version || "", bundled: current.bundled, canRestore: Boolean(current.bundled),
+        if (!statuses.has(id)) publish(id, {currentVersion: current.version || "", installedVersion: current.version || "",
           latestVersion: null, phase: "idle", checkedAt: null, updateAvailable: false, pendingRestart: false, error: current.warning || null});
         if (current.warning) continue;
-        let active = await readJson(activeFile(id));
-        const builtin = bundledCliInstallation(id);
-        if (active && builtin && VERSION.test(active.version || "") && compareCliVersions(active.version, builtin.version) <= 0) {
-          await fs.rm(activeFile(id), {force: true}).catch(() => {});
-          active = null;
-        }
+        const active = await readJson(activeFile(id));
         const directory = path.join(CLI_ROOT, id, "versions");
         let entries;
         try { entries = await fs.readdir(directory, {withFileTypes: true}); }
@@ -478,7 +460,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       const knownTotal = release.files.every(f => f.size) ? release.files.reduce((sum, f) => sum + f.size, 0) : null;
       return publish(id, {phase: "idle", checkedAt: Date.now(), latestVersion: release.version,
         installedVersion: installed.version || "", updateAvailable: !installed.version || compareCliVersions(release.version, installed.version) > 0,
-        bundled: installed.bundled, canRestore: Boolean(installed.bundled), pendingRestart: (installed.release || null) !== (running.get(id).release || null),
+        pendingRestart: (installed.release || null) !== (running.get(id).release || null),
         cachedBytes, totalBytes: knownTotal, speedBytesPerSec: 0, detail: null,
         sourceUrl: release.sourceUrl, error: installed.warning || null});
     } catch (error) {
@@ -722,7 +704,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       committed = true;
       await fs.rm(cacheRoot, {recursive: true, force: true}).catch(() => {});
       return {update: publish(id, {
-        phase: "completed", installedVersion: release.version, bundled: false, canRestore: Boolean(bundledCliInstallation(id)),
+        phase: "completed", installedVersion: release.version,
         updateAvailable: false, pendingRestart: true, cachedBytes: 0, speedBytesPerSec: 0, detail: null, error: null,
       })};
     } catch (error) {
@@ -759,23 +741,6 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     return {ok: true, cancelled: true};
   }
 
-  async function restore({agentId}) {
-    const id = assertId(agentId);
-    if (!bundledCliInstallation(id)) throw new Error("此 Agent 无内置版本可恢复，请重新下载安装");
-    if (operation || installationReserved) throw new Error("请先结束当前更新任务");
-    installationReserved = true;
-    try {
-      const running = await initialize();
-      await checks.get(id);
-      const root = path.dirname(activeFile(id));
-      try { if (await fs.realpath(root) !== root) throw new Error("CLI 更新目录不能是符号链接"); }
-      catch (error) { if (error.code !== "ENOENT") throw error; }
-      await fs.rm(activeFile(id), {force: true});
-      return {update: publish(id, {phase: "completed", installedVersion: cliComponents.engines[id], bundled: true, canRestore: false,
-        pendingRestart: !running.get(id).bundled, updateAvailable: false, error: null})};
-    } finally { installationReserved = false; }
-  }
-
   async function markApplied(id) {
     const valid = assertId(id);
     const running = await initialize();
@@ -784,8 +749,6 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     return publish(valid, {
       currentVersion: resolved.version || "",
       installedVersion: resolved.version || "",
-      bundled: resolved.bundled,
-      canRestore: Boolean(resolved.bundled),
       pendingRestart: false,
       error: resolved.warning || null,
     });
@@ -799,5 +762,5 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }, 2000).unref();
   }
-  return {check, status, install, cancel, restore, markApplied, close};
+  return {check, status, install, cancel, markApplied, close};
 }

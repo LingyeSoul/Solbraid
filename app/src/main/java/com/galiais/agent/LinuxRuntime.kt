@@ -18,7 +18,6 @@ data class EnvironmentStatus(
     val chrootInstalled: Boolean = false,
     val vmProvisioned: Boolean = false,
     val sshTrusted: Boolean = false,
-    val codexInstalled: Boolean = false,
     val claudeInstalled: Boolean = false,
     val antigravityInstalled: Boolean = false,
     val daemonSocketPresent: Boolean = false,
@@ -33,7 +32,7 @@ data class EnvironmentStatus(
     val loading: Boolean = true,
     val legacyBackupPresent: Boolean = false,
 ) {
-    val fullyInstalled: Boolean get() = chrootInstalled && vmProvisioned && codexInstalled
+    val fullyInstalled: Boolean get() = chrootInstalled && vmProvisioned
     val totalUsedBytes: Long get() = chrootBytes + cacheBytes + appCacheBytes
 
     /** 返回指定模式是否已安装，避免切换模式后巡检尚未返回时界面误闪「安装运行环境」。 */
@@ -180,15 +179,9 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
 
     /** 无需提权即可安全扫描环境组件状态与真实已分配磁盘块大小（跳过符号链接与不可读目录）。 */
     fun inspect(): EnvironmentStatus {
-        val nlib = RuntimeCheckpoint.activeNativeDirectory(context, mode)
         val chrootOk = File(root, ".galiais-ready").isFile
         val vmOk = vmProvisioned
         val sshOk = chrootOk && File(root, "etc/ssl/certs/ca-certificates.crt").isFile
-        val rootProvisioned = !isProot && chrootOk && vmOk
-        val codexOk = File(nlib, "libbin_codex.so").isFile &&
-            File(nlib, "libbin_codex_code_mode_host.so").isFile &&
-            (rootProvisioned || (symlinkOrFileExists(File(root, "opt/galiais-codex/usr/lib/chatgpt/resources/codex")) &&
-                symlinkOrFileExists(File(root, "opt/galiais-codex/usr/lib/chatgpt/resources/codex-code-mode-host"))))
         val claudeOk = File(root, "home/agent/.galiais/cli/claude/active.json").isFile
         val antigravityOk = File(root, "home/agent/.galiais/cli/antigravity/active.json").isFile
         val daemonSock = symlinkOrFileExists(daemonSocketFile)
@@ -206,7 +199,6 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             chrootInstalled = chrootOk,
             vmProvisioned = vmOk,
             sshTrusted = sshOk,
-            codexInstalled = codexOk,
             claudeInstalled = claudeOk,
             antigravityInstalled = antigravityOk,
             daemonSocketPresent = daemonSock,
@@ -438,14 +430,12 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         val rootStat = try { Os.lstat(rootFile.absolutePath) } catch (_: Exception) { return 0L }
         val rootDev = rootStat.st_dev
         val skippedMounts = setOf("galiais-native", "proc", "dev", "sys")
-        val codexMount = File(root, "opt/galiais-codex/usr/lib/chatgpt/resources/codex")
         val seenInodes = HashSet<Long>()
         var total = 0L
         val stack = ArrayDeque<File>()
         stack.addLast(rootFile)
         while (stack.isNotEmpty()) {
             val current = stack.removeLast()
-            if (current == codexMount) continue
             val stat = try { Os.lstat(current.absolutePath) } catch (_: Exception) { continue }
             if (OsConstants.S_ISLNK(stat.st_mode)) continue
             if (current != rootFile && (stat.st_dev != rootDev || current.name in skippedMounts)) continue

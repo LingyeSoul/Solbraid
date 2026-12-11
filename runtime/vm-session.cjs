@@ -33,8 +33,15 @@ function runEngine(executable, args, stdio) {
     "-o","ConnectTimeout=15","-o","ServerAliveInterval=15","-o","ServerAliveCountMax=3",
     "-o","ClearAllForwardings=yes","-p",String(config.sshPort),"--","agent@127.0.0.1",command],{stdio});
 }
-function runCodex(args, stdio = "inherit") {return runEngine("/opt/galiais-codex/usr/lib/chatgpt/resources/codex",args,stdio);}
-function runClaude(args, stdio = "inherit") {return runEngine("/opt/galiais-codex/claude/current/claude",args,stdio);}
+function resolveCli(id, name) {
+  const root = path.join(process.env.HOME || "/home/agent", ".galiais", "cli", id);
+  const active = JSON.parse(fs.readFileSync(path.join(root, "active.json"), "utf8"));
+  const release = String(active.release || "");
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?-[a-f0-9]{8}$/.test(release)) throw new Error("Invalid CLI installation");
+  return path.join(root, "versions", release, name);
+}
+function runCodex(args, stdio = "inherit") {return runEngine(resolveCli("codex", "codex"),args,stdio);}
+function runClaude(args, stdio = "inherit") {return runEngine(resolveCli("claude", "claude"),args,stdio);}
 module.exports = {directory,load,trust,runCodex,runClaude};
 if (require.main === module) {
   const [mode,...args] = process.argv.slice(2);

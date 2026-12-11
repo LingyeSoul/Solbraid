@@ -33,8 +33,7 @@ import org.junit.Test
 class AgentProtocolAdaptationTest {
 
     @Test
-    fun bundledVersionsReflectLatestSyncedManifest() {
-        assertEquals("0.174.0", BuildConfig.BUNDLED_CODEX_VERSION)
+    fun referenceVersionsReflectLatestSyncedManifest() {
         assertEquals("2.1.336", BuildConfig.BUNDLED_CLAUDE_VERSION)
         assertEquals("1.5.24", BuildConfig.BUNDLED_ANTIGRAVITY_VERSION)
     }

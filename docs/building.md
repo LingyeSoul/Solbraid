@@ -122,7 +122,7 @@ app/build/outputs/apk/release/app-arm64-v8a-release.apk
 
 组件版本、下载来源和摘要统一维护在[组件清单](../runtime/components.json)中：
 
-- `engines`：三个 Agent CLI 的版本。Codex 与 Code Mode Host 使用同一版本。
+- `engines`：Claude Code 与 Antigravity 的参考版本。Codex 不随 APK 打包，由首次启动引导在应用内下载安装。
 - `buildComponents.arm64-v8a`：上游下载地址、归档成员、组件版本或安装工具的软件包版本。下载地址中的 `{version}` 由脚本替换。
 - `native.arm64-v8a`：最终打包文件的大小和 SHA-256。
 - `sdk`、`plan`、`terminal`：SDK、Plan 和 xterm 组件的归档名称、版本与摘要。

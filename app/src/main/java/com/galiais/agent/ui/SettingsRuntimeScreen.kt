@@ -337,7 +337,12 @@ fun RuntimeSettingsScreen(
                 ChannelStatusRow(
                     title = "Codex CLI",
                     ok = runtime.ready && codexVer != null,
-                    detail = codexVer ?: if (runtime.ready) "已连接" else "未连接",
+                    detail = when {
+                        cliStates["codex"]?.installedVersion.isNullOrBlank() -> "未安装 · 可在 Agent 管理中下载"
+                        codexVer != null -> codexVer
+                        runtime.ready -> "已连接"
+                        else -> "未连接"
+                    },
                 )
                 Hairline(Modifier.padding(start = 38.dp))
                 ChannelStatusRow(
@@ -440,7 +445,7 @@ fun RuntimeSettingsScreen(
                                     checks += Triple(
                                         "环境组件完整度",
                                         curEnv.fullyInstalled,
-                                        if (curEnv.fullyInstalled) "Ubuntu · Node · Codex 完整" else "尚有组件未安装，启动环境将自动补齐",
+                                        if (curEnv.fullyInstalled) "Ubuntu · Node 完整" else "尚有组件未安装，启动环境将自动补齐",
                                     )
                                     val spaceOk = curEnv.freeSpaceBytes >= 1_000_000_000L
                                     checks += Triple(
@@ -480,13 +485,17 @@ fun RuntimeSettingsScreen(
                                         }.onFailure { err ->
                                             checks += Triple("Claude Code 会话桥接", false, "异常：${err.message}")
                                         }
-                                        val codexProbe = runCatching {
-                                            app.runtime.requestObject(EngineKind.CODEX, "thread/list", jsonOf("limit" to 1))
-                                        }
-                                        codexProbe.onSuccess {
-                                            checks += Triple("Codex 会话通道", true, "在线 · 就绪")
-                                        }.onFailure { err ->
-                                            checks += Triple("Codex 会话通道", false, "异常：${err.message}")
+                                        if (cliStates["codex"]?.installedVersion.isNullOrBlank()) {
+                                            checks += Triple("Codex 会话通道", true, "未安装 · 可在 Agent 管理中下载")
+                                        } else {
+                                            val codexProbe = runCatching {
+                                                app.runtime.requestObject(EngineKind.CODEX, "thread/list", jsonOf("limit" to 1))
+                                            }
+                                            codexProbe.onSuccess {
+                                                checks += Triple("Codex 会话通道", true, "在线 · 就绪")
+                                            }.onFailure { err ->
+                                                checks += Triple("Codex 会话通道", false, "异常：${err.message}")
+                                            }
                                         }
                                         if (hubOk) {
                                             val agyProbe = runCatching {
@@ -717,7 +726,7 @@ fun RuntimeSettingsScreen(
         )
         "reset" -> MaintenanceDialog(
             title = "重置工作区与会话？",
-            body = "备份项目后清空工作区、会话与登录状态，保留系统与内置 CLI；备份失败则取消。",
+            body = "备份项目后清空工作区、会话与登录状态，保留系统与已安装 Agent；备份失败则取消。",
             keyword = "重置",
             options = listOf("完成后启动环境" to true),
             confirm = "确认重置",

@@ -7,7 +7,7 @@ trap 'code=$?; if test "$code" != 0; then printf "GALIAIS_VM_SETUP_FAILED %s %s\
 test -x /usr/bin/bwrap
 test -x /usr/bin/socat
 phase=engine-files
-test -x /opt/galiais-codex/usr/lib/chatgpt/resources/codex
+test -x /opt/galiais-codex/usr/lib/chatgpt/resources/node
 phase=apparmor
 if test -r /sys/module/apparmor/parameters/enabled && grep -q Y /sys/module/apparmor/parameters/enabled; then
     test -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
