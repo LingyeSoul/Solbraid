@@ -108,6 +108,10 @@ fun GaliaisApp(app: GaliaisApplication) {
         ModeSelectionScreen(app)
         return
     }
+    if (!settings.agentSetupCompleted) {
+        AgentSetupScreen(app)
+        return
+    }
     val navigation = rememberNavController()
     val snackbar = remember { SnackbarHostState() }
     val tabStateHolder = rememberSaveableStateHolder()

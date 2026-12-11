@@ -123,6 +123,8 @@ data class SettingsState(
     val editorTabSize: Int = 2,
     /** 运行环境模式（null 表示首次进入尚未选择）与启动/后台常驻策略。 */
     val runtimeMode: String? = null,
+    /** 首次启动的 Agent 选择引导是否已完成（用户可跳过）。 */
+    val agentSetupCompleted: Boolean = false,
     val autoStartRuntime: Boolean = true,
     val keepRuntimeOnExit: Boolean = true,
     /** 停止运行环境后保持轻量化宿主常驻待命（零 Agent / 零唤醒锁），可从通知栏或快捷磁贴随时重新拉起环境。 */
@@ -732,6 +734,7 @@ class AppSettings(context: Context) {
             fileEditorWordWrap = prefs.getBoolean("general.fileEditorWordWrap", true),
             editorTabSize = prefs.getInt("general.editorTabSize", 2).takeIf { it in EDITOR_TAB_SIZES } ?: 2,
             runtimeMode = prefs.getString("runtime.mode", null)?.takeIf { it == RUNTIME_MODE_ROOT || it == RUNTIME_MODE_PROOT },
+            agentSetupCompleted = prefs.getBoolean("runtime.agentSetupCompleted", false),
             autoStartRuntime = prefs.getBoolean("runtime.autoStart", true),
             keepRuntimeOnExit = prefs.getBoolean("runtime.keepOnExit", true),
             residentStandby = prefs.getBoolean("runtime.residentStandby", false),
@@ -955,6 +958,10 @@ class AppSettings(context: Context) {
     fun setDownloadNetwork(config: DownloadNetworkConfig) {
         val validated = config.validated()
         edit { putString("runtime.downloadNetwork", validated.toJson().toString()) }
+    }
+
+    fun setAgentSetupCompleted(value: Boolean) {
+        edit { putBoolean("runtime.agentSetupCompleted", value) }
     }
 
     fun setSelfBuildConfig(config: SelfBuildConfig) {

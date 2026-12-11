@@ -225,6 +225,44 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     const original = baseEnv();
     return {...original, ...downloadEnvironment(getNetwork(), original)};
   }
+  /** npm 平台包优先走用户配置的 registry（国内默认 npmmirror），未配置时回退官方源。 */
+  function npmRegistryBase() {
+    const configured = String(getNetwork()?.npmRegistry || "").trim().replace(/\/+$/, "");
+    return configured || "https://registry.npmjs.org";
+  }
+  /** Codex 官方 npm 包携带 linux-arm64/x64 平台二进制，避免依赖 api.github.com。 */
+  async function codexFromNpm(arm) {
+    const base = npmRegistryBase();
+    const wrapper = await jsonAt(`${base}/@openai/codex/latest`);
+    if (!VERSION.test(wrapper?.version || "")) throw new Error("Codex npm 版本无效");
+    const platformPackage = arm ? "@openai/codex-linux-arm64" : "@openai/codex-linux-x64";
+    const alias = wrapper.optionalDependencies?.[platformPackage];
+    if (typeof alias !== "string" || !alias.startsWith("npm:@openai/codex@")) throw new Error("Codex npm 平台包缺失");
+    const platformVersion = alias.slice(alias.lastIndexOf("@") + 1);
+    if (!platformVersion.startsWith(wrapper.version + "-")) throw new Error("Codex npm 平台版本不匹配");
+    const meta = await jsonAt(`${base}/@openai/codex/${encodeURIComponent(platformVersion)}`);
+    const dist = meta?.dist;
+    if (meta?.version !== platformVersion || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(dist?.integrity || "") || !dist?.tarball)
+      throw new Error("Codex npm 平台包元数据无效");
+    const triple = arm ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
+    return {
+      id: "codex",
+      version: wrapper.version,
+      sourceUrl: "https://www.npmjs.com/package/@openai/codex",
+      files: [{
+        name: "codex",
+        url: dist.tarball,
+        digest: dist.integrity.slice(7),
+        algorithm: "sha512",
+        encoding: "base64",
+        archive: true,
+        members: [
+          {name: "codex", member: `package/vendor/${triple}/bin/codex`},
+          {name: "codex-code-mode-host", member: `package/vendor/${triple}/bin/codex-code-mode-host`},
+        ],
+      }],
+    };
+  }
   function curlArgs() { return ["--fail", "--silent", "--show-error", "--location", "--connect-timeout", "15", ...(getNetwork().preferIpv4 ? ["--ipv4"] : [])]; }
   async function textAt(url, extraHeaders = []) {
     if (!url.startsWith("https://")) throw new Error("更新元数据必须使用 HTTPS");
@@ -291,6 +329,8 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     const arm = process.arch === "arm64";
     if (!arm && process.arch !== "x64") throw new Error("当前架构不受支持");
     if (id === "codex") {
+      const npmRelease = await codexFromNpm(arm).catch(() => null);
+      if (npmRelease) return npmRelease;
       const release = await jsonAt("https://api.github.com/repos/openai/codex/releases/latest");
       const version = String(release.tag_name || "").replace(/^rust-v/, "");
       if (!VERSION.test(version)) throw new Error("Codex 发布版本无效");
@@ -305,7 +345,24 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     }
     if (id === "claude") {
       const platform = arm ? "linux-arm64" : "linux-x64";
-      const SDK_BASE = "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk";
+      const npmBase = npmRegistryBase();
+      let npmSource = null;
+      try {
+        const cliMeta = await jsonAt(`${npmBase}/@anthropic-ai/claude-code/latest`);
+        if (!VERSION.test(cliMeta?.version || "")) throw new Error("Claude npm 版本无效");
+        const platformPackage = arm ? "@anthropic-ai/claude-code-linux-arm64" : "@anthropic-ai/claude-code-linux-x64";
+        npmSource = {
+          cliLatest: cliMeta.version,
+          sdkBase: `${npmBase}/@anthropic-ai/claude-agent-sdk`,
+          loadCliBinary: async ver => {
+            const meta = await jsonAt(`${npmBase}/${platformPackage}/${encodeURIComponent(ver)}`).catch(() => null);
+            const dist = meta?.dist;
+            if (meta?.version !== ver || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(dist?.integrity || "") || !dist?.tarball) return null;
+            return {url: dist.tarball, digest: dist.integrity.slice(7), algorithm: "sha512", encoding: "base64", member: "package/claude"};
+          },
+        };
+      } catch { npmSource = null; }
+      const SDK_BASE = npmSource?.sdkBase || "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk";
       const isValidSdk = pkg => Boolean(
         pkg && typeof pkg === "object" &&
         VERSION.test(pkg.version || "") &&
@@ -313,13 +370,13 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
         /^sha512-[A-Za-z0-9+/]{86}==$/.test(pkg.dist?.integrity || "") &&
         pkg.dist?.tarball?.startsWith(SDK_BASE + "/"),
       );
-      const loadCliBinary = async ver => {
+      const loadCliBinary = npmSource?.loadCliBinary || (async ver => {
         const m = await jsonAt(CLAUDE_DOWNLOADS + "/" + ver + "/manifest.json");
         const b = m?.platforms?.[platform];
         if (m?.version !== ver || !/^[a-f0-9]{64}$/.test(b?.checksum || "") || b?.binary !== "claude") return null;
-        return b;
-      };
-      const cliLatest = await textAt(CLAUDE_DOWNLOADS + "/latest");
+        return {url: CLAUDE_DOWNLOADS + "/" + ver + "/" + platform + "/claude", digest: b.checksum, algorithm: "sha256"};
+      });
+      const cliLatest = npmSource?.cliLatest || await textAt(CLAUDE_DOWNLOADS + "/latest");
       if (!VERSION.test(cliLatest)) throw new Error("Claude 发布版本无效");
       const fetchedSdks = [];
       const seenSdkVersions = new Set();
@@ -387,9 +444,9 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
         id,
         version: resolvedVersion,
         sdkVersion: resolvedSdk.version,
-        sourceUrl: "https://code.claude.com/docs/en/setup",
+        sourceUrl: npmSource ? "https://www.npmjs.com/package/@anthropic-ai/claude-code" : "https://code.claude.com/docs/en/setup",
         files: [
-          {name: "claude", url: CLAUDE_DOWNLOADS + "/" + resolvedVersion + "/" + platform + "/claude", digest: resolvedBinary.checksum, algorithm: "sha256", size: resolvedBinary.size},
+          {name: "claude", url: resolvedBinary.url, digest: resolvedBinary.digest, algorithm: resolvedBinary.algorithm, encoding: resolvedBinary.encoding, archive: Boolean(resolvedBinary.member), member: resolvedBinary.member, size: resolvedBinary.size},
           {name: "sdk", url: resolvedSdk.dist.tarball, digest: resolvedSdk.dist.integrity.slice(7), algorithm: "sha512", encoding: "base64", sdk: true},
         ],
       };
@@ -457,14 +514,21 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     });
   }
 
-  async function extractNative(archive, destination, name, owned) {
+  async function extractNative(archive, destination, name, owned, member) {
     const tarBin = (await resolveToolBinary(TAR_CANDIDATES)) || "/usr/bin/tar";
     const listed = await run(tarBin, ["-tzf", archive], {env: environment()}, owned);
     const entries = listed.stdout.trim().split(/\r?\n/);
-    const expected = name === "agy" ? /^antigravity$/ : new RegExp("^" + name + "-(?:aarch64|x86_64)-unknown-linux-musl$");
-    if (entries.length !== 1 || !expected.test(entries[0])) throw new Error("CLI 归档结构不符合发布格式");
+    let selected = member || "";
+    if (selected) {
+      if (path.isAbsolute(selected) || selected.split("/").some(part => part === ".." || part === ".")) throw new Error("CLI 归档成员路径无效");
+      if (!entries.includes(selected)) throw new Error("CLI 归档缺少指定文件");
+    } else {
+      const expected = name === "agy" ? /^antigravity$/ : new RegExp("^" + name + "-(?:aarch64|x86_64)-unknown-linux-musl$");
+      if (entries.length !== 1 || !expected.test(entries[0])) throw new Error("CLI 归档结构不符合发布格式");
+      selected = entries[0];
+    }
     cancelled();
-    const child = spawn(tarBin, ["-xzOf", archive, "--", entries[0]], {stdio: ["ignore", "pipe", "pipe"], env: environment()});
+    const child = spawn(tarBin, ["-xzOf", archive, "--", selected], {stdio: ["ignore", "pipe", "pipe"], env: environment()});
     children.add(child); owned.child = child;
     const timeout = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }, 60_000);
     let stderr = "", size = 0;
@@ -631,7 +695,10 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
         cancelled();
         publish(id, {downloadedBytes: completedBytes, totalBytes: knownTotalBytes, speedBytesPerSec: 0, detail: `${fileLabel}正在解包与校验`});
         if (file.sdk) await extractSdk(res.path, path.join(stage, "sdk"), release);
-        else if (file.archive) await extractNative(res.path, path.join(stage, file.name), file.name, owned);
+        else if (Array.isArray(file.members)) {
+          for (const member of file.members) await extractNative(res.path, path.join(stage, member.name), member.name, owned, member.member);
+        }
+        else if (file.archive) await extractNative(res.path, path.join(stage, file.name), file.name, owned, file.member);
         else await publishCliPayload(res.path, path.join(stage, file.name));
       }
       cancelled();
