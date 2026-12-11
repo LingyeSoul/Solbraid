@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -238,7 +237,7 @@ private fun CloneDimRow(title: String, subtitle: String, checked: Boolean, onChe
     Row(
         modifier = Modifier.fillMaxWidth().clickable { onChecked(!checked) }.padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         GaliaisCheckbox(checked = checked, onCheckedChange = onChecked)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -389,7 +388,7 @@ fun AgentProfileEditorDialog(
                 }
                 if (fileLoading) {
                     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalArrangement = Arrangement.Center) {
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = G.accent)
+                        StatusProgressArc(color = G.accent, size = 20.dp, strokeWidth = 2.dp)
                     }
                 } else {
                     GaliaisTextField(

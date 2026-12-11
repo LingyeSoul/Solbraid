@@ -99,17 +99,25 @@ fi
 # 挂载统一托管的克隆 Agent 分身目录、OCI 暂存目录、运行脚本及可选 musl glibc 兼容层与用户自定义挂载
 set -- -b "$base/ap:/opt/solbraid-profiles" "$@"
 if test "$env_id" = "default"; then
-    mkdir -p "$base/lx-stage" "$root/opt/solbraid-oci-stage"
-    set -- -b "$base/lx-stage:/opt/solbraid-oci-stage" "$@"
+    mkdir -p "$base/lx-stage" "$root/opt/solbraid-oci-stage" "$root/opt/galiais-codex/vm-runtime"
+    test -d "$base/proot-archives" && test ! -L "$base/proot-archives" || { echo "PRoot 离线资源目录无效" >&2; exit 1; }
+    set -- -b "$base/lx-stage:/opt/solbraid-oci-stage" -b "$base/proot-archives:/opt/galiais-codex/vm-runtime" "$@"
 else
-    set -- -b "$base/vm-runtime:/opt/galiais-codex/android" "$@"
+    test -d "$base/proot-guest" && test ! -L "$base/proot-guest" || { echo "PRoot CLI 资源目录无效" >&2; exit 1; }
+    set -- -b "$base/proot-guest:/opt/galiais-codex/android" "$@"
 fi
 if test -d "$base/lx-glibc/lib" && { test "${GALIAIS_IS_MUSL:-0}" = "1" || ls "$root/lib/ld-musl-"* >/dev/null 2>&1 || ls "$root/usr/lib/ld-musl-"* >/dev/null 2>&1; }; then
     mkdir -p "$root/opt/galiais-glibc"
     set -- -b "$base/lx-glibc:/opt/galiais-glibc" "$@"
 fi
-if test -n "${GALIAIS_EXTRA_MOUNTS_FILE:-}" && test -f "$GALIAIS_EXTRA_MOUNTS_FILE"; then
+if test -z "${GALIAIS_EXTRA_MOUNTS_FILE:-}" && test -f "$base/lx-mounts-${env_id}.list"; then
+    GALIAIS_EXTRA_MOUNTS_FILE="$base/lx-mounts-${env_id}.list"
+fi
+if test -n "${GALIAIS_EXTRA_MOUNTS_FILE:-}"; then
+    test -f "$GALIAIS_EXTRA_MOUNTS_FILE" || exit 1
     while IFS='|' read -r _m_src _m_dst _m_mode || test -n "${_m_src:-}"; do
+        test "${_m_mode:-rw}" != ro || { echo "PRoot 不支持内核级只读挂载，请切换为读写或 Root 模式" >&2; exit 1; }
+        test "$_m_mode" = rw || { echo "挂载模式无效" >&2; exit 1; }
         test -n "${_m_src:-}" && test -n "${_m_dst:-}" && test -e "$_m_src" || continue
         set -- -b "${_m_src}:${_m_dst}" "$@"
     done < "$GALIAIS_EXTRA_MOUNTS_FILE"

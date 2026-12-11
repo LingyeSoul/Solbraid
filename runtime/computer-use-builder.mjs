@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import fss from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {installToolchain, installedGoBinaries, resolveExecutableInPath} from "./toolchain-hub.mjs";
 import dgram from "node:dgram";
 import zlib from "node:zlib";
 import {execFile, spawn} from "node:child_process";
@@ -32,6 +33,23 @@ function sha256Buffer(buf) {
 
 async function sha256File(file) {
   return sha256Buffer(await fs.readFile(file));
+}
+
+function nativeBuildInputs(t) {
+  return {
+    flags: ["-trimpath", t.os === "windows" ? "-ldflags=-s -w -H=windowsgui" : "-ldflags=-s -w"],
+    env: {GOOS: t.os, GOARCH: t.arch, CGO_ENABLED: "0"},
+    goflags: process.env.GOFLAGS || "",
+    tuning: process.env[t.arch === "amd64" ? "GOAMD64" : "GOARM64"] || "",
+    goexperiment: process.env.GOEXPERIMENT || "",
+  };
+}
+
+async function matchesBuild(meta, file, stat, t, sourceHash, tc, inputs) {
+  return Boolean(tc.installed && sourceHash && meta.sourceHash === sourceHash &&
+    meta.goVersion === tc.goVersion && meta.os === t.os && meta.arch === t.arch &&
+    JSON.stringify(meta.inputs) === JSON.stringify(inputs) && stat.isFile() &&
+    stat.size > 0 && stat.size === meta.size && await sha256File(file) === meta.sha256);
 }
 
 function goBinaryFilename(t) {
@@ -102,10 +120,11 @@ export async function detectGoToolchain(home) {
   const candidates = [
     path.join(managedRoot, "current", "bin", exe),
     path.join(managedRoot, "bin", exe),
+    resolveExecutableInPath(exe),
+    ...await installedGoBinaries(home),
     "/usr/local/go/bin/" + exe,
-    exe,
   ];
-  for (const bin of candidates) {
+  for (const bin of candidates.filter(Boolean)) {
     try {
       const {stdout} = await execFileAsync(bin, ["version"], {timeout: 8000});
       const ver = String(stdout || "").trim();
@@ -130,70 +149,7 @@ export async function installGoToolchain({home, onProgress = () => {}} = {}) {
     onProgress({stage: "toolchain", percent: 100, message: `Go 工具链已就绪：${existing.goVersion}`});
     return {ok: true, alreadyInstalled: true, ...existing};
   }
-  const goOs = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux";
-  const goArch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "amd64" : process.arch;
-  if (goOs !== "linux" && goOs !== "darwin") {
-    throw new Error(`当前平台 ${goOs}/${goArch} 请手动安装 Go 工具链后重试`);
-  }
-  onProgress({stage: "toolchain", percent: 10, message: "正在查询官方 Go 最新稳定版校验清单…"});
-  const mirrors = ["https://golang.google.cn/dl", "https://go.dev/dl"];
-  let selected = null;
-  let activeMirror = mirrors[0];
-  for (const base of mirrors) {
-    try {
-      const res = await fetch(`${base}/?mode=json`, {signal: AbortSignal.timeout(15_000)});
-      if (!res.ok) continue;
-      const releases = await res.json();
-      for (const rel of releases) {
-        if (!rel?.stable || !Array.isArray(rel.files)) continue;
-        const f = rel.files.find(x => x.os === goOs && x.arch === goArch && x.kind === "archive" && x.filename.endsWith(".tar.gz"));
-        if (f) { selected = {version: rel.version, ...f}; activeMirror = base; break; }
-      }
-      if (selected) break;
-    } catch {}
-  }
-  if (!selected) {
-    throw new Error("无法获取 Go 官方发布清单，请检查手机网络连接或代理设置");
-  }
-
-  const tcBase = path.join(home, ".galiais", "toolchains");
-  await fs.mkdir(tcBase, {recursive: true, mode: 0o700});
-  const tmpTar = path.join(tcBase, `${selected.filename}.part`);
-  const dlUrl = `${activeMirror}/${selected.filename}`;
-  onProgress({stage: "toolchain", percent: 25, message: `正在下载 ${selected.filename}（约 ${Math.round((selected.size || 72_000_000) / 1048576)}MB）…`});
-
-  try {
-    await new Promise((resolve, reject) => {
-      const child = spawn("curl", ["-fL", "--retry", "2", "--connect-timeout", "20", "-o", tmpTar, dlUrl], {stdio: ["ignore", "ignore", "pipe"]});
-      let err = "";
-      child.stderr?.on("data", d => { if (err.length < 1024) err += d.toString("utf8"); });
-      child.on("error", reject);
-      child.on("close", code => (code === 0 ? resolve() : reject(new Error(err.trim() || `curl exit ${code}`))));
-    });
-
-    onProgress({stage: "toolchain", percent: 75, message: "正在校验 SHA-256 完整性…"});
-    const actualHash = await sha256File(tmpTar);
-    if (selected.sha256 && actualHash.toLowerCase() !== String(selected.sha256).toLowerCase()) {
-      throw new Error(`Go 安装包 SHA-256 校验失败（期望 ${selected.sha256.slice(0, 12)}，实际 ${actualHash.slice(0, 12)}）`);
-    }
-
-    onProgress({stage: "toolchain", percent: 85, message: "正在解压 Go 交叉编译工具链（免 Root）…"});
-    const staging = path.join(tcBase, "go.staging");
-    const finalDir = path.join(tcBase, "go");
-    await fs.rm(staging, {recursive: true, force: true});
-    await fs.mkdir(staging, {recursive: true});
-    await execFileAsync("tar", ["-xzf", tmpTar, "-C", staging], {timeout: 120_000});
-    const unpackedGo = path.join(staging, "go");
-    if (!fss.existsSync(path.join(unpackedGo, "bin", "go"))) {
-      throw new Error("解压后的 Go 工具链缺少 bin/go");
-    }
-    await fs.rm(finalDir, {recursive: true, force: true});
-    await fs.rename(unpackedGo, finalDir);
-    await fs.rm(staging, {recursive: true, force: true});
-  } finally {
-    await fs.rm(tmpTar, {force: true}).catch(() => {});
-  }
-
+  await installToolchain({home, id: "go", setDefault: true, onProgress});
   const verified = await detectGoToolchain(home);
   if (!verified.installed) throw new Error("Go 工具链解压完成但无法执行 go version");
   onProgress({stage: "toolchain", percent: 100, message: `Go 工具链安装完成：${verified.goVersion}`});
@@ -218,7 +174,7 @@ export async function getBuildStatus(home) {
       const meta = JSON.parse(await fs.readFile(metaFile, "utf8"));
       sha256 = meta.sha256 || "";
       builtAt = meta.builtAt || st.mtimeMs;
-      upToDate = Boolean(srcInfo.sourceHash && meta.sourceHash === srcInfo.sourceHash);
+      upToDate = await matchesBuild(meta, file, st, t, srcInfo.sourceHash, tc, nativeBuildInputs(t));
     } catch {}
     targets.push({...t, filename: goBinaryFilename(t), path: file, built, size, sha256, builtAt, upToDate});
   }
@@ -254,12 +210,13 @@ export async function buildNativeAgent({home, os: targetOs, arch: targetArch, al
   const results = [];
   for (let i = 0; i < queue.length; i++) {
     const t = queue[i];
+    const inputs = nativeBuildInputs(t);
     const outPath = path.join(buildsDir, goBinaryFilename(t));
     const metaPath = `${outPath}.meta.json`;
     if (!force && fss.existsSync(outPath) && fss.existsSync(metaPath)) {
       try {
         const meta = JSON.parse(await fs.readFile(metaPath, "utf8"));
-        if (meta.sourceHash === sourceHash) {
+        if (await matchesBuild(meta, outPath, await fs.stat(outPath), t, sourceHash, tc, inputs)) {
           onProgress({stage: "build", target: `${t.os}/${t.arch}`, percent: Math.round(((i + 1) / queue.length) * 100), message: `命中缓存 ${t.label}`});
           results.push({...t, path: outPath, cached: true, size: meta.size, sha256: meta.sha256, ms: 0});
           continue;
@@ -268,38 +225,45 @@ export async function buildNativeAgent({home, os: targetOs, arch: targetArch, al
     }
 
     onProgress({stage: "build", target: `${t.os}/${t.arch}`, percent: Math.round((i / queue.length) * 100), message: `正在编译 ${t.label} (${t.os}/${t.arch})…`});
-    const tmpOut = `${outPath}.building`;
+    const tmpOut = `${outPath}.${randomBytes(8).toString("hex")}.building`;
     const started = Date.now();
-    await new Promise((resolve, reject) => {
-      const ldflags = t.os === "windows" ? "-ldflags=-s -w -H=windowsgui" : "-ldflags=-s -w";
-      const child = spawn(tc.goBin, ["build", "-trimpath", ldflags, "-o", tmpOut, "."], {
-        cwd: srcDir,
-        env: {
-          ...process.env,
-          CGO_ENABLED: "0",
-          GOOS: t.os,
-          GOARCH: t.arch,
-          GOCACHE: goCache,
-          GOPATH: goPath,
-          GOPROXY: "off",
-        },
-        stdio: ["ignore", "pipe", "pipe"],
+    const tmpMeta = tmpOut + ".meta.json";
+    let size, hash;
+    try {
+      await new Promise((resolve, reject) => {
+        const child = spawn(tc.goBin, ["build", ...inputs.flags, "-o", tmpOut, "."], {
+          cwd: srcDir,
+          env: {
+            ...process.env,
+            ...inputs.env,
+            GOCACHE: goCache,
+            GOPATH: goPath,
+            GOPROXY: "off",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let out = "";
+        child.stdout?.on("data", d => { if (out.length < 4096) out += d.toString("utf8"); });
+        child.stderr?.on("data", d => { if (out.length < 4096) out += d.toString("utf8"); });
+        child.on("error", reject);
+        child.on("close", code => (code === 0 ? resolve() : reject(new Error(`编译 ${t.os}/${t.arch} 失败: ${out.trim() || "exit " + code}`))));
       });
-      let out = "";
-      child.stdout?.on("data", d => { if (out.length < 4096) out += d.toString("utf8"); });
-      child.stderr?.on("data", d => { if (out.length < 4096) out += d.toString("utf8"); });
-      child.on("error", reject);
-      child.on("close", code => (code === 0 ? resolve() : reject(new Error(`编译 ${t.os}/${t.arch} 失败: ${out.trim() || "exit " + code}`))));
-    });
-    await fs.rename(tmpOut, outPath);
-    if (!t.ext) await fs.chmod(outPath, 0o755).catch(() => {});
-    const st = await fs.stat(outPath);
-    const hash = await sha256File(outPath);
-    const meta = {os: t.os, arch: t.arch, size: st.size, sha256: hash, sourceHash, goVersion: tc.goVersion, builtAt: Date.now()};
-    await fs.writeFile(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
+      const st = await fs.stat(tmpOut);
+      if (!st.isFile() || !st.size) throw new Error(`编译 ${t.os}/${t.arch} 未生成有效产物`);
+      size = st.size;
+      hash = await sha256File(tmpOut);
+      await fs.rename(tmpOut, outPath);
+      if (!t.ext) await fs.chmod(outPath, 0o755).catch(() => {});
+      const meta = {os: t.os, arch: t.arch, size: st.size, sha256: hash, inputs, sourceHash, goVersion: tc.goVersion, builtAt: Date.now()};
+      await fs.writeFile(tmpMeta, JSON.stringify(meta, null, 2) + "\n", "utf8");
+      await fs.rename(tmpMeta, metaPath);
+    } finally {
+      await fs.rm(tmpOut, {force: true});
+      await fs.rm(tmpMeta, {force: true});
+    }
     const ms = Date.now() - started;
-    onProgress({stage: "build", target: `${t.os}/${t.arch}`, percent: Math.round(((i + 1) / queue.length) * 100), message: `编译完成 ${t.label} (${(st.size / 1048576).toFixed(2)} MB, ${ms}ms)`});
-    results.push({...t, path: outPath, cached: false, size: st.size, sha256: hash, ms});
+    onProgress({stage: "build", target: `${t.os}/${t.arch}`, percent: Math.round(((i + 1) / queue.length) * 100), message: `编译完成 ${t.label} (${(size / 1048576).toFixed(2)} MB, ${ms}ms)`});
+    results.push({...t, path: outPath, cached: false, size, sha256: hash, ms});
   }
   return {ok: true, results};
 }

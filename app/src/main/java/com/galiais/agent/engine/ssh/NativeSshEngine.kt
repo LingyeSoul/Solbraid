@@ -112,8 +112,12 @@ sealed interface PendingSshPrompt {
 class NativeSshSessionHandle(
     val session: Session,
     private val jumpSessions: List<Session>,
+    private val sockets: List<java.net.Socket> = emptyList(),
 ) : AutoCloseable {
+    fun interruptIo() { sockets.forEach { runCatching { it.close() } } }
+
     override fun close() {
+        interruptIo()
         runCatching { if (session.isConnected) session.disconnect() }
         jumpSessions.asReversed().forEach { s -> runCatching { if (s.isConnected) s.disconnect() } }
     }
@@ -128,6 +132,7 @@ class NativeSshSessionHandle(
 class NativeSshEngine(
     private val app: Application,
     private val settings: AppSettings,
+    private val onTrustChanged: () -> Unit = {},
 ) {
     private val keysDir = File(app.filesDir, "ssh-keys").apply { mkdirs() }
     private val knownHostsFile = File(app.filesDir, "ssh-known-hosts").apply {
@@ -205,11 +210,18 @@ class NativeSshEngine(
         return "SHA256:" + Base64.encodeToString(digest, Base64.NO_PADDING or Base64.NO_WRAP)
     }
 
-    private fun createConfiguredJsch(): JSch = JSch().apply {
-        if (knownHostsFile.exists()) try {
-            knownHostsFile.inputStream().use { setKnownHosts(it) }
-            setKnownHosts(knownHostsFile.absolutePath)
-        } catch (error: Exception) { throw IllegalStateException("读取 SSH 主机指纹记录失败", error) }
+    private val sharedKnownHosts by lazy {
+        JSch().apply { setKnownHosts(knownHostsFile.absolutePath) }.hostKeyRepository
+    }
+
+    private fun createConfiguredJsch(): JSch = JSch().apply { setHostKeyRepository(sharedKnownHosts) }
+
+    suspend fun pinnedKeys(host: SshHostConfig): List<String> = withContext(Dispatchers.IO) {
+        val lookup = if (host.port == 22) host.host else "[${host.host}]:${host.port}"
+        sharedKnownHosts.getHostKey(lookup, null).orEmpty().map { key ->
+            check(key.marker.isNullOrEmpty()) { "不支持此主机密钥标记" }
+            "${key.type} ${key.key}"
+        }.distinct()
     }
 
     private fun attachIdentity(jsch: JSch, keyName: String) {
@@ -290,6 +302,7 @@ class NativeSshEngine(
     private fun connectSingleHop(
         jsch: JSch,
         host: SshHostConfig,
+        sockets: MutableList<java.net.Socket>,
         connectHost: String,
         connectPort: Int,
         interactive: Boolean,
@@ -303,6 +316,15 @@ class NativeSshEngine(
         } else null
 
         val session = jsch.getSession(host.user.ifBlank { "root" }, connectHost, connectPort)
+        session.setSocketFactory(object : com.jcraft.jsch.SocketFactory {
+            override fun createSocket(host: String, port: Int): java.net.Socket =
+                java.net.Socket().also { socket ->
+                    sockets += socket
+                    socket.connect(java.net.InetSocketAddress(host, port), timeoutMs)
+                }
+            override fun getInputStream(socket: java.net.Socket) = socket.getInputStream()
+            override fun getOutputStream(socket: java.net.Socket) = socket.getOutputStream()
+        })
         if (!savedPassword.isNullOrEmpty()) session.setPassword(savedPassword.toByteArray(Charsets.UTF_8))
         val cfg = Properties().apply {
             put("StrictHostKeyChecking", "ask")
@@ -314,6 +336,7 @@ class NativeSshEngine(
         if (host.keepAliveSec > 0) {
             session.serverAliveInterval = host.keepAliveSec * 1000
         }
+        var trustPrompted = false
         session.setHostKeyAlias(if (host.port == 22) host.host else "[${host.host}]:${host.port}")
 
         val khRepo = jsch.hostKeyRepository
@@ -342,6 +365,7 @@ class NativeSshEngine(
             }
 
             override fun promptYesNo(message: String?): Boolean {
+                trustPrompted = true
                 val hostKey = session.hostKey
                 val fp = hostKey?.key?.let { runCatching { sha256Fingerprint(Base64.decode(it, Base64.DEFAULT)) }.getOrNull() }
                     ?: hostKey?.getFingerPrint(jsch)
@@ -401,7 +425,7 @@ class NativeSshEngine(
                 return out
             }
         }
-        session.connect(timeoutMs)
+        try { session.connect(timeoutMs) } finally { if (trustPrompted) onTrustChanged() }
         return session
     }
 
@@ -414,6 +438,7 @@ class NativeSshEngine(
     ): NativeSshSessionHandle = withContext(Dispatchers.IO) {
         val jsch = createConfiguredJsch()
         val hops = resolveJumpChain(target, allHosts)
+        val sockets = mutableListOf<java.net.Socket>()
         val openedJumps = mutableListOf<Session>()
         try {
             var nextHost = target.host
@@ -422,10 +447,10 @@ class NativeSshEngine(
                 var prevSession: Session? = null
                 for (hop in hops) {
                     val s = if (prevSession == null) {
-                        connectSingleHop(jsch, hop, hop.host, hop.port, interactive, timeoutMs)
+                        connectSingleHop(jsch, hop, sockets, hop.host, hop.port, interactive, timeoutMs)
                     } else {
                         val lp = prevSession.setPortForwardingL(0, hop.host, hop.port)
-                        connectSingleHop(jsch, hop, "127.0.0.1", lp, interactive, timeoutMs)
+                        connectSingleHop(jsch, hop, sockets, "127.0.0.1", lp, interactive, timeoutMs)
                     }
                     openedJumps += s
                     prevSession = s
@@ -434,9 +459,10 @@ class NativeSshEngine(
                 nextHost = "127.0.0.1"
                 nextPort = finalPort
             }
-            val mainSession = connectSingleHop(jsch, target, nextHost, nextPort, interactive, timeoutMs)
-            NativeSshSessionHandle(mainSession, openedJumps)
+            val mainSession = connectSingleHop(jsch, target, sockets, nextHost, nextPort, interactive, timeoutMs)
+            NativeSshSessionHandle(mainSession, openedJumps, sockets)
         } catch (e: Exception) {
+            sockets.forEach { runCatching { it.close() } }
             openedJumps.asReversed().forEach { s -> runCatching { if (s.isConnected) s.disconnect() } }
             throw e
         }

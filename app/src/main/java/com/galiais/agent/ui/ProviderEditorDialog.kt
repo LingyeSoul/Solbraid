@@ -610,7 +610,7 @@ fun ProviderEditorDialog(
                         onClick = { protocolMenu = true },
                         modifier = Modifier.semantics { customProtocolError?.let { error(it) } },
                     )
-                    GaliaisDropdownMenu(expanded = protocolMenu, onDismissRequest = { protocolMenu = false }) {
+                    GaliaisDropdownMenu(expanded = protocolMenu, onDismissRequest = { protocolMenu = false }, matchAnchorWidth = true) {
                         Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             GaliaisMenuRow(
                                 title = "自动识别",
@@ -640,7 +640,7 @@ fun ProviderEditorDialog(
                                 )
                             }
                             if (pluginTranslators.isNotEmpty()) {
-                                Hairline(Modifier.padding(vertical = 2.dp))
+                                MenuDivider()
                                 pluginTranslators.forEach { tr ->
                                     val wire = "plugin:${tr.id}"
                                     GaliaisMenuRow(
@@ -778,7 +778,7 @@ fun ProviderEditorDialog(
                         value = authMode.label,
                         onClick = { authMenu = true },
                     )
-                    GaliaisDropdownMenu(expanded = authMenu, onDismissRequest = { authMenu = false }) {
+                    GaliaisDropdownMenu(expanded = authMenu, onDismissRequest = { authMenu = false }, matchAnchorWidth = true) {
                         Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             ProviderAuthMode.entries.forEach { item ->
                                 GaliaisMenuRow(
@@ -823,11 +823,12 @@ fun ProviderEditorDialog(
                     if (initial?.hasApiKey == true && apiKey.isBlank()) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(D.shape(8.dp))
                                 .toggleable(clearKey, role = Role.Checkbox) { clearKey = it }
-                                .padding(vertical = 2.dp),
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
                         ) {
                             GaliaisCheckbox(clearKey)
                             Text("清除已保存的密钥", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
@@ -1858,13 +1859,13 @@ internal fun RemoteModelPickerDialog(remote: List<String>, existing: Set<String>
                 val meta = metadataById[id]
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(D.shape(9.dp))
                         .background(if (checked) G.accentContainer.copy(alpha = if (G.dark) 0.25f else 0.45f) else G.surfaceSubtle.copy(alpha = 0.35f))
                         .toggleable(checked, role = Role.Checkbox) { if (it) selected.add(id) else selected.remove(id) }
-                        .padding(vertical = 6.dp, horizontal = 8.dp),
+                        .padding(vertical = 8.dp, horizontal = 10.dp),
                 ) {
                     GaliaisCheckbox(checked)
                     Text(

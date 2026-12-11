@@ -135,17 +135,20 @@ internal fun WorkspaceScopeSelectorBar(
                         Icon(GaliaisIcons.ChevronDown, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(16.dp))
                     }
                 }
-                GaliaisDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    options.forEach { opt ->
-                        GaliaisMenuRow(
-                            title = opt.label,
-                            subtitle = opt.subtitle.takeIf { it.isNotBlank() },
-                            icon = if (opt.id == activeScope) GaliaisIcons.Check else GaliaisIcons.Layers,
-                            onClick = {
-                                menuOpen = false
-                                appSettings.setActiveWorkspaceScope(opt.id)
-                            },
-                        )
+                GaliaisDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, matchAnchorWidth = true) {
+                    Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        options.forEach { opt ->
+                            GaliaisMenuRow(
+                                title = opt.label,
+                                subtitle = opt.subtitle.takeIf { it.isNotBlank() },
+                                selected = opt.id == activeScope,
+                                icon = GaliaisIcons.Layers,
+                                onClick = {
+                                    menuOpen = false
+                                    appSettings.setActiveWorkspaceScope(opt.id)
+                                },
+                            )
+                        }
                     }
                 }
             }

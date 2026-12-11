@@ -23,9 +23,9 @@ import com.galiais.agent.engine.terminal.TerminalKey
 internal class TerminalImeInputView(context: Context) : View(context) {
     var modifiers: StickyModifierManager? = null
     var inputEnabled: Boolean = true
-    var onDispatchKey: ((TerminalKey, Boolean, Boolean, Boolean) -> Unit)? = null
-    var onDispatchChar: ((Int, Boolean, Boolean) -> Unit)? = null
-    var onDispatchText: ((String) -> Unit)? = null
+    var onDispatchKey: ((TerminalKey, Boolean, Boolean, Boolean) -> Boolean)? = null
+    var onDispatchChar: ((Int, Boolean, Boolean) -> Boolean)? = null
+    var onDispatchText: ((String) -> Boolean)? = null
     var onComposingChanged: ((String) -> Unit)? = null
     var onInputSent: (() -> Unit)? = null
     var onShortcut: ((String) -> Unit)? = null
@@ -70,8 +70,9 @@ internal class TerminalImeInputView(context: Context) : View(context) {
         commitCleanText(text)
     }
 
-    private fun commitCleanText(raw: String) {
-        if (raw.isEmpty() || !inputEnabled) return
+    private fun commitCleanText(raw: String): Boolean {
+        if (raw.isEmpty()) return true
+        if (!inputEnabled) return false
         val str = raw.replace("\r\n", "\n")
         val mods = modifiers
         val ctrl = mods?.isCtrlActive() == true
@@ -79,40 +80,23 @@ internal class TerminalImeInputView(context: Context) : View(context) {
         val shift = mods?.isShiftActive() == true
 
         if (!ctrl && !alt && !shift) {
-            // 拆分换行，纯文本段一次性串行发送（保留 FIFO 顺序，不拆碎多字节/词组）
-            val sb = StringBuilder(str.length)
-            var i = 0
-            while (i < str.length) {
-                val ch = str[i]
-                if (ch == '\n' || ch == '\r') {
-                    if (sb.isNotEmpty()) {
-                        onDispatchText?.invoke(sb.toString())
-                        sb.clear()
-                    }
-                    onDispatchKey?.invoke(TerminalKey.ENTER, false, false, false)
-                } else {
-                    sb.append(ch)
-                }
-                i++
-            }
-            if (sb.isNotEmpty()) {
-                onDispatchText?.invoke(sb.toString())
-            }
+            if (onDispatchText?.invoke(str) != true) return false
         } else {
             val cp0 = str.codePointAt(0)
             val effectiveCp = if (shift && !ctrl && !alt && cp0 in 'a'.code..'z'.code) cp0 - 32 else cp0
             if (effectiveCp == '\n'.code || effectiveCp == '\r'.code) {
-                onDispatchKey?.invoke(TerminalKey.ENTER, ctrl, alt, shift)
+                if (onDispatchKey?.invoke(TerminalKey.ENTER, ctrl, alt, shift) != true) return false
             } else {
-                onDispatchChar?.invoke(effectiveCp, ctrl, alt)
+                if (onDispatchChar?.invoke(effectiveCp, ctrl, alt) != true) return false
             }
             val restStart = Character.charCount(cp0)
             if (restStart < str.length) {
-                onDispatchText?.invoke(str.substring(restStart))
+                if (onDispatchText?.invoke(str.substring(restStart)) != true) return false
             }
             mods.clearTransients()
         }
         onInputSent?.invoke()
+        return true
     }
 
     private fun syncImeSelection() {
@@ -167,8 +151,7 @@ internal class TerminalImeInputView(context: Context) : View(context) {
                 composingBuffer.clear()
                 onComposingChanged?.invoke("")
                 syncImeSelection()
-                if (str.isNotEmpty()) commitCleanText(str)
-                return true
+                return commitCleanText(str)
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {

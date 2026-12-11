@@ -17,6 +17,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.galiais.agent.engine.RemoteQrParser
 import com.galiais.agent.engine.ParsedRemoteQr
 import com.galiais.agent.engine.RemoteEndpointConfig
 import com.galiais.agent.engine.RemoteEndpointKind
@@ -229,7 +230,11 @@ internal fun QrParsedActionDialog(
         title = parsed.label,
         onDismissRequest = onDismiss,
         confirmButton = {
-            PrimaryPillButton("打开官方远控页", onClick = { onOpenBrowser(parsed.webUrl) })
+            if (RemoteQrParser.officialWebService(parsed.webUrl) == parsed.engine) {
+                PrimaryPillButton("打开官方远控页", onClick = {
+                    if (RemoteQrParser.officialWebService(parsed.webUrl) == parsed.engine) onOpenBrowser(parsed.webUrl)
+                })
+            }
         },
         dismissButton = { SecondaryPillButton("关闭", onClick = onDismiss) },
     ) {

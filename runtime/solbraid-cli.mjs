@@ -24,7 +24,7 @@ const USAGE = `Solbraid 原生宿主控制 CLI（零常驻进程 · 替代内置
       --agent <antigravity|codex|claude|...>  筛选/指定引擎
       --tail <N> | --offset <N> --limit <N>   消息窗口（默认 tail 24）
       --max-chars <N> --query <关键词> --include-tools --include-thoughts --raw
-  solbraid self-build <status|build|apply|build-and-apply|rollback> [--variant debug|release] [--apk <path>] [--skip-tests]
+  solbraid self-build <status|build|apply|build-and-apply|rollback|cleanup> [--variant debug|release] [--apk <path>] [--skip-tests]
   solbraid plugin <list|read|scaffold|validate|apply|reload|test|logs|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
   solbraid mobile <status|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|files|host> [--json '{...}']
   solbraid pc <hosts|screenshot|ui-tree|window|mouse|keyboard|shell|process|system|files|clipboard|browser|wake> [--json '{...}']
@@ -349,6 +349,7 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
       status: "status",
       build: "build",
       apply: "apply",
+      cleanup: "cleanup",
       "build-and-apply": "build_and_apply",
       build_and_apply: "build_and_apply",
     };

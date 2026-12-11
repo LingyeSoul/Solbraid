@@ -10,7 +10,7 @@ const val WORKSPACE_UI_MODE_PILLS = "pills"
 const val WORKSPACE_UI_MODE_SWITCHER = "switcher"
 
 private val SAFE_PROFILE_ID_RE = Regex("^[a-z0-9][a-z0-9_-]{1,31}$")
-private val BASE_AGENT_IDS = setOf("codex", "claude", "antigravity")
+private val BASE_AGENT_IDS = setOf("codex", "claude", "antigravity", "pi")
 
 /** 克隆分身创建时按维度勾选的拷贝策略（默认全独立深拷贝，绝不反向污染基准三 Agent）。 */
 @Immutable
@@ -90,6 +90,7 @@ data class AgentProfile(
     fun guestCodexHome(): String = "${guestProfileRoot()}/codex"
     fun guestClaudeConfigDir(): String = "${guestProfileRoot()}/claude"
     fun guestGeminiDir(): String = "${guestProfileRoot()}/gemini"
+    fun guestPiAgentDir(): String = "${guestProfileRoot()}/pi"
     fun guestXdgConfigHome(): String = "${guestProfileRoot()}/xdg-config"
     fun guestVirtualHome(): String = "${guestProfileRoot()}/home"
 
@@ -151,6 +152,7 @@ data class AgentProfile(
             val prefix = when (baseEngineId.lowercase()) {
                 "codex" -> "cx"
                 "claude" -> "cc"
+                "pi" -> "pi"
                 else -> "ag"
             }
             val rand = UUID.randomUUID().toString().replace("-", "").take(8)
@@ -167,6 +169,7 @@ data class AgentProfile(
             "codex" -> "Codex"
             "claude" -> "Claude Code"
             "antigravity" -> "Antigravity"
+            "pi" -> "Pi"
             else -> baseId
         }
 

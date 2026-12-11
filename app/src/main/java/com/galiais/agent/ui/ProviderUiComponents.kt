@@ -7,7 +7,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -28,6 +27,8 @@ import com.galiais.agent.engine.ProviderAuthMode
 import com.galiais.agent.engine.ProviderProtocol
 import com.galiais.agent.engine.cleanStr
 import com.galiais.agent.engine.parseAntigravityUsageWindows
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolLinearProgress
 import kotlinx.coroutines.launch
 
 /** 精简展示服务商地址：保留本地/明文 http:// 警示，省略常规 https:// 与尾斜杠，提高卡片扫描效率。 */
@@ -472,6 +473,12 @@ internal fun AgentMultiAccountPoolCard(
         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val liveTierLabel = accountTierLabel(
+                        liveObj?.cleanStr("tier")
+                            ?: activeSlot?.cleanStr("tier")
+                            ?: activeSlot?.optJSONObject("quota")?.cleanStr("tier")
+                            ?: quotaJson?.cleanStr("tier"),
+                    )
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             "多账号池与额度",
@@ -479,6 +486,14 @@ internal fun AgentMultiAccountPoolCard(
                             color = G.ink,
                             fontWeight = FontWeight.SemiBold,
                         )
+                        if (liveTierLabel.isNotEmpty()) {
+                            val (tierFg, tierBg) = when (accountTierTone(liveTierLabel)) {
+                                AccountTierTone.PREMIUM -> G.warning to G.warningTint
+                                AccountTierTone.PAID -> accent to tint
+                                AccountTierTone.STANDARD -> G.inkMuted to G.surfaceSubtle
+                            }
+                            TagPill(liveTierLabel, fg = tierFg, bg = tierBg)
+                        }
                         if (accountList.isNotEmpty()) {
                             TagPill("${accountList.size} 个", fg = G.inkMuted, bg = G.surfaceSubtle)
                         }
@@ -492,6 +507,7 @@ internal fun AgentMultiAccountPoolCard(
                             liveExists -> append("当前凭据已生效")
                             else -> append("未检测到在用凭据")
                         }
+                        if (liveExists && liveTierLabel.isNotEmpty()) append(" · $liveTierLabel")
                         if (liveExists && modeLabel.isNotBlank()) append(" · $modeLabel")
                         if (hash != null) append(" · $hash")
                     }
@@ -594,7 +610,8 @@ internal fun AgentMultiAccountPoolCard(
                         val key = acc.cleanStr("key") ?: return@forEach
                         val email = acc.cleanStr("email")
                         val alias = acc.cleanStr("alias") ?: email ?: key
-                        val tier = acc.cleanStr("tier")
+                        val slotQuota = acc.optJSONObject("quota")
+                        val tierLabel = accountTierLabel(acc.cleanStr("tier") ?: slotQuota?.cleanStr("tier"))
                         val note = acc.cleanStr("note")
                         val authLabel = accountAuthModeLabel(acc.cleanStr("authMode"))
                         val isActive = acc.optBoolean("isActive")
@@ -604,7 +621,6 @@ internal fun AgentMultiAccountPoolCard(
                         val tokenExpiringSoon = acc.optBoolean("tokenExpiringSoon")
                         val hasBundle = acc.optBoolean("hasSavedBundle", true)
                         val priority = acc.optInt("priority", 0)
-                        val slotQuota = acc.optJSONObject("quota")
                         val slot5h = if (slotQuota != null && slotQuota.has("fiveHourUsedPercent") && !slotQuota.isNull("fiveHourUsedPercent")) {
                             slotQuota.optInt("fiveHourUsedPercent", -1)
                         } else -1
@@ -631,8 +647,15 @@ internal fun AgentMultiAccountPoolCard(
                                         FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                             Text(alias, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = if (disabled) G.inkSubtle else G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             if (isActive) TagPill("当前使用", fg = accent, bg = G.surface)
+                                            if (tierLabel.isNotEmpty()) {
+                                                val (tierFg, tierBg) = when (accountTierTone(tierLabel)) {
+                                                    AccountTierTone.PREMIUM -> G.warning to G.warningTint
+                                                    AccountTierTone.PAID -> accent to tint
+                                                    AccountTierTone.STANDARD -> G.inkMuted to G.surface
+                                                }
+                                                TagPill(tierLabel, fg = tierFg, bg = tierBg)
+                                            }
                                             if (priority > 0) TagPill("优先", fg = accent, bg = tint)
-                                            if (tier != null) TagPill(tier, fg = G.inkMuted, bg = G.surface)
                                             if (authLabel.isNotBlank()) TagPill(authLabel, fg = G.inkMuted, bg = G.surface)
                                             if (disabled) TagPill("已停用", fg = G.inkMuted, bg = G.surface)
                                             if (needsReauth || !hasBundle) TagPill("需重登", fg = G.danger, bg = G.dangerTint)
@@ -664,7 +687,7 @@ internal fun AgentMultiAccountPoolCard(
                                         }) else null)
                                     }
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SolActionStrip(spacing = 6.dp) {
                                     CompactActionButton(text = "编辑", ghost = true, enabled = !busy, onClick = { editingAccount = acc })
                                     CompactActionButton(
                                         text = if (disabled) "启用" else "停用",
@@ -730,10 +753,16 @@ internal fun AgentMultiAccountPoolCard(
                 Hairline()
                 val quotaWindows = parseAntigravityUsageWindows(q)
                 val qEmail = q.cleanStr("email")
+                val qTier = accountTierLabel(q.cleanStr("tier") ?: activeSlot?.cleanStr("tier"))
                 if (quotaWindows.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (qEmail != null) {
-                            Text("当前账号云端额度 · $qEmail", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
+                        if (qEmail != null || qTier.isNotEmpty()) {
+                            val headerText = buildString {
+                                append("当前账号云端额度")
+                                if (qEmail != null) append(" · $qEmail")
+                                if (qTier.isNotEmpty()) append(" · $qTier")
+                            }
+                            Text(headerText, style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
                         }
                         quotaWindows.forEach { rl ->
                             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -746,11 +775,13 @@ internal fun AgentMultiAccountPoolCard(
                                         color = if (rl.usedPercent >= 85) G.danger else G.inkMuted,
                                     )
                                 }
-                                LinearProgressIndicator(
-                                    progress = { rl.progressFraction() },
-                                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                                SolLinearProgress(
+                                    progress = rl.progressFraction(),
+                                    modifier = Modifier.fillMaxWidth(),
                                     color = if (rl.usedPercent >= 85) G.danger else if (rl.usedPercent >= 65) G.warning else accent,
                                     trackColor = G.surfaceSubtle,
+                                    height = 5.dp,
+                                    shape = CircleShape,
                                 )
                             }
                         }

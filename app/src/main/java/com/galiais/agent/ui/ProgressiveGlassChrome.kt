@@ -171,17 +171,19 @@ internal fun ProgressiveGlassEdgeOverlay(
     captureLayer: GraphicsLayer,
     fromTop: Boolean,
     enabled: Boolean,
+    visible: Boolean = true,
     tintColor: Color = G.canvas,
     maxBlurRadius: Dp = 14.dp,
     tintStrength: Float = if (G.dark) 0.78f else 0.84f,
     grainStrength: Float = if (G.dark) 0.022f else 0.014f,
     modifier: Modifier = Modifier,
 ) {
+    if (!visible) return
     val fallbackBrush = remember(fromTop, tintColor) {
         val stops = if (fromTop) {
             arrayOf(
-                0.0f to tintColor.copy(alpha = 0.92f),
-                0.45f to tintColor.copy(alpha = 0.56f),
+                0.0f to tintColor.copy(alpha = 0.56f),
+                0.55f to tintColor.copy(alpha = 0.22f),
                 1.0f to Color.Transparent,
             )
         } else {

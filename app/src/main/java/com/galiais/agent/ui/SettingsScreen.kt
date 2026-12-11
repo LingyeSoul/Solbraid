@@ -32,6 +32,7 @@ import com.galiais.agent.BuildConfig
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
+import com.galiais.agent.ui.ds.solVerticalScrollFade
 
 internal data class SettingsSearchEntry(
     val route: String,
@@ -336,10 +337,12 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
         }
         HeaderProgressSlot(runtime.busy)
 
+        val activeScrollState = if (showingSearchResults) searchScrollState else settingsScrollState
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(if (showingSearchResults) searchScrollState else settingsScrollState)
+                .solVerticalScrollFade(activeScrollState)
+                .verticalScroll(activeScrollState)
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
         ) {

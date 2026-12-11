@@ -519,6 +519,19 @@ export function deleteSshKey({name}) {
 
 // ── Part 2B: SSH 主机簿与 ~/.ssh/config 无损投影 ──────────────────────────────
 
+const nativeKnownHosts = path.join(SSH_STATE_ROOT, "native_known_hosts");
+
+function pinAlias(host) {
+  return "native-" + createHash("sha256").update(JSON.stringify([host.host.toLowerCase(), host.port])).digest("hex");
+}
+
+function nativeTrustOptions(host) {
+  if (!host.nativeKeys?.length) return ["StrictHostKeyChecking=accept-new"];
+  return ["StrictHostKeyChecking=yes", "UserKnownHostsFile=" + nativeKnownHosts, "GlobalKnownHostsFile=/dev/null",
+    "HostKeyAlias=" + pinAlias(host), "UpdateHostKeys=no", "VerifyHostKeyDNS=no", "KnownHostsCommand=none",
+    "ControlPath=none"];
+}
+
 function sanitizeHostSpec(raw) {
   const alias = String(raw?.alias || "").trim();
   const host = String(raw?.host || "").trim();
@@ -532,10 +545,16 @@ function sanitizeHostSpec(raw) {
   const proxyJump = String(raw?.proxyJump || "").trim();
   if (keyName && !VALID_KEY_NAME.test(keyName)) throw new Error(`无效密钥名称：${keyName}`);
   if (proxyJump && /[\s\r\n"'`$;&|]/.test(proxyJump)) throw new Error(`无效跳板机配置：${proxyJump}`);
+  const nativeKeys = raw.nativeKeys === undefined ? [] : raw.nativeKeys;
+  if (!Array.isArray(nativeKeys) || nativeKeys.some(k => typeof k !== "string" ||
+      !/^[A-Za-z0-9@._+-]+ [A-Za-z0-9+/]+={0,2}$/.test(k) || /[\r\n]/.test(k))) {
+    throw new Error("无效的原生 SSH 主机公钥");
+  }
   const rawKeepAlive = raw?.keepAliveSec === undefined || raw?.keepAliveSec === null || raw?.keepAliveSec === "" ? 30 : Number(raw.keepAliveSec);
   const keepAliveSec = Number.isFinite(rawKeepAlive) ? Math.max(0, Math.min(300, Math.floor(rawKeepAlive))) : 30;
   return {
     id: String(raw?.id || alias),
+    nativeKeys,
     alias,
     name: String(raw?.name || alias),
     host,
@@ -553,7 +572,7 @@ function sanitizeHostSpec(raw) {
 }
 
 export function syncSshHosts(params = {}) {
-  return serializeMutation("ssh", () => syncSshHostsNow(params));
+  return serializeMutation("trust", () => serializeMutation("ssh", () => syncSshHostsNow(params)));
 }
 
 async function syncSshHostsNow({hosts = [], passwords = {}, keyPassphrases = {}}) {
@@ -568,13 +587,36 @@ async function syncSshHostsNow({hosts = [], passwords = {}, keyPassphrases = {}}
     ids.add(host.id);
   }
 
+  const pinnedLines = new Set();
+  for (const host of normalized) {
+    for (const key of host.nativeKeys) pinnedLines.add(pinAlias(host) + " " + key);
+  }
+  const pinText = [...pinnedLines].sort().join("\n") + (pinnedLines.size ? "\n" : "");
+  const previousPins = await fs.readFile(nativeKnownHosts, "utf8").catch(err => {
+    if (err.code === "ENOENT") return "";
+    throw err;
+  });
+  if (previousPins !== pinText) {
+    const changed = new Set(previousPins.trim().split("\n").filter(line => line && !pinnedLines.has(line))
+      .map(line => line.split(" ")[0]));
+    const oldLines = new Set(previousPins.trim().split("\n"));
+    for (const line of pinnedLines) if (!oldLines.has(line)) changed.add(line.split(" ")[0]);
+    const previousHosts = await readJsonSafe(SSH_HOSTS_FILE, []);
+    for (const entry of activeTunnels.values()) {
+      const host = previousHosts.find(h => h.id === entry.spec.hostId);
+      if (host && collectScopedSshChain(host, previousHosts).some(h => changed.has(pinAlias(h)))) {
+        await stopTunnelProcess(entry);
+      }
+    }
+  }
+  await atomicWrite(nativeKnownHosts, pinText, 0o600);
   const blocks = normalized.map(h => {
     const lines = [
       `Host ${h.alias}`,
       `  HostName ${h.host}`,
       `  Port ${h.port}`,
       `  User ${h.user}`,
-      `  StrictHostKeyChecking accept-new`,
+      ...nativeTrustOptions(h).map(option => '  ' + option.replace('=', ' ')),
     ];
     if (h.authType === "key" && h.keyName) {
       lines.push(`  IdentityFile ~/.ssh/${h.keyName}`);
@@ -613,7 +655,7 @@ async function syncSshHostsNow({hosts = [], passwords = {}, keyPassphrases = {}}
     }
   }
   await atomicWrite(SSH_HOSTS_FILE, JSON.stringify(normalized, null, 2), 0o600);
-  return {ok: true, count: normalized.length};
+  return {ok: true, count: normalized.length, nativeHostKeyChecking: true};
 }
 
 const memoryPasswords = new Map();
@@ -715,7 +757,7 @@ function commonSshArgs(host, {batch = false} = {}) {
   const args = [
     "-F", SSH_CONFIG_FILE,
     "-o", "ConnectTimeout=12",
-    "-o", "StrictHostKeyChecking=accept-new",
+    ...nativeTrustOptions(host).flatMap(option => ["-o", option]),
     "-o", `HostName=${host.host}`,
     "-o", `Port=${host.port}`,
     "-o", `User=${host.user}`,
@@ -835,7 +877,7 @@ export function listSshTunnels() {
 
 export function startSshTunnel(params) {
   const id = String(params.id || randomUUID().slice(0, 10));
-  return serializeMutation("tunnel:" + id, () => startSshTunnelNow({...params, id}));
+  return serializeMutation("tunnel:" + id, () => serializeMutation("trust", () => startSshTunnelNow({...params, id})));
 }
 
 async function waitForTunnelClose(entry, timeoutMs) {
@@ -857,11 +899,14 @@ async function stopTunnelProcess(entry) {
   }
 }
 
-async function startSshTunnelNow({id, hostId, alias, mode = "local", localPort, remoteHost = "127.0.0.1", remotePort = 0, password = "", keyPassphrase = "", env: baseEnvObj = process.env}) {
-  const existing = activeTunnels.get(id);
-  if (existing?.status === "running") return {tunnel: serializeTunnel(existing)};
-  if (existing) await stopTunnelProcess(existing);
+async function startSshTunnelNow({id, hostId, alias, nativeKeys, mode = "local", localPort, remoteHost = "127.0.0.1", remotePort = 0, password = "", keyPassphrase = "", env: baseEnvObj = process.env}) {
   const {host, password: resolvedPassword} = await resolveHostAndSecret({hostId, alias, password, keyPassphrase});
+  if (nativeKeys !== undefined && JSON.stringify(nativeKeys) !== JSON.stringify(host.nativeKeys)) {
+    throw new Error("原生主机公钥已变化，请重新同步");
+  }
+  const existing = activeTunnels.get(id);
+  if (existing?.status === "running" && existing.spec.hostId === host.id) return {tunnel: serializeTunnel(existing)};
+  if (existing) await stopTunnelProcess(existing);
   const lp = Number(localPort), rp = Number(remotePort);
   if (!["local", "remote", "dynamic"].includes(mode)) throw new Error("无效隧道模式");
   if (!Number.isInteger(lp) || lp < (mode === "remote" ? 1 : 1024) || lp > 65535) throw new Error("本地端口超出有效范围");

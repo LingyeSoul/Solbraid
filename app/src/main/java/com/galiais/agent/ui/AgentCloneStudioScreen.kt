@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,6 +41,7 @@ import com.galiais.agent.engine.AgentProfile
 import com.galiais.agent.engine.BuiltInAgents
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.ui.ds.solLazyListEdgeFade
 import kotlinx.coroutines.launch
 
 @Composable
@@ -73,8 +75,10 @@ fun AgentCloneStudioScreen(
             }
         },
     ) {
+        val listState = rememberLazyListState()
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            modifier = Modifier.fillMaxSize().solLazyListEdgeFade(listState),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
         ) {

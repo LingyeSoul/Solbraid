@@ -290,7 +290,13 @@ class SelfBuildClosedLoopTest {
         val watchdogScript = File(repoRoot, "runtime/self-update-watchdog.sh").readText(Charsets.UTF_8)
         assertTrue("watchdog must clean staged cache APK copies", watchdogScript.contains("cleanup_staged_src"))
         assertTrue("watchdog must perform post-first-frame liveness check", watchdogScript.contains("post_pid="))
-        assertTrue("watchdog must recover stale update.lock", watchdogScript.contains("lock_mtime="))
+        assertTrue(
+            "watchdog must recover stale update.lock with kernel flock and boot_id/owner verification",
+            watchdogScript.contains("acquire_update_lock") &&
+                watchdogScript.contains("flock -nx") &&
+                watchdogScript.contains("owner_is_live") &&
+                watchdogScript.contains("boot_id"),
+        )
 
         val gradleKts = File(repoRoot, "app/build.gradle.kts").readText(Charsets.UTF_8)
         assertTrue(

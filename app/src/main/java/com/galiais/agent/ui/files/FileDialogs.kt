@@ -37,7 +37,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -73,6 +72,7 @@ import com.galiais.agent.engine.fs.batchRename
 import com.galiais.agent.engine.fs.formatFileSize
 import com.galiais.agent.engine.fs.saveFileToDownloads
 import com.galiais.agent.ui.CrispCard
+import com.galiais.agent.ui.ds.SolLinearProgress
 import com.galiais.agent.ui.D
 import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisAlertDialog
@@ -562,7 +562,7 @@ fun DiskUsageAnalyzerSheet(
         ) {
             Text("磁盘空间分析 · ${path.substringAfterLast('/').ifEmpty { "/" }}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
             Text("总占用约 ${formatFileSize(items.sumOf { it.bytes })}（按大小降序，点击目录直接进入）", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (loading) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
             error?.let { Text(it, color = G.danger, style = MaterialTheme.typography.bodySmall) }
             items.take(40).forEach { entry ->
                 val ratio = (entry.bytes.toFloat() / total.toFloat()).coerceIn(0.01f, 1f)
@@ -583,7 +583,7 @@ fun DiskUsageAnalyzerSheet(
                             Text(entry.name, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = G.ink, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text("${formatFileSize(entry.bytes)} (${(ratio * 100).toInt()}%)", fontFamily = Mono, fontSize = 11.sp, color = G.accent)
                         }
-                        LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth().height(5.dp), color = G.accent, trackColor = G.border)
+                        SolLinearProgress(progress = ratio, modifier = Modifier.fillMaxWidth(), color = G.accent, trackColor = G.border, height = 5.dp)
                     }
                 }
             }
@@ -687,7 +687,7 @@ fun TwoFileDiffSheet(app: GaliaisApplication, first: FileRef, second: FileRef, o
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("文件差异对比", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
             Text("- ${first.name}   /   + ${second.name}", fontFamily = Mono, fontSize = 12.sp, color = G.inkMuted)
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (loading) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
             error?.let { Text(it, color = G.danger, style = MaterialTheme.typography.bodySmall) }
             Surface(Modifier.fillMaxWidth().heightIn(max = 440.dp), shape = D.codeShape, color = G.codeBg, border = BorderStroke(D.borderWidth, G.codeBorder)) {
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 440.dp), contentPadding = PaddingValues(10.dp)) {

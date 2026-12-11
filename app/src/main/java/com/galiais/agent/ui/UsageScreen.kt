@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -26,11 +27,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -40,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,6 +59,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.ui.ds.SolLinearProgress
+import com.galiais.agent.ui.ds.solLazyListEdgeFade
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationSummary
 import com.galiais.agent.engine.TokenUsage
@@ -488,11 +492,20 @@ fun UsageScreen(
     val accountVersion by app.conversations.hub.accountSwitchVersion.collectAsState()
     var tick by remember { mutableIntStateOf(0) }
     var manualRefresh by remember { mutableIntStateOf(0) }
-    val query = listOf(mainTab, period, filterAgent, filterProviderId, filterModel, filterDay,
-        filterSessionId, filterSource, failedOnly, debouncedSearch, runtime.ready)
-    val initialCached = remember(query) { UsageScreenCache.get(query) }
-    var result by remember { mutableStateOf(initialCached) }
-    var error by remember(query) { mutableStateOf<String?>(null) }
+    fun queryFor(tab: String): List<Any?> = listOf(
+        tab, period, filterAgent, filterProviderId, filterModel, filterDay,
+        filterSessionId, filterSource, failedOnly, debouncedSearch, runtime.ready,
+    )
+    val query = queryFor(mainTab)
+    val tabResults = remember {
+        mutableStateMapOf<String, UsageViewData>().apply {
+            listOf("overview", "requests", "sessions", "context").forEach { tab ->
+                UsageScreenCache.get(queryFor(tab))?.let { put(tab, it) }
+            }
+        }
+    }
+    val tabErrors = remember { mutableStateMapOf<String, String?>() }
+    val initialCached = UsageScreenCache.get(query) ?: tabResults[mainTab]
     var loading by remember { mutableStateOf(runtime.ready && initialCached == null) }
     var codexLimits by remember { mutableStateOf(if (UsageScreenCache.lastAccountVersion == accountVersion) UsageScreenCache.codexLimits else emptyList()) }
     var claudeLimits by remember { mutableStateOf(if (UsageScreenCache.lastAccountVersion == accountVersion) UsageScreenCache.claudeLimits else emptyList()) }
@@ -527,33 +540,32 @@ fun UsageScreen(
         filterDay != null || filterSessionId != null || filterSource != null || failedOnly || debouncedSearch.isNotEmpty()
 
     var lastManualRefreshHandled by remember { mutableIntStateOf(0) }
-    var lastLoadedQuery by remember { mutableStateOf<List<Any?>?>(null) }
 
     LaunchedEffect(query, tick, manualRefresh) {
         if (!runtime.ready) return@LaunchedEffect
+        val targetTab = mainTab
         val isManual = manualRefresh != lastManualRefreshHandled
         lastManualRefreshHandled = manualRefresh
-        val queryChanged = lastLoadedQuery != query
-        lastLoadedQuery = query
-        if (queryChanged) {
-            UsageScreenCache.get(query)?.let { result = it }
+        val cached = UsageScreenCache.get(query)
+        if (cached != null) {
+            tabResults[targetTab] = cached
         }
-        val showSpinner = result == null || isManual
+        val showSpinner = (cached == null && tabResults[targetTab] == null) || isManual
         if (showSpinner) loading = true
-        error = null
+        tabErrors.remove(targetTab)
         try {
             val response = app.conversations.hub.queryUsageSummary(
-                view = mainTab, period = period, agent = filterAgent, providerId = filterProviderId,
+                view = targetTab, period = period, agent = filterAgent, providerId = filterProviderId,
                 model = filterModel, day = filterDay, sessionId = filterSessionId,
                 source = filterSource, failedOnly = failedOnly, search = debouncedSearch.ifBlank { null },
             )
             val parsed = withContext(Dispatchers.Default) { UsageViewData(response) }
             UsageScreenCache.put(query, parsed)
-            result = parsed
+            tabResults[targetTab] = parsed
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (failure: Exception) {
-            error = failure.localizedMessage ?: "读取用量失败"
+            tabErrors[targetTab] = failure.localizedMessage ?: "读取用量失败"
         } finally {
             loading = false
         }
@@ -621,16 +633,17 @@ fun UsageScreen(
             }
         }
     }
-    val data = result ?: emptyUsage
-    val liveSessions = if (mainTab == "sessions" || mainTab == "context") {
-        remember(app) {
-            app.conversations.conversations.map { states ->
-                states.mapValues { (_, state) ->
-                    LiveUsageSession(state.summary, state.model, state.running, state.tokenUsage)
-                }
-            }.distinctUntilChanged().flowOn(Dispatchers.Default)
-        }.collectAsState(initial = emptyMap()).value
-    } else emptyMap()
+    val activeData = UsageScreenCache.get(query)
+        ?: tabResults[mainTab]
+        ?: tabResults["overview"]
+        ?: emptyUsage
+    val liveSessions by remember(app) {
+        app.conversations.conversations.map { states ->
+            states.mapValues { (_, state) ->
+                LiveUsageSession(state.summary, state.model, state.running, state.tokenUsage)
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    }.collectAsState(initial = emptyMap())
 
     fun clearFilters() {
         filterAgent = null; filterProviderId = null; filterProviderLabel = null
@@ -649,7 +662,7 @@ fun UsageScreen(
                 IconButton(enabled = !loading, onClick = { manualRefresh++ }) {
                     Icon(GaliaisIcons.Refresh, contentDescription = "刷新用量", tint = if (!loading) G.inkMuted else G.inkSubtle, modifier = Modifier.size(20.dp))
                 }
-                if (data.totals.requests > 0) {
+                if (activeData.totals.requests > 0) {
                     Box {
                         IconButton(onClick = { topMenuOpen = true }) {
                             Icon(GaliaisIcons.MoreHoriz, contentDescription = "更多用量操作", tint = G.inkMuted, modifier = Modifier.size(20.dp))
@@ -715,26 +728,30 @@ fun UsageScreen(
         )
 
         val spacing = D.space(10.dp)
-        androidx.compose.runtime.key(mainTab) {
-            LazyColumn(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(spacing),
-                contentPadding = PaddingValues(bottom = 24.dp),
+        AnimatedExpandable(expanded = mainTab != "context") {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(D.space(8.dp)),
             ) {
-                if (mainTab != "context") {
-                    item(key = "period") { LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        items(listOf("today" to "今天", "24h" to "24h", "7d" to "7天", "30d" to "30天", "all" to "全部"), key = { it.first }, contentType = { "period-chip" }) { (key, label) ->
-                            SelectableChip(text = label, selected = period == key, onClick = { period = key; filterDay = null })
-                        }
-                    } }
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    items(
+                        listOf("today" to "今天", "24h" to "24h", "7d" to "7天", "30d" to "30天", "all" to "全部"),
+                        key = { it.first },
+                        contentType = { "period-chip" },
+                    ) { (key, label) ->
+                        SelectableChip(text = label, selected = period == key, onClick = { period = key; filterDay = null })
+                    }
                 }
 
-                if (hasAnyFilter && mainTab != "context") {
-                    item(key = "filters") { FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                AnimatedExpandable(expanded = hasAnyFilter) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         filterDay?.let { d -> CompactActionButton(text = "日期 $d ✕", tonal = true, onClick = { filterDay = null }) }
                         filterAgent?.let { a -> CompactActionButton(text = "Agent: ${displayAgentName(a)} ✕", tonal = true, onClick = { filterAgent = null }) }
                         filterProviderId?.let { CompactActionButton(text = "服务商: ${filterProviderLabel ?: it} ✕", tonal = true, onClick = { filterProviderId = null; filterProviderLabel = null }) }
@@ -743,11 +760,11 @@ fun UsageScreen(
                         filterSource?.let { s -> CompactActionButton(text = "来源: ${if (s == "direct") "官方直连" else "本地网关"} ✕", tonal = true, onClick = { filterSource = null }) }
                         if (failedOnly) CompactActionButton(text = "仅看异常 ✕", danger = true, onClick = { failedOnly = false })
                         CompactActionButton(text = "清除全部筛选", onClick = ::clearFilters)
-                    } }
+                    }
                 }
 
-                if (!runtime.ready && mainTab != "context") {
-                    item { CrispCard {
+                if (!runtime.ready) {
+                    CrispCard {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
                                 "启动运行环境后可查看用量记录。",
@@ -759,26 +776,44 @@ fun UsageScreen(
                                 TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
                             }
                         }
-                    } }
+                    }
                 }
-                error?.let { reason ->
-                    item(key = "usage-error") {
+            }
+        }
+
+        KeepAliveTabHost(
+            activeTab = mainTab,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) { tab ->
+            val listState = rememberLazyListState()
+            val tabQuery = queryFor(tab)
+            val tabResult = UsageScreenCache.get(tabQuery) ?: tabResults[tab]
+            val tabData = tabResult ?: emptyUsage
+            val tabError = tabErrors[tab]
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().solLazyListEdgeFade(listState),
+                verticalArrangement = Arrangement.spacedBy(spacing),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
+                tabError?.let { reason ->
+                    item(key = "usage-error-$tab") {
                         CrispCard {
                             Text("用量读取失败 · $reason", style = MaterialTheme.typography.bodySmall, color = G.danger)
                             CompactActionButton("重试", onClick = { tick++ })
                         }
                     }
                 }
-                if ((runtime.ready || mainTab == "context") &&
-                    (result != null || mainTab == "requests" || mainTab == "context")) {
-                    when (mainTab) {
+                if ((runtime.ready || tab == "context") &&
+                    (tabResult != null || tab == "requests" || tab == "sessions" || tab == "context")) {
+                    when (tab) {
                         "overview" -> usageOverview(
-                            totals = data.totals,
+                            totals = tabData.totals,
                             codexLimits = codexLimits,
                             claudeLimits = claudeLimits,
                             agentQuotas = agentQuotasJson,
-                            heatmap = data.heatmap,
-                            daily = data.daily,
+                            heatmap = tabData.heatmap,
+                            daily = tabData.daily,
                             filterDay = filterDay,
                             chartMetric = chartMetric,
                             onChartMetricChange = { chartMetric = it },
@@ -788,9 +823,9 @@ fun UsageScreen(
                             },
                             breakdownTab = breakdownTab,
                             onBreakdownTabChange = { breakdownTab = it },
-                            byProvider = data.byProvider,
-                            byAgent = data.byAgent,
-                            byModel = data.byModel,
+                            byProvider = tabData.byProvider,
+                            byAgent = tabData.byAgent,
+                            byModel = tabData.byModel,
                             onDrillProvider = { row ->
                                 filterProviderId = row.id; filterProviderLabel = row.name; mainTab = "requests"
                             },
@@ -802,41 +837,42 @@ fun UsageScreen(
                             },
                         )
                         "requests" -> usageRequests(
-                            rows = data.recent,
-                            totalMatched = data.totalMatched,
+                            rows = tabData.recent,
+                            totalMatched = tabData.totalMatched,
                             search = searchInput,
                             onSearchChange = { searchInput = it },
                             failedOnly = failedOnly,
                             onToggleFailed = { failedOnly = !failedOnly },
                             selectedSource = filterSource,
                             onSelectSource = { src -> filterSource = if (filterSource == src) null else src },
-                            facetAgents = data.facetAgents,
+                            facetAgents = tabData.facetAgents,
                             selectedAgent = filterAgent,
                             onSelectAgent = { filterAgent = if (filterAgent == it) null else it },
-                            facetProviders = data.facetProviders,
+                            facetProviders = tabData.facetProviders,
                             selectedProviderId = filterProviderId,
                             onSelectProvider = { id, label ->
                                 if (filterProviderId == id) { filterProviderId = null; filterProviderLabel = null }
                                 else { filterProviderId = id; filterProviderLabel = label }
                             },
-                            facetModels = data.facetModels,
+                            facetModels = tabData.facetModels,
                             selectedModel = filterModel,
                             onSelectModel = { filterModel = if (filterModel == it) null else it },
                             onInspect = { inspectRow = it },
-                            showEmpty = result != null,
+                            showEmpty = tabResult != null,
                         )
                         "sessions" -> usageSessions(
-                            sessions = data.bySession,
+                            sessions = tabData.bySession,
                             liveById = liveSessions.values.associateBy { it.summary.key.id },
                             onDrillSession = { sid, label ->
                                 filterSessionId = sid; filterSessionLabel = label; mainTab = "requests"
                             },
                             onOpenConversation = onOpenConversation,
+                            showEmpty = tabResult != null,
                         )
                         else -> usageContext(
                             conversations = liveSessions,
-                            ledgerSessions = data.bySession,
-                            totals = data.totals,
+                            ledgerSessions = tabData.bySession,
+                            totals = tabData.totals,
                             runtimeReady = runtime.ready,
                             onCompact = { key -> app.conversations.compact(key) },
                             onOpenConversation = onOpenConversation,
@@ -880,7 +916,7 @@ fun UsageScreen(
                                         failedOnly = failedOnly,
                                         search = debouncedSearch.ifBlank { null },
                                     )
-                                }.onSuccess { res -> UsageScreenCache.clearSummaries(); clearFilters(); tick++; app.conversations.notify("已清除 ${res.optInt("removed")} 条筛选记录") }
+                                }.onSuccess { res -> UsageScreenCache.clearSummaries(); tabResults.clear(); tabErrors.clear(); clearFilters(); tick++; app.conversations.notify("已清除 ${res.optInt("removed")} 条筛选记录") }
                                     .onFailure { app.conversations.notify("清除失败：${it.message}") }
                             }
                         })
@@ -889,7 +925,7 @@ fun UsageScreen(
                         confirmClear = false
                         scope.launch {
                             runCatching { app.conversations.hub.clearUsageLedger() }
-                                .onSuccess { UsageScreenCache.clearSummaries(); clearFilters(); tick++; app.conversations.notify("已清空全部本地用量账本") }
+                                .onSuccess { UsageScreenCache.clearSummaries(); tabResults.clear(); tabErrors.clear(); clearFilters(); tick++; app.conversations.notify("已清空全部本地用量账本") }
                                 .onFailure { app.conversations.notify("清空失败：${it.message}") }
                         }
                     })
@@ -1050,8 +1086,9 @@ private fun LazyListScope.usageOverview(
                         val weekTok = q?.optLong("weeklyTokens", 0L) ?: 0L
                         val weekReq = q?.optInt("weeklyRequests", 0) ?: 0
                         val qEmail = q?.let { obj -> if (obj.isNull("email")) null else obj.optString("email").trim().takeIf { it.isNotEmpty() && !it.equals("null", true) && !it.equals("undefined", true) } }
+                        val qTier = accountTierLabel(q?.let { obj -> if (obj.isNull("tier")) null else obj.optString("tier") })
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     if (qEmail != null) "$agLabel · $qEmail" else agLabel,
                                     style = MaterialTheme.typography.titleSmall,
@@ -1061,6 +1098,14 @@ private fun LazyListScope.usageOverview(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
+                                if (qTier.isNotEmpty()) {
+                                    val (tierFg, tierBg) = when (accountTierTone(qTier)) {
+                                        AccountTierTone.PREMIUM -> G.warning to G.warningTint
+                                        AccountTierTone.PAID -> agColor to G.surfaceSubtle
+                                        AccountTierTone.STANDARD -> G.inkMuted to G.surfaceSubtle
+                                    }
+                                    TagPill(qTier, fg = tierFg, bg = tierBg)
+                                }
                                 Text(
                                     "5h: ${fmtCompactTokens(fiveTok)} ($fiveReq 次) | 7d: ${fmtCompactTokens(weekTok)} ($weekReq 次)",
                                     fontFamily = Mono,
@@ -1081,11 +1126,13 @@ private fun LazyListScope.usageOverview(
                                             Text(rl.label, style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
                                             Text(rl.formattedPercent() + (rl.resetsAt?.let { " · 重置 $it" } ?: ""), fontFamily = Mono, fontSize = 11.sp, color = if (rl.usedPercent >= 85) G.danger else G.inkMuted)
                                         }
-                                        LinearProgressIndicator(
-                                            progress = { rl.progressFraction() },
-                                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                                        SolLinearProgress(
+                                            progress = rl.progressFraction(),
+                                            modifier = Modifier.fillMaxWidth(),
                                             color = if (rl.usedPercent >= 85) G.danger else if (rl.usedPercent >= 65) G.warning else agColor,
                                             trackColor = G.surfaceSubtle,
+                                            height = 5.dp,
+                                            shape = CircleShape,
                                         )
                                     }
                                 }
@@ -1101,11 +1148,13 @@ private fun LazyListScope.usageOverview(
                                                 color = if (rl.usedPercent >= 85) G.danger else G.inkMuted,
                                             )
                                         }
-                                        LinearProgressIndicator(
-                                            progress = { rl.progressFraction() },
-                                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                                        SolLinearProgress(
+                                            progress = rl.progressFraction(),
+                                            modifier = Modifier.fillMaxWidth(),
                                             color = if (rl.usedPercent >= 85) G.danger else if (rl.usedPercent >= 65) G.warning else agColor,
                                             trackColor = G.surfaceSubtle,
+                                            height = 5.dp,
+                                            shape = CircleShape,
                                         )
                                     }
                                 }
@@ -1115,11 +1164,13 @@ private fun LazyListScope.usageOverview(
                                     Text(if (fivePct >= 0) "5h 实时配额已用" else "周配额已用", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
                                     Text("$pct% (剩余 ${100 - pct}%)", fontFamily = Mono, fontSize = 11.sp, color = if (pct >= 85) G.danger else G.inkMuted)
                                 }
-                                LinearProgressIndicator(
-                                    progress = { (pct / 100f).coerceIn(0f, 1f) },
-                                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                                SolLinearProgress(
+                                    progress = (pct / 100f).coerceIn(0f, 1f),
+                                    modifier = Modifier.fillMaxWidth(),
                                     color = if (pct >= 85) G.danger else if (pct >= 65) G.warning else agColor,
                                     trackColor = G.surfaceSubtle,
+                                    height = 5.dp,
+                                    shape = CircleShape,
                                 )
                             }
                             val g1Obj = if (agId == "antigravity") q?.optJSONObject("g1Credits") else null
@@ -1267,18 +1318,20 @@ private fun LazyListScope.usageOverview(
             }
         }
     }
-    item {
+    item(key = "overview-breakdown-tabs") {
         SegmentedPillBar(
             options = listOf("provider" to "按服务商", "agent" to "按 Agent", "model" to "按模型"),
             selected = breakdownTab,
             onSelect = onBreakdownTabChange,
         )
     }
-    item {
-        when (breakdownTab) {
-            "agent" -> UsageBreakdownCard("按 Agent 统计", byAgent, onDrillAgent)
-            "model" -> UsageBreakdownCard("按模型统计", byModel, onDrillModel)
-            else -> UsageBreakdownCard("按服务商统计", byProvider, onDrillProvider)
+    item(key = "overview-breakdown-card") {
+        KeepAliveTabHost(activeTab = breakdownTab, modifier = Modifier.fillMaxWidth()) { activeBreakdown ->
+            when (activeBreakdown) {
+                "agent" -> UsageBreakdownCard("按 Agent 统计", byAgent, onDrillAgent)
+                "model" -> UsageBreakdownCard("按模型统计", byModel, onDrillModel)
+                else -> UsageBreakdownCard("按服务商统计", byProvider, onDrillProvider)
+            }
         }
     }
 }
@@ -1469,11 +1522,13 @@ private fun UsageBreakdownCard(title: String, rows: List<UsageGroupRow>, onPick:
                     Text(row.name, style = MaterialTheme.typography.titleSmall, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     Text(fmtUsd(row.costUsd), fontFamily = Mono, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = G.accent)
                 }
-                LinearProgressIndicator(
-                    progress = { (row.totalTokens.toFloat() / maxTok.toFloat()).coerceIn(0.02f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                SolLinearProgress(
+                    progress = (row.totalTokens.toFloat() / maxTok.toFloat()).coerceIn(0.02f, 1f),
+                    modifier = Modifier.fillMaxWidth(),
                     color = G.accent,
                     trackColor = G.surfaceSubtle,
+                    height = 4.dp,
+                    shape = CircleShape,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -1621,9 +1676,10 @@ private fun LazyListScope.usageSessions(
     liveById: Map<String, LiveUsageSession>,
     onDrillSession: (String, String) -> Unit,
     onOpenConversation: ((ConversationKey) -> Unit)?,
+    showEmpty: Boolean = true,
 ) {
     item(key = "sess-sec", contentType = "section") { SectionLabel("会话用量 · ${sessions.size} 个会话") }
-    if (sessions.isEmpty()) {
+    if (sessions.isEmpty() && showEmpty) {
         item(key = "sess-empty", contentType = "empty") {
             EmptyStateView(
                 icon = GaliaisIcons.Comments,
@@ -1804,11 +1860,13 @@ private fun LazyListScope.usageContext(
                     )
                 }
                 if (win != null && ratio != null) {
-                    LinearProgressIndicator(
-                        progress = { ratio },
-                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                    SolLinearProgress(
+                        progress = ratio,
+                        modifier = Modifier.fillMaxWidth(),
                         color = barColor,
                         trackColor = G.surfaceSubtle,
+                        height = 5.dp,
+                        shape = CircleShape,
                     )
                 }
                 Text(

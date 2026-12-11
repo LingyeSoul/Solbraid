@@ -413,4 +413,29 @@ class DynamicIslandTest {
         val approvalPalette = DynamicIslandDesign.paletteFor(IslandPhase.APPROVAL)
         assertEquals(0xFF090B10.toInt(), approvalPalette.primaryBtnText)
     }
+
+    @Test
+    fun midTurnBackgroundTaskErrorsDoNotMarkSucceededTurnAsFailedInCompletionSummary() {
+        val k = ConversationKey(EngineKind.CLAUDE, "c-bg-ok")
+        val okConv = ConversationState(
+            summary = ConversationSummary(k, "构建项目", "", "/home/agent/workspace", 1000L),
+            items = listOf(
+                TimelineItem.UserMessage("u1", "完成构建"),
+                TimelineItem.Notice("task-1", "后台任务已失败（1074s）：Background command \"Run debug assemble\" failed with exit code 144", error = true),
+                TimelineItem.AgentMessage("a1", "已完成全部单测与 Debug APK 打包。", streaming = false),
+            ),
+            loaded = true,
+            running = false,
+        )
+        val (okFailed, okSummary) = DynamicIslandStateProjector.buildCompletionSummary(okConv)
+        assertFalse(okFailed)
+        assertTrue(okSummary.contains("已完成全部单测"))
+
+        val errConv = okConv.copy(
+            items = okConv.items + TimelineItem.Notice("result-1", "Claude Code 本轮失败：HTTP 502", error = true),
+        )
+        val (errFailed, errSummary) = DynamicIslandStateProjector.buildCompletionSummary(errConv)
+        assertTrue(errFailed)
+        assertTrue(errSummary.contains("HTTP 502"))
+    }
 }

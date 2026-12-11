@@ -307,11 +307,15 @@ async function testSixSystemWideRefactorings() {
     const expectedSha = crypto.createHash("sha256").update(rawData).digest("hex");
     const targetFile = path.join(tmpDir, "payload.bin");
     const chunkSize = 512 * 1024;
+    const transferId = "native-ctl-chunk-test";
     for (let offset = 0, idx = 0; offset < rawData.length; offset += chunkSize, idx++) {
       const slice = rawData.subarray(offset, Math.min(rawData.length, offset + chunkSize));
       const wr = await handlePcFiles({
         action: "write_chunk",
         path: targetFile,
+        transferId,
+        totalSize: rawData.length,
+        sha256: expectedSha,
         offset,
         truncate: idx === 0,
         eof: offset + slice.length >= rawData.length,

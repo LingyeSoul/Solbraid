@@ -203,7 +203,7 @@ internal fun ChatAgentsDrawerOverlay(
     onCancelDelegation: (parentKey: ConversationKey, itemId: String) -> Unit,
     onConfigurePendingDelegation: (PendingRequest.Delegation) -> Unit,
     onOpenDelegationConfig: () -> Unit,
-    onOpenClaudeSubagents: (String?) -> Unit,
+    onOpenClaudeSubagents: (com.galiais.agent.engine.SubagentInspectTarget?) -> Unit,
 ) {
     val density = LocalDensity.current
     val containerWidthPx = LocalWindowInfo.current.containerSize.width.toFloat().coerceAtLeast(320f)
@@ -375,10 +375,10 @@ internal fun ChatAgentsDrawerOverlay(
                     items(snapshot.runningNativeSubagents, key = { "nat-run-${it.id}" }, contentType = { "native-subagent" }) { entry ->
                         NativeSubagentDrawerCard(
                             entry = entry,
-                            canOpenClaudeInspector = snapshot.rootKey.engine.isClaudeFamily || snapshot.rootKey.engine.isAntigravityFamily || snapshot.rootKey.engine.isCodexFamily,
-                            onInspectClaude = { aid ->
+                            canOpenClaudeInspector = true,
+                            onInspectClaude = { target ->
                                 drawerState.close()
-                                onOpenClaudeSubagents(aid)
+                                onOpenClaudeSubagents(target)
                             },
                         )
                     }
@@ -433,26 +433,24 @@ internal fun ChatAgentsDrawerOverlay(
                         items(snapshot.finishedNativeSubagents, key = { "hist-nat-${it.id}" }, contentType = { "native-subagent" }) { entry ->
                             NativeSubagentDrawerCard(
                                 entry = entry,
-                                canOpenClaudeInspector = snapshot.rootKey.engine.isClaudeFamily || snapshot.rootKey.engine.isAntigravityFamily || snapshot.rootKey.engine.isCodexFamily,
-                                onInspectClaude = { aid ->
+                                canOpenClaudeInspector = true,
+                                onInspectClaude = { target ->
                                     drawerState.close()
-                                    onOpenClaudeSubagents(aid)
+                                    onOpenClaudeSubagents(target)
                                 },
                             )
                         }
                     }
 
-                    if (snapshot.rootKey.engine.isClaudeFamily || snapshot.rootKey.engine.isAntigravityFamily || snapshot.rootKey.engine.isCodexFamily) {
-                        item(key = "claude-native-btn", contentType = "footer-action") {
-                            SecondaryPillButton(
-                                text = "查看原生子代理记录",
-                                onClick = {
-                                    drawerState.close()
-                                    onOpenClaudeSubagents(null)
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                    item(key = "claude-native-btn", contentType = "footer-action") {
+                        SecondaryPillButton(
+                            text = "查看原生子代理记录",
+                            onClick = {
+                                drawerState.close()
+                                onOpenClaudeSubagents(null)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 }
             }

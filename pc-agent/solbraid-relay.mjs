@@ -77,14 +77,14 @@ export function verifyRelayChannelAuth(headers, relaySecret, pairId, endpoint, s
 export function createRelayServer(options = {}) {
   const relaySecret = String(options.secret ?? "").trim();
   if (!relaySecret) throw new Error("请通过 --secret 或 SOLBRAID_RELAY_SECRET 配置中继密钥");
-  const channels = new Map(); // pairId -> { pollRes, pendingJobs: [], waitingReplies: Map<reqId, {res, timer}>, lastSeen }
+  const channels = new Map(); // pairId -> { pollRes, pendingJobs: [], waitingReplies: Map<reqId, {res, timer}>, createdAt, lastAgentSeen }
   const seenNonces = new Map();
 
   function getChannel(pairId) {
     let ch = channels.get(pairId);
     if (!ch) {
       if (channels.size >= MAX_CHANNELS) return null;
-      ch = {pollRes: null, pendingJobs: [], waitingReplies: new Map(), lastSeen: Date.now()};
+      ch = {pollRes: null, pendingJobs: [], waitingReplies: new Map(), createdAt: Date.now(), lastAgentSeen: null};
       channels.set(pairId, ch);
     }
     return ch;
@@ -108,7 +108,7 @@ export function createRelayServer(options = {}) {
   const gcTimer = setInterval(() => {
     const now = Date.now();
     for (const [id, ch] of channels) {
-      if (!ch.pollRes && ch.waitingReplies.size === 0 && ch.pendingJobs.length === 0 && now - ch.lastSeen > CHANNEL_IDLE_TTL_MS) {
+      if (!ch.pollRes && ch.waitingReplies.size === 0 && ch.pendingJobs.length === 0 && now - (ch.lastAgentSeen ?? ch.createdAt) > CHANNEL_IDLE_TTL_MS) {
         channels.delete(id);
       }
     }
@@ -145,7 +145,7 @@ export function createRelayServer(options = {}) {
 
     if (endpoint === "health") {
       const existing = channels.get(pairId);
-      const online = Boolean(existing && (existing.pollRes || (Date.now() - existing.lastSeen < 35_000)));
+      const online = existing?.lastAgentSeen != null && Date.now() - existing.lastAgentSeen < 35_000;
       res.writeHead(200, {"content-type": "application/json"});
       res.end(JSON.stringify({ok: true, pairId, agentOnline: online, authRequired: Boolean(relaySecret)}));
       return;
@@ -159,7 +159,7 @@ export function createRelayServer(options = {}) {
     }
 
     if (endpoint === "poll" && req.method === "GET") {
-      ch.lastSeen = Date.now();
+      ch.lastAgentSeen = Date.now();
       if (ch.pollRes) {
         try { ch.pollRes.writeHead(204); ch.pollRes.end(); } catch {}
       }
@@ -179,7 +179,7 @@ export function createRelayServer(options = {}) {
     }
 
     if (endpoint === "reply" && req.method === "POST") {
-      ch.lastSeen = Date.now();
+      ch.lastAgentSeen = Date.now();
       let raw;
       try {
         raw = await readBody(req);

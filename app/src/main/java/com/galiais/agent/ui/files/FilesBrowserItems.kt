@@ -35,7 +35,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -73,6 +72,7 @@ import com.galiais.agent.engine.fs.ViewMode
 import com.galiais.agent.engine.fs.formatFileSize
 import com.galiais.agent.ui.D
 import com.galiais.agent.ui.G
+import com.galiais.agent.ui.ds.SolLinearProgress
 import com.galiais.agent.ui.GaliaisCheckbox
 import com.galiais.agent.ui.GaliaisDropdownMenu
 import com.galiais.agent.ui.GaliaisIcons
@@ -714,8 +714,7 @@ internal fun TransferDock(
                     }
                     if (job.active) {
                         val p = job.progress
-                        if (p != null) LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth().height(3.dp), color = G.accent)
-                        else LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp), color = G.accent)
+                        SolLinearProgress(progress = p, modifier = Modifier.fillMaxWidth(), color = G.accent, trackColor = G.surfaceSubtle, height = 3.dp)
                         if (job.currentItem.isNotBlank()) {
                             Text("${job.doneItems}/${job.totalItems} · ${job.currentItem}", fontFamily = Mono, fontSize = 10.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }

@@ -14,9 +14,9 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import com.galiais.agent.ui.ds.SolMotionTokens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -88,6 +88,7 @@ import com.galiais.agent.engine.LatexEngineStatus
 import com.galiais.agent.engine.VisualArtifactTemplate
 import com.galiais.agent.engine.WorkspaceFiles
 import com.galiais.agent.engine.visualArtifactTemplates
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -172,6 +173,33 @@ fun InlineArtifactCard(
     }
 }
 
+internal class ArtifactDocument {
+    private var token: String? = null
+    private var artifact: ChatArtifact? = null
+    private var owner: String? = null
+
+    fun open(current: ChatArtifact, pluginId: String?): String {
+        artifact = current
+        owner = pluginId
+        return java.util.UUID.randomUUID().toString().also { token = it }
+    }
+
+    fun matches(value: String?, current: ChatArtifact) = value != null && value == token && current === artifact
+
+    fun pluginFor(value: String?, current: ChatArtifact, currentOwner: String?): String? =
+        owner?.takeIf { matches(value, current) && it == currentOwner }
+
+    fun revoke() {
+        token = null
+        artifact = null
+        owner = null
+    }
+}
+
+data class StudioArtifactEntry(val artifact: ChatArtifact, val pluginId: String? = null) {
+    fun pluginFor(current: ChatArtifact): String? = pluginId?.takeIf { artifact === current && it.isNotBlank() }
+}
+
 /** 离线产物工作台（支持 HTML / SVG / Mermaid / LaTeX / React / Markdown / CSV 预览、视口切换、实时控制台、编辑编译、PDF 导出与写入工作区）。 */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -183,8 +211,10 @@ fun ArtifactStudioSheet(
     savePath: String? = null,
     editableScratchpad: Boolean = false,
     pluginId: String? = null,
+    artifactSources: List<StudioArtifactEntry> = emptyList(),
     externalLoading: Boolean = false,
     externalError: String? = null,
+    readOnlyReason: String? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -220,6 +250,7 @@ fun ArtifactStudioSheet(
     var openingSlotSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
     var viewport by remember { mutableStateOf("auto") } // auto / mobile / desktop
     var consoleLogs by remember(current.id) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var draftSuggestion by remember(current.id) { mutableStateOf<String?>(null) }
     var showConsole by remember(current.id) { mutableStateOf(false) }
     var renderNonce by remember { mutableIntStateOf(0) }
     val webViewHolder = remember { object { var view: WebView? = null; var seq = 0; var lastViewport = "auto" } }
@@ -257,8 +288,32 @@ fun ArtifactStudioSheet(
         }
     }
 
-    val latestPluginId by rememberUpdatedState(pluginId)
-    val latestPromptSender by rememberUpdatedState(LocalChatPromptSender.current)
+    // Older single-panel callers supply the owner of their sole host-created artifact.
+    val source = if (artifactSources.isEmpty()) artifacts.singleOrNull()?.let { StudioArtifactEntry(it, pluginId) }
+        else artifactSources.singleOrNull { it.artifact === current }
+    val currentPluginId = source?.pluginFor(current)?.takeIf { editableContent == current.content }
+    val recovery = remember(current.id, editableContent) { PreviewRecovery() }
+    val latestRecovery by rememberUpdatedState(recovery)
+    val latestPluginId by rememberUpdatedState(currentPluginId)
+    val rpcScope = rememberCoroutineScope()
+    val document = remember { ArtifactDocument() }
+    fun revokeDocument() {
+        document.revoke()
+        rpcScope.coroutineContext.cancelChildren()
+    }
+    val prefillDraft = LocalArtifactDraft.current
+    val suggestDraft by rememberUpdatedState<(String) -> Unit> { text ->
+        if (prefillDraft == null) {
+            draftSuggestion = text
+        } else {
+            prefillDraft(text)
+            onDismiss()
+        }
+    }
+    val appendConsole by rememberUpdatedState<(String, String) -> Unit> { level, message ->
+        consoleLogs = (consoleLogs + (level to message)).takeLast(80)
+        if (level == "error") showConsole = true
+    }
     val latestNotifier by rememberUpdatedState(LocalChatNotifier.current)
     val latestCurrent by rememberUpdatedState(current)
     val latestEditableContent by rememberUpdatedState(editableContent)
@@ -289,14 +344,27 @@ fun ArtifactStudioSheet(
         val tagKey = "$renderNonce:${basePayload}"
         if (!force && wv.tag == tagKey) return
         wv.tag = tagKey
+        revokeDocument()
+        val token = document.open(art, latestPluginId)
+        basePayload.put("documentToken", token)
         val nextSeq = ++webViewHolder.seq
         webViewHolder.lastViewport = vp
         basePayload.put("renderSeq", nextSeq)
         val safePayload = escapeJsPayloadLiteral(basePayload.toString())
-        wv.evaluateJavascript("window.SolbraidStudio && window.SolbraidStudio.render($safePayload);", null)
+        // Bind the viewer's two-argument console API to this document generation.
+        wv.evaluateJavascript(
+            """
+            window.SolbraidStudioBridge = {
+                onConsole: (level, message) => SolbraidStudioNative.onConsole(${JSONObject.quote(token)}, level, message),
+                onRendered: seq => SolbraidStudioNative.onRendered(seq),
+                onWidgetAction: (token, type, payload) => SolbraidStudioNative.onWidgetAction(token, type, payload)
+            };
+            window.SolbraidStudio && window.SolbraidStudio.render($safePayload);
+            """.trimIndent(), null,
+        )
     }
 
-    LaunchedEffect(pageLoaded, externalLoading, current.id, current.kind, current.title, editableContent, dark, renderNonce) {
+    LaunchedEffect(pageLoaded, externalLoading, current.id, current.kind, current.title, currentPluginId, editableContent, dark, renderNonce) {
         if (pageLoaded && !externalLoading) pushToWebView(webViewHolder.view, current, editableContent, dark, viewport, force = false)
     }
 
@@ -316,7 +384,7 @@ fun ArtifactStudioSheet(
         wv.evaluateJavascript("window.SolbraidStudio && window.SolbraidStudio.setViewport(${JSONObject.quote(viewport)});", null)
     }
 
-    // 生命周期联动暂停/恢复，单实例 WebView 仅在工作台关闭时销毁：切换产物 Tab 或「预览 ↔ 源码」彻底零重建、零闪屏
+    // 同一授权范围内复用 WebView，插件来源改变时重建原生桥。
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -329,15 +397,8 @@ fun ArtifactStudioSheet(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            revokeDocument()
             lifecycleOwner.lifecycle.removeObserver(observer)
-            webViewHolder.view?.let { wv ->
-                ArtifactWebViewPool.onWebViewHidden(wv)
-                runCatching { wv.removeJavascriptInterface("SolbraidStudioBridge") }
-                runCatching { wv.stopLoading() }
-                runCatching { wv.loadUrl("about:blank") }
-                runCatching { wv.destroy() }
-            }
-            webViewHolder.view = null
             pageLoaded = false
             contentRendered = false
         }
@@ -398,6 +459,10 @@ fun ArtifactStudioSheet(
                 }
                 Hairline()
 
+                draftSuggestion?.let { text ->
+                    Text("草稿建议\n$text", modifier = Modifier.padding(12.dp), maxLines = 4, overflow = TextOverflow.Ellipsis)
+                }
+
                 // 多产物 / 版本切换条
                 if (list.size > 1) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp)) {
@@ -407,7 +472,11 @@ fun ArtifactStudioSheet(
                             },
                             selected = current.id,
                             onSelect = { id ->
-                                selectedId = id
+                                if (id != selectedId) {
+                                    revokeDocument()
+                                    selectedId = id
+                                    renderNonce++
+                                }
                                 compileLog = null
                             },
                         )
@@ -444,7 +513,7 @@ fun ArtifactStudioSheet(
                         }
                         val webAlpha by animateFloatAsState(
                             targetValue = if (contentRendered && !externalLoading && externalError == null) 1f else 0f,
-                            animationSpec = tween(90),
+                            animationSpec = tween(SolMotionTokens.resolveDuration(90, LocalReducedMotion.current)),
                             label = "studioWebAlpha",
                         )
                         Box(Modifier.weight(1f).fillMaxWidth().background(cCanvas)) {
@@ -459,10 +528,14 @@ fun ArtifactStudioSheet(
                                         artifact = current.copy(content = editableContent),
                                     )
                                 }
-                            } else {
+                            } else if (recovery.failed) {
+                                PreviewRecoveryCard(recovery)
+                            } else androidx.compose.runtime.key(currentPluginId) {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize().alpha(webAlpha),
                                 factory = { ctx ->
+                                    pageLoaded = false
+                                    contentRendered = false
                                     WebView(ctx).apply {
                                         setBackgroundColor(canvasArgb)
                                         settings.javaScriptEnabled = true
@@ -479,28 +552,29 @@ fun ArtifactStudioSheet(
                                                 @JavascriptInterface
                                                 fun onRendered(seq: Int) {
                                                     post {
-                                                        if (seq <= 0 || seq >= webViewHolder.seq) {
+                                                        if (webViewHolder.view === this@apply && seq == webViewHolder.seq) {
                                                             contentRendered = true
                                                         }
                                                     }
                                                 }
 
                                                 @JavascriptInterface
-                                                fun onConsole(level: String, message: String) {
+                                                fun onConsole(token: String?, level: String, message: String) {
                                                     post {
-                                                        consoleLogs = (consoleLogs + (level to message)).takeLast(80)
-                                                        if (level == "error") showConsole = true
+                                                        if (webViewHolder.view !== this@apply || !document.matches(token, latestCurrent)) return@post
+                                                        appendConsole(level, message)
                                                     }
                                                 }
 
                                                 @JavascriptInterface
-                                                fun onWidgetAction(type: String, payload: String) {
+                                                fun onWidgetAction(token: String?, type: String?, payload: String?) {
+                                                    if (!validArtifactAction(type, payload)) return
                                                     post {
-                                                        val text = payload.take(8_000).trim()
-                                                        when (type.lowercase()) {
+                                                        if (!document.matches(token, latestCurrent) || webViewHolder.view !== this@apply) return@post
+                                                        val text = payload.orEmpty().trim()
+                                                        when (type) {
                                                             "prompt" -> if (text.isNotEmpty()) {
-                                                                latestPromptSender?.invoke(text) ?: app.conversations.notify("已生成交互指令")
-                                                                onDismiss()
+                                                                suggestDraft(text)
                                                             }
                                                             "copy" -> if (text.isNotEmpty()) {
                                                                 scope.launch {
@@ -514,42 +588,53 @@ fun ArtifactStudioSheet(
                                                         }
                                                     }
                                                 }
-
+                                            },
+                                            "SolbraidStudioNative",
+                                        )
+                                        if (currentPluginId != null) addJavascriptInterface(
+                                            object {
                                                 @JavascriptInterface
-                                                fun onPluginRpc(reqId: String, method: String, paramsJson: String) {
-                                                    val pid = latestPluginId?.takeIf { it.isNotBlank() }
-                                                    val cleanMethod = method.trim()
-                                                    val reply: (Boolean, String) -> Unit = { ok, payloadLiteral ->
-                                                        post {
-                                                            evaluateJavascript(
-                                                                "window.SolbraidStudio && window.SolbraidStudio.resolvePluginRpc(${JSONObject.quote(reqId)}, $ok, $payloadLiteral);",
-                                                                null,
-                                                            )
-                                                        }
-                                                    }
-                                                    if (pid == null || !Regex("^[a-zA-Z0-9._-]{1,64}$").matches(cleanMethod)) {
-                                                        reply(false, JSONObject.quote("越权或非法的插件 RPC 调用"))
-                                                        return
-                                                    }
-                                                    scope.launch {
-                                                        try {
-                                                            val params = runCatching { JSONObject(paramsJson) }.getOrDefault(JSONObject())
-                                                            val res = app.runtime.hubRequest("plugin.$pid.$cleanMethod", params, timeoutMs = 15_000)
-                                                            reply(true, res.toString())
+                                                fun onPluginRpc(token: String?, reqId: String?, method: String?, paramsJson: String?) {
+                                                    if (reqId == null || reqId.length !in 1..128 || method == null ||
+                                                        !Regex("[a-zA-Z0-9._-]{1,64}").matches(method) ||
+                                                        paramsJson == null || paramsJson.length > 65536) return
+                                                    rpcScope.launch {
+                                                        val pid = document.pluginFor(token, latestCurrent, latestPluginId) ?: return@launch
+                                                        if (webViewHolder.view !== this@apply) return@launch
+                                                        var ok = false
+                                                        val payload = try {
+                                                            val result = app.runtime.hubRequest("plugin.$pid.$method", JSONObject(paramsJson), timeoutMs = 15_000)
+                                                            ok = true
+                                                            result.toString()
+                                                        } catch (e: kotlinx.coroutines.CancellationException) {
+                                                            throw e
                                                         } catch (e: Exception) {
-                                                            reply(false, JSONObject.quote(e.message ?: "插件 RPC 调用失败"))
+                                                            JSONObject.quote(e.message ?: "插件 RPC 调用失败")
                                                         }
+                                                        if (document.pluginFor(token, latestCurrent, latestPluginId) != pid) return@launch
+                                                        val args = "${JSONObject.quote(token)}, ${JSONObject.quote(reqId)}, $ok, $payload"
+                                                        evaluateJavascript("window.SolbraidStudio?.resolvePluginRpc($args);", null)
                                                     }
                                                 }
                                             },
-                                            "SolbraidStudioBridge",
+                                            "SolbraidPluginRpcBridge",
                                         )
-                                        webViewClient = object : WebViewClient() {
+                                        webViewClient = object : ArtifactWebViewClient({ dead ->
+                                            if (webViewHolder.view === dead) {
+                                                webViewHolder.view = null
+                                                revokeDocument()
+                                                pageLoaded = false
+                                                contentRendered = false
+                                                latestRecovery.crashed()
+                                                if (latestRecovery.sourceOnly) tab = 1
+                                            }
+                                        }) {
                                             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                                                 val uri = request?.url ?: return null
                                                 val scheme = uri.scheme?.lowercase()
                                                 if (scheme in setOf("about", "data", "blob")) return null
                                                 if (uri.host != ARTIFACT_HOST) return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), "".byteInputStream())
+                                                if (!request.isForMainFrame && uri.path == "/artifact-sandbox.html") return artifactSandboxResponse()
                                                 val name = uri.lastPathSegment?.takeIf { it in setOf("artifact-viewer.html", "artifact-latex.js", "artifact-mermaid.js", "artifact-renderer.js") }
                                                     ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
                                                 val mime = if (name.endsWith(".html")) "text/html" else "application/javascript"
@@ -577,9 +662,10 @@ fun ArtifactStudioSheet(
                                             }
 
                                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
-                                                request?.url?.toString()?.equals("about:srcdoc", ignoreCase = true) != true
+                                                request == null || request.isForMainFrame || request.url.toString() != "https://$ARTIFACT_HOST/artifact-sandbox.html"
 
                                             override fun onPageFinished(view: WebView?, url: String?) {
+                                                if (view == null || view !== webViewHolder.view || url?.substringBefore('?') != "https://$ARTIFACT_HOST/artifact-viewer.html") return
                                                 pageLoaded = true
                                                 pushToWebView(view, force = true)
                                             }
@@ -592,8 +678,18 @@ fun ArtifactStudioSheet(
                                         loadUrl("https://$ARTIFACT_HOST/artifact-viewer.html?dark=${if (dark) 1 else 0}&bg=$initBg")
                                     }
                                 },
+                                onReset = null,
+                                onRelease = { wv ->
+                                    if (webViewHolder.view === wv) {
+                                        webViewHolder.view = null
+                                        revokeDocument()
+                                        pageLoaded = false
+                                        contentRendered = false
+                                    }
+                                    ArtifactWebViewPool.destroy(wv, "SolbraidStudioNative", "SolbraidPluginRpcBridge")
+                                },
                                 update = { wv ->
-                                    webViewHolder.view = wv
+                                    if (webViewHolder.view !== wv) return@AndroidView
                                     wv.setBackgroundColor(canvasArgb)
                                     if (wv.visibility != View.VISIBLE) wv.visibility = View.VISIBLE
                                     wv.isEnabled = (tab == 0)
@@ -632,7 +728,7 @@ fun ArtifactStudioSheet(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                         shape = D.shape(10.dp),
                         color = G.codeBg,
-                        border = BorderStroke(0.75.dp, if (errorLogCount > 0) G.danger.copy(alpha = 0.55f) else G.codeBorder),
+                        border = BorderStroke(0.75.dp, if (errorLogCount > 0) G.codeDanger.copy(alpha = 0.55f) else G.codeBorder),
                     ) {
                         Column(Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -646,8 +742,8 @@ fun ArtifactStudioSheet(
                                 Column(Modifier.fillMaxWidth().heightIn(max = 128.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     consoleLogs.forEach { (lv, msg) ->
                                         val tint = when (lv) {
-                                            "error" -> G.danger
-                                            "warn" -> G.warning
+                                            "error" -> G.codeDanger
+                                            "warn" -> if (D.code.dark) DarkOverlayTokens.warning else G.warning
                                             else -> G.codeInk
                                         }
                                         Text("[${lv.uppercase()}] $msg", fontFamily = Mono, fontSize = 11.sp, lineHeight = 15.sp, color = tint)
@@ -667,6 +763,10 @@ fun ArtifactStudioSheet(
                 Hairline()
                 // 底部精简动作条：保留 3 个高频主操作，其余归入右侧「⋯」溢出菜单，避免 10 个药丸横向盲滑
                 val wsFiles = remember { WorkspaceFiles(app.runtime, app.envSsh) }
+                val canSaveOriginal = readOnlyReason == null && !externalLoading && externalError == null
+                if (readOnlyReason != null && !externalLoading) {
+                    Text(readOnlyReason, color = G.inkMuted, modifier = Modifier.padding(horizontal = 12.dp))
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -676,12 +776,14 @@ fun ArtifactStudioSheet(
                         if (savePath != null) {
                             CompactActionButton(
                                 text = "保存",
+                                enabled = canSaveOriginal,
                                 icon = GaliaisIcons.Check,
                                 primary = true,
                                 onClick = {
                                     scope.launch {
                                         runCatching {
-                                            wsFiles.write(savePath, editableContent)
+                                            check(canSaveOriginal) { readOnlyReason ?: "原文件尚未完整读取" }
+                                            wsFiles.writePreviewToOriginal(savePath, editableContent)
                                             app.conversations.notify("已写回 $savePath")
                                         }.onFailure { app.conversations.notify("保存失败：${it.message}") }
                                     }
@@ -690,6 +792,7 @@ fun ArtifactStudioSheet(
                         } else {
                             CompactActionButton(
                                 text = "保存工作区",
+                                enabled = canSaveOriginal,
                                 icon = GaliaisIcons.Download,
                                 primary = true,
                                 onClick = {
@@ -699,6 +802,7 @@ fun ArtifactStudioSheet(
                                         val outDir = "$targetDir/artifacts"
                                         val path = "$outDir/$safeName.${current.kind.extension}"
                                         runCatching {
+                                            check(canSaveOriginal) { readOnlyReason ?: "原文件尚未完整读取" }
                                             wsFiles.createDirectory(outDir)
                                             wsFiles.write(path, editableContent)
                                             app.conversations.notify("已保存到 $path")
@@ -833,7 +937,7 @@ fun ArtifactStudioSheet(
                                         },
                                     )
                                 }
-                                if (savePath != null && app.runtime.snapshot.value.ready) {
+                                if (savePath != null && canSaveOriginal && app.runtime.snapshot.value.ready) {
                                     GaliaisMenuRow(
                                         title = "另存到 artifacts/ 目录",
                                         icon = GaliaisIcons.Folder,
@@ -854,7 +958,7 @@ fun ArtifactStudioSheet(
                                     )
                                 }
                                 if (studioSlots.isNotEmpty() && app.runtime.snapshot.value.ready) {
-                                    Hairline(Modifier.padding(vertical = 2.dp))
+                                    MenuDivider()
                                     studioSlots.take(4).forEach { slot ->
                                         GaliaisMenuRow(
                                             title = slot.badge.ifBlank { slot.label.ifBlank { slot.id } },

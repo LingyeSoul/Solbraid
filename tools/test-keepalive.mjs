@@ -698,6 +698,106 @@ async function testKeepAliveFunctionsDirectly() {
     echo "LOCK_OK"
   `], {encoding: "utf8"}).trim();
   assert.equal(lockRes, "LOCK_OK", "acquire_dir_lock must refuse to steal a live lock and release cleanly");
+
+  // 8. Direct execution of trusted_dir: accept standard /data/local (0:2000:751) and Magisk/KSU /data/adb (0:0:770), reject untrusted
+  const trustedDirOut = execFileSync("sh", ["-c", `
+    set -eu
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    d="$tmp/real"
+    mkdir -p "$d"
+    ln -s "$d" "$tmp/sym"
+    check_case() {
+      _u=$1 _g=$2 _m=$3
+      stat() {
+        case "$2" in
+          %u) echo "$_u" ;;
+          %g) echo "$_g" ;;
+          %a) echo "$_m" ;;
+          %u:%g:%a) echo "$_u:$_g:$_m" ;;
+        esac
+      }
+      trusted_dir "$d"
+    }
+    for ok_spec in "0:2000:751" "0:0:700" "0:0:755" "0:0:770" "0:0:771" "0:2000:750" "0:0:0770"; do
+      IFS=':' read -r u g m <<EOF
+$ok_spec
+EOF
+      check_case "$u" "$g" "$m" || { echo "REJECTED_VALID:$ok_spec"; exit 1; }
+    done
+    for bad_spec in "0:2000:771" "0:0:777" "0:0:752" "1000:0:700"; do
+      IFS=':' read -r u g m <<EOF
+$bad_spec
+EOF
+      if check_case "$u" "$g" "$m"; then echo "ACCEPTED_BAD:$bad_spec"; exit 1; fi
+    done
+    if trusted_dir "$tmp/sym"; then echo "ACCEPTED_SYMLINK"; exit 1; fi
+    echo "TRUSTED_DIR_OK"
+  `], {encoding: "utf8"}).trim();
+  assert.equal(trustedDirOut, "TRUSTED_DIR_OK");
+
+  // 9. Direct execution of migrate_boot_entries: skip cleanly when no legacy entries exist; migrate under 0:2000:751 + 0:0:770; fail loudly under world-writable /data/adb
+  const migrateOut = execFileSync("sh", ["-c", `
+    set -eu
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    adb_dir="$tmp/adb"
+    boot_script="$adb_dir/service.d/99-solbraid-chroot.sh"
+    modules_dir="$adb_dir/modules"
+    sys_mod_dir="$modules_dir/solbraid_systemize"
+    sys_mod_update_dir="$adb_dir/modules_update/solbraid_systemize"
+    local_dir="$tmp/local"
+    host_dir="$local_dir/solbraid-keepalive"
+    script_dir="$host_dir"
+    mkdir -p "$adb_dir" "$modules_dir" "$host_dir"
+    : > "$host_dir/chroot-keepalive.sh"
+    : > "$host_dir/run-linux.sh"
+
+    # Case A: no legacy boot script or module -> returns 0 even if /data/adb is world-writable
+    stat() {
+      case "$2" in %u) echo 0 ;; %g) echo 0 ;; %a) echo 777 ;; %u:%g:%a) echo "0:0:777" ;; esac
+    }
+    migrate_boot_entries
+
+    # Case B: legacy module service.sh with /data/local=0:2000:751 & /data/adb=0:0:770 -> migrates cleanly
+    mkdir -p "$sys_mod_dir"
+    printf '#!/system/bin/sh\n/data/user/0/com.galiais.agent/files/vm-runtime/chroot-keepalive.sh --harden-host\n' > "$sys_mod_dir/service.sh"
+    stat() {
+      _fmt=$2 _p=$3
+      case "$_p" in
+        */local) _u=0 _g=2000 _m=751 ;;
+        */adb|*/modules|*/solbraid_systemize) _u=0 _g=0 _m=770 ;;
+        *) _u=0 _g=0 _m=700 ;;
+      esac
+      case "$_fmt" in
+        %u) echo "$_u" ;;
+        %g) echo "$_g" ;;
+        %a) echo "$_m" ;;
+        %u:%g:%a) echo "$_u:$_g:$_m" ;;
+      esac
+    }
+    migrate_boot_entries
+    ! grep -qF '/vm-runtime/' "$sys_mod_dir/service.sh"
+    grep -qF "$host_dir/chroot-keepalive.sh" "$sys_mod_dir/service.sh"
+
+    # Case C: legacy module present + world-writable /data/adb (0:0:777) -> fails with explicit stderr
+    printf '#!/system/bin/sh\n/data/user/0/com.galiais.agent/files/vm-runtime/chroot-keepalive.sh --harden-host\n' > "$sys_mod_dir/service.sh"
+    stat() {
+      _fmt=$2 _p=$3
+      case "$_p" in
+        */adb) _u=0 _g=0 _m=777 ;;
+        *) _u=0 _g=0 _m=700 ;;
+      esac
+      case "$_fmt" in %u) echo "$_u" ;; %g) echo "$_g" ;; %a) echo "$_m" ;; %u:%g:%a) echo "$_u:$_g:$_m" ;; esac
+    }
+    err=$(migrate_boot_entries 2>&1 >/dev/null || true)
+    [ -n "$err" ]
+    if migrate_boot_entries 2>/dev/null; then echo "EXPECTED_FAIL"; exit 1; fi
+    echo "MIGRATE_OK"
+  `], {encoding: "utf8"}).trim();
+  assert.equal(migrateOut, "MIGRATE_OK");
 }
 
 async function main() {

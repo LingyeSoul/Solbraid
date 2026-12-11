@@ -52,6 +52,63 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
+internal class TranscriptDecoder {
+    private val decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+    private var tail = ByteArray(0)
+    private enum class State { TEXT, ESC, CSI, STRING, STRING_ESC, INTERMEDIATE }
+    private var state = State.TEXT
+    private var osc = false
+    private var afterCr = false
+
+    fun decode(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset, end: Boolean = false): String {
+        val input = if (tail.isEmpty()) java.nio.ByteBuffer.wrap(bytes, offset, length)
+            else java.nio.ByteBuffer.wrap(tail + bytes.copyOfRange(offset, offset + length))
+        val chars = java.nio.CharBuffer.allocate(input.remaining() + 1)
+        decoder.decode(input, chars, end).throwIfError()
+        if (end) decoder.flush(chars).throwIfError()
+        tail = ByteArray(input.remaining()).also { input.get(it) }
+        chars.flip()
+        return buildString {
+            for (ch in chars) {
+                when (state) {
+                    State.TEXT -> when (ch) {
+                        '\u001b' -> state = State.ESC
+                        '\r' -> { append('\n'); afterCr = true }
+                        else -> { if (!afterCr || ch != '\n') append(ch); afterCr = false }
+                    }
+                    State.ESC -> when (ch) {
+                        '[' -> state = State.CSI
+                        ']', 'P', '_', '^', 'X' -> { osc = ch == ']'; state = State.STRING }
+                        in ' '..'/' -> state = State.INTERMEDIATE
+                        else -> state = State.TEXT
+                    }
+                    State.INTERMEDIATE -> if (ch !in ' '..'/') state = State.TEXT
+                    State.CSI -> if (ch in '@'..'~') state = State.TEXT
+                    State.STRING -> if (ch == '\u001b') state = State.STRING_ESC
+                        else if (osc && ch == '\u0007') state = State.TEXT
+                    State.STRING_ESC -> state = if (ch == '\\') State.TEXT else if (ch == '\u001b') State.STRING_ESC else State.STRING
+                }
+            }
+        }
+    }
+
+    private fun java.nio.charset.CoderResult.throwIfError() {
+        if (isError) throwException()
+    }
+}
+
+typealias EnvTerminalBridge = suspend (String, String, Int, Int) -> Pair<Int, String>
+
+private val secretOption = Regex("""(?i)(?:^|[\s_-])(?:password|passwd|token|secret|api[_-]?key|authorization)\s*(?:=|:|\s)""")
+
+internal fun historyCommand(rawLine: String): String? {
+    if (rawLine.startsWith(" ") || rawLine.startsWith("\t")) return null
+    val clean = rawLine.trim()
+    if (clean.length !in 2..300 || secretOption.containsMatchIn(clean)) return null
+    return clean.takeIf { com.galiais.agent.engine.terminal.TerminalSecretRedactor.redactPlainText(it) == it }
+}
+
 enum class TermSessionStatus { CONNECTING, RUNNING, EXITED, ERROR }
 
 /** 内嵌 Cascadia Mono NF 真等宽编程字体包（支持 Powerline / Oh My Posh / Starship / Nerd Font 图标）。 */
@@ -111,8 +168,16 @@ class LiveTerminalSession(
     private val onNotification: (title: String?, body: String) -> Unit,
     private val onStatusChanged: () -> Unit,
     val conversation: ConversationKey? = null,
+    val linuxEnvId: String? = null,
+    internal val linuxEnvLabel: String = "",
+    internal val renewBridge: EnvTerminalBridge? = null,
     internal val launchFingerprint: ByteArray? = null,
 ) {
+    internal suspend fun freshBridge(cols: Int, rows: Int): Pair<Int, String>? {
+        val target = linuxEnvId?.takeIf { it.isNotEmpty() && it != "default" } ?: return null
+        return requireNotNull(renewBridge) { "缺少发行版桥接器" }(target, cwd, cols, rows)
+    }
+
     val isSsh: Boolean get() = sshHost != null
     val status = MutableStateFlow(TermSessionStatus.CONNECTING)
     val exitCode = MutableStateFlow<Int?>(null)
@@ -132,7 +197,8 @@ class LiveTerminalSession(
     val liveInputDraft = MutableStateFlow("")
 
     private val transcriptLock = Any()
-    private var transcriptWriter: BufferedWriter? = null
+    private var transcriptDecoder = TranscriptDecoder()
+    @Volatile private var transcriptWriter: BufferedWriter? = null
     private var transcriptFile: File? = null
 
     private sealed interface OutboundOp {
@@ -140,10 +206,12 @@ class LiveTerminalSession(
         data class Resize(val cols: Int, val rows: Int) : OutboundOp
     }
 
-    private val writeLock = Any()
+    private val queueLock = Any()
+    private val pending = ArrayDeque<OutboundOp>()
+    private var pendingBytes = 0
     private val draftLock = Any()
     private val typedLine = StringBuilder()
-    private val outbound = Channel<OutboundOp>(256)
+    private val outbound = Channel<Unit>(Channel.CONFLATED)
     @Volatile var disposed: Boolean = false
         private set
 
@@ -160,10 +228,7 @@ class LiveTerminalSession(
     val engine: SolbraidTerminalEngine = SolbraidTerminalEngine(
         initialCols = initialCols.coerceIn(10, 500),
         initialRows = initialRows.coerceIn(2, 300),
-        onSendInput = { bytes ->
-            trackUserInputBytes(bytes)
-            sendBytesAsync(bytes)
-        },
+        submitInput = { bytes -> sendBytesAsync(bytes).also { if (it) trackUserInputBytes(bytes) } },
         onSendResponse = { bytes -> sendBytesAsync(bytes) },
         onResize = { cols, rows ->
             val c = cols.coerceIn(10, 500)
@@ -223,10 +288,10 @@ class LiveTerminalSession(
             for (ch in str) {
                 when (ch) {
                     '\r', '\n' -> {
-                        val cmd = typedLine.toString().trim()
+                        val cmd = typedLine.toString()
                         typedLine.clear()
                         liveInputDraft.value = ""
-                        if (cmd.length >= 2 && !cmd.startsWith(" ")) {
+                        if (cmd.length >= 2) {
                             engine.notifyCommandSubmitted(cmd)
                             onCommandRecorded(cmd)
                         }
@@ -241,7 +306,7 @@ class LiveTerminalSession(
                             liveInputDraft.value = typedLine.toString()
                         }
                     }
-                    else -> if (ch >= ' ' && typedLine.length < 256) {
+                    else -> if ((ch >= ' ' || ch == '\t') && typedLine.length <= 300) {
                         typedLine.append(ch)
                         liveInputDraft.value = typedLine.toString()
                     }
@@ -269,8 +334,7 @@ class LiveTerminalSession(
     fun sendUserRaw(raw: String) {
         if (raw.isEmpty()) return
         val bytes = raw.toByteArray(Charsets.UTF_8)
-        trackUserInputBytes(bytes)
-        sendBytesAsync(bytes)
+        if (sendBytesAsync(bytes)) trackUserInputBytes(bytes)
     }
 
     /** 启动 PowerShell 风格流式会话录制（自动剥离 ANSI 转义序列落盘，不受 10,000 行回滚限制）。 */
@@ -285,6 +349,7 @@ class LiveTerminalSession(
             val hostInfo = sshHost?.let { "${it.user}@${it.host}:${it.port}" } ?: "Local Linux PTY"
             writer.write(TerminalAnsiUtils.formatTranscriptPrologue(title, hostInfo, liveCwd.value))
             writer.flush()
+            transcriptDecoder = TranscriptDecoder()
             transcriptWriter = writer
             transcriptFile = file
             transcriptPath.value = file.absolutePath
@@ -298,6 +363,7 @@ class LiveTerminalSession(
             val w = transcriptWriter ?: return null
             val path = transcriptFile?.absolutePath
             runCatching {
+                w.write(transcriptDecoder.decode(ByteArray(0), end = true))
                 w.write(TerminalAnsiUtils.formatTranscriptEpilogue())
                 w.flush()
                 w.close()
@@ -309,11 +375,10 @@ class LiveTerminalSession(
         }
     }
 
-    private fun appendToTranscript(rawText: String) {
-        if (transcriptWriter == null || rawText.isEmpty()) return
+    private fun appendToTranscript(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset) {
         synchronized(transcriptLock) {
             val w = transcriptWriter ?: return
-            val clean = TerminalAnsiUtils.stripAnsi(rawText).replace("\r\n", "\n").replace('\r', '\n')
+            val clean = transcriptDecoder.decode(bytes, offset, length)
             if (clean.isNotEmpty()) {
                 runCatching {
                     w.write(clean)
@@ -324,13 +389,13 @@ class LiveTerminalSession(
     }
 
     fun writeToScreen(text: String) {
-        appendToTranscript(text)
+        if (transcriptWriter != null) appendToTranscript(text.toByteArray(Charsets.UTF_8))
         engine.writeText(text)
     }
 
     fun writeBytesToScreen(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset) {
         if (transcriptWriter != null && length > 0) {
-            appendToTranscript(String(bytes, offset, length.coerceAtMost(bytes.size - offset), Charsets.UTF_8))
+            appendToTranscript(bytes, offset, length.coerceAtMost(bytes.size - offset))
         }
         engine.writeOutput(bytes, offset, length)
     }
@@ -338,61 +403,55 @@ class LiveTerminalSession(
     private fun startWriterLoop() {
         writerJob?.cancel()
         writerJob = ioScope.launch {
-            for (firstOp in outbound) {
-                if (disposed || status.value != TermSessionStatus.RUNNING) break
-                var op: OutboundOp = firstOp
-                // 连续 Resize 自动合并为最新尺寸，杜绝旧尺寸乱序覆盖
-                if (op is OutboundOp.Resize) {
-                    var next = outbound.tryReceive().getOrNull()
-                    while (next is OutboundOp.Resize) {
-                        op = next
-                        next = outbound.tryReceive().getOrNull()
-                    }
-                    executeOutboundOp(op)
-                    if (next != null) executeOutboundOp(next)
-                } else {
-                    executeOutboundOp(op)
-                }
-            }
-        }
-    }
-
-    private fun executeOutboundOp(op: OutboundOp) {
-        synchronized(writeLock) {
-            runCatching {
-                when (op) {
-                    is OutboundOp.Data -> {
-                        sshOut?.let { out ->
-                            out.write(op.bytes)
-                            out.flush()
-                        } ?: localOut?.let { out ->
-                            PtyStreamCodec.writeDataFrame(out, op.bytes)
+            for (signal in outbound) {
+                while (!disposed) {
+                    val op = synchronized(queueLock) {
+                        pending.removeFirstOrNull()?.also {
+                            if (it is OutboundOp.Data) pendingBytes -= it.bytes.size + 64
                         }
-                    }
-                    is OutboundOp.Resize -> {
-                        val c = op.cols.coerceIn(10, 500)
-                        val r = op.rows.coerceIn(2, 300)
-                        sshChannel?.takeIf { it.isConnected }?.setPtySize(c, r, 0, 0)
-                        localOut?.let { out -> PtyStreamCodec.writeResizeFrame(out, c, r) }
+                    } ?: break
+                    try {
+                        when (op) {
+                            is OutboundOp.Data -> sshOut?.let { it.write(op.bytes); it.flush() }
+                                ?: localOut?.let { PtyStreamCodec.writeDataFrame(it, op.bytes) }
+                            is OutboundOp.Resize -> {
+                                sshChannel?.setPtySize(op.cols, op.rows, 0, 0)
+                                localOut?.let { PtyStreamCodec.writeResizeFrame(it, op.cols, op.rows) }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (!disposed) {
+                            closeTransport()
+                            markExited(null, e.message ?: "终端写入失败")
+                        }
+                        return@launch
                     }
                 }
-            }.onFailure { err ->
-                Log.w("GALIAIS_TERM", "Terminal write/resize failed ($id): ${err.message}")
             }
         }
     }
 
-    fun sendBytesAsync(bytes: ByteArray) {
-        if (bytes.isEmpty() || disposed || status.value != TermSessionStatus.RUNNING) return
-        outbound.trySend(OutboundOp.Data(bytes))
+    fun sendBytesAsync(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return true
+        val accepted = synchronized(queueLock) {
+            if (disposed || status.value != TermSessionStatus.RUNNING || bytes.size > 4 * 1024 * 1024 - pendingBytes - 64) false
+            else {
+                pending.addLast(OutboundOp.Data(bytes.copyOf()))
+                pendingBytes += bytes.size + 64
+                outbound.trySend(Unit)
+                true
+            }
+        }
+        if (!accepted) onNotification(null, "终端输入未发送：会话不可写或输入缓冲区已满")
+        return accepted
     }
 
     fun sendResizeAsync(cols: Int, rows: Int) {
-        if (disposed) return
-        val c = cols.coerceIn(10, 500)
-        val r = rows.coerceIn(2, 300)
-        if (status.value == TermSessionStatus.RUNNING) {
-            outbound.trySend(OutboundOp.Resize(c, r))
+        synchronized(queueLock) {
+            if (disposed || status.value != TermSessionStatus.RUNNING) return
+            if (pending.lastOrNull() is OutboundOp.Resize) pending.removeLast()
+            pending.addLast(OutboundOp.Resize(cols.coerceIn(10, 500), rows.coerceIn(2, 300)))
+            outbound.trySend(Unit)
         }
     }
 
@@ -400,7 +459,8 @@ class LiveTerminalSession(
         readerJob = job
     }
 
-    internal fun attachSsh(handle: NativeSshSessionHandle, channel: ChannelShell, out: OutputStream, job: Job) {
+    @Synchronized internal fun attachSsh(handle: NativeSshSessionHandle, channel: ChannelShell, out: OutputStream, job: Job) {
+        if (disposed) throw CancellationException("会话已关闭")
         sshHandle = handle
         sshChannel = channel
         sshOut = out
@@ -414,7 +474,8 @@ class LiveTerminalSession(
         onStatusChanged()
     }
 
-    internal fun attachLocal(ptyId: String, socket: Socket, out: DataOutputStream, job: Job) {
+    @Synchronized internal fun attachLocal(ptyId: String, socket: Socket, out: DataOutputStream, job: Job) {
+        if (disposed) throw CancellationException("会话已关闭")
         localBackendPtyId = ptyId
         localSocket = socket
         localOut = out
@@ -444,29 +505,35 @@ class LiveTerminalSession(
         onStatusChanged()
     }
 
-    fun closeTransport() {
-        writerJob?.cancel()
-        writerJob = null
-        readerJob?.cancel()
-        readerJob = null
-        synchronized(writeLock) {
-            runCatching { sshChannel?.disconnect() }
-            runCatching { sshHandle?.close() }
-            runCatching { localSocket?.close() }
-            sshChannel = null
-            sshHandle = null
-            sshOut = null
-            localSocket = null
-            localOut = null
+    @Synchronized fun closeTransport() {
+        if (disposed) return
+        disposed = true
+        val socket = localSocket
+        val handle = sshHandle
+        val channel = sshChannel
+        localSocket = null
+        localOut = null
+        sshHandle = null
+        sshChannel = null
+        sshOut = null
+        synchronized(queueLock) {
+            pending.clear()
+            pendingBytes = 0
+            outbound.close()
+        }
+        ioScope.launch {
+            runCatching { socket?.close() }
+            handle?.interruptIo()
+            writerJob?.cancel()
+            readerJob?.cancel()
+            runCatching { channel?.disconnect() }
+            handle?.close()
+            stopTranscript()
         }
     }
 
-    fun dispose() {
-        disposed = true
-        stopTranscript()
-        outbound.close()
-        closeTransport()
-    }
+    fun dispose() = closeTransport()
+
 }
 
 /**
@@ -541,8 +608,7 @@ class NativeTerminalManager(
     }
 
     fun recordCommandHistory(cmd: String) {
-        val clean = cmd.trim()
-        if (clean.length < 2 || clean.length > 300) return
+        val clean = historyCommand(cmd) ?: return
         val next = (listOf(clean) + historyFlow.value.filterNot { it == clean }).take(300)
         historyFlow.value = next
         prefs.edit().putString("terminal.history.v1", JSONArray(next).toString()).apply()
@@ -626,7 +692,8 @@ class NativeTerminalManager(
         mainHandler.post {
             runCatching {
                 app.getSystemService(ClipboardManager::class.java)
-                    ?.setPrimaryClip(ClipData.newPlainText("Solbraid Terminal", text))
+                    ?.setPrimaryClip(ClipData.newPlainText("Solbraid Terminal", if (secretModeFlow.value == SecretRedactionMode.OFF) text
+                        else com.galiais.agent.engine.terminal.TerminalSecretRedactor.redactPlainText(text)))
                 onNotify("终端已复制内容到剪贴板")
             }
         }
@@ -638,7 +705,7 @@ class NativeTerminalManager(
             val wantRemote = sshHost.defaultPath.trim()
             list.lastOrNull { it.sshHost?.id == sshHost.id && it.remoteCwd == wantRemote && it.isActive }
         } else {
-            list.lastOrNull { !it.isSsh && it.conversation == null && it.cwd == cwd && it.isActive }
+            list.lastOrNull { !it.isSsh && it.linuxEnvId == null && it.conversation == null && it.cwd == cwd && it.isActive }
         }
     }
 
@@ -753,6 +820,7 @@ class NativeTerminalManager(
         bridgeToken: String,
         cols: Int = 80,
         rows: Int = 24,
+        renewBridge: EnvTerminalBridge,
     ): LiveTerminalSession {
         val meta = jsonOf(
             "linuxEnvId" to linuxEnvId,
@@ -760,7 +828,7 @@ class NativeTerminalManager(
             "linuxBridgePort" to bridgePort,
             "linuxBridgeToken" to bridgeToken,
         )
-        return startLocal(cwd, cols, rows, null, null, null, envBridge = meta)
+        return startLocal(cwd, cols, rows, null, null, null, envBridge = meta, renewBridge = renewBridge)
     }
 
     suspend fun openConversation(cwd: String, key: ConversationKey, cols: Int = 80, rows: Int = 24,
@@ -782,7 +850,7 @@ class NativeTerminalManager(
 
     private fun startLocal(cwd: String, cols: Int, rows: Int, conversation: ConversationKey?,
                            options: JSONObject?, fingerprint: ByteArray?,
-                           envBridge: JSONObject? = null): LiveTerminalSession {
+                           envBridge: JSONObject? = null, renewBridge: EnvTerminalBridge? = null): LiveTerminalSession {
         check(runtime.hubAvailable) { "请先启动本地 Linux 运行环境" }
         check(sessionsFlow.value.size < MAX_SESSIONS) { "最多同时保持 $MAX_SESSIONS 个终端会话，请先关闭不用的标签" }
         val id = "loc-${UUID.randomUUID().toString().take(8)}"
@@ -797,6 +865,9 @@ class NativeTerminalManager(
             remoteCwd = "",
             conversation = conversation,
             launchFingerprint = fingerprint,
+            linuxEnvId = envBridge?.getString("linuxEnvId"),
+            linuxEnvLabel = envPrefix.orEmpty(),
+            renewBridge = renewBridge,
             initialCols = cols,
             initialRows = rows,
             ioScope = scope,
@@ -937,6 +1008,11 @@ class NativeTerminalManager(
         }
         val cwd = old.cwd
         old.conversation?.let { return openConversation(cwd, it, cols, rows, replacing = id) }
+        old.freshBridge(cols, rows)?.let { (port, token) ->
+            closeSession(id)
+            return openLocalEnv(cwd, requireNotNull(old.linuxEnvId), old.linuxEnvLabel, port, token, cols, rows,
+                requireNotNull(old.renewBridge))
+        }
         closeSession(id)
         return if (host != null) openSsh(host, cwd, cols, rows) else openLocal(cwd, cols, rows)
     }

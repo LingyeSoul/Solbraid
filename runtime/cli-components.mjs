@@ -489,6 +489,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
       baseCurlArgs: curlArgs(),
       env: environment(),
       owned,
+      signal: owned.controller.signal,
       globalChildren: children,
       checkCancelled: cancelled,
       onProgress,
@@ -598,7 +599,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     let release = candidates.get(id);
     if (!release || Date.now() - release.checkedAt > 10 * 60_000) { await checkOne(id); release = candidates.get(id); }
     if (!release || release.version !== version || !statuses.get(id).updateAvailable) throw new Error("可用版本已变化，请重新检查更新");
-    const owned = {id, child: null, children: new Set(), cancelled: false, phase: "downloading"};
+    const owned = {id, controller: new AbortController(), child: null, children: new Set(), cancelled: false, phase: "downloading"};
     operation = owned;
     let stage, publishedDir, cacheRoot, cacheDir, committed = false;
     let knownTotalBytes = release.files.every(file => file.size) ? release.files.reduce((sum, file) => sum + file.size, 0) : null;
@@ -708,6 +709,10 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
         updateAvailable: false, pendingRestart: true, cachedBytes: 0, speedBytesPerSec: 0, detail: null, error: null,
       })};
     } catch (error) {
+      if (owned.cancelled && stage) {
+        await fs.rm(stage, {recursive: true, force: true});
+        stage = null;
+      }
       const remainingCache = cacheDir ? await measureCachedBytes(cacheDir, release.files).catch(() => 0) : 0;
       const friendlyErr = owned.cancelled ? null : formatDownloadError(error, {cachedBytes: remainingCache, totalBytes: knownTotalBytes});
       publish(id, {
@@ -730,6 +735,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
     if (!operation || operation.id !== agentId) return {ok: true, cancelled: false};
     if (operation.phase === "publishing") throw new Error("正在完成更新，请等待结果");
     operation.cancelled = true;
+    operation.controller.abort();
     publish(agentId, {phase: "cancelling", speedBytesPerSec: 0, detail: "正在停止下载并保留断点缓存"});
     const toKill = new Set([...(operation.children || []), ...(operation.child ? [operation.child] : [])]);
     for (const child of toKill) signal(child);
@@ -756,7 +762,7 @@ export function createCliUpdater({notify, getNetwork, baseEnv}) {
 
   function close() {
     closed = true;
-    if (operation) operation.cancelled = true;
+    if (operation) { operation.cancelled = true; operation.controller?.abort(); }
     for (const child of children) signal(child);
     setTimeout(() => {
       for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");

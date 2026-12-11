@@ -3,7 +3,9 @@ package com.galiais.agent.engine
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -30,7 +32,23 @@ internal class ConversationSnapshotCache(
     private val maxItemsPerSnapshot: Int = DEFAULT_MAX_ITEMS,
     private val maxCachedConversations: Int = DEFAULT_MAX_CONVERSATIONS,
 ) {
-    private val savedFingerprints = ConcurrentHashMap<String, Long>()
+    private inline fun <T> withSlot(dir: File, action: () -> T): T = maintenanceLock.read {
+        synchronized(slotLocks[(dir.name.hashCode() and Int.MAX_VALUE) % slotLocks.size], action)
+    }
+
+    private fun chunkFile(dir: File, generation: Long, index: Int) = File(dir, "chunk-$generation-$index.bin")
+
+    private fun digest(bytes: ByteArray, start: Int = 0, length: Int = bytes.size): String {
+        val sha = MessageDigest.getInstance("SHA-256")
+        sha.update(bytes, start, length)
+        return buildString(64) {
+            for (byte in sha.digest()) {
+                val value = byte.toInt() and 0xff
+                append(HEX[value ushr 4])
+                append(HEX[value and 15])
+            }
+        }
+    }
 
     private fun fnv1a64(bytes: ByteArray, initialHash: Long = -0x340d631b7bdddcdbL): Long {
         var h = initialHash
@@ -103,6 +121,13 @@ internal class ConversationSnapshotCache(
     /** 保存指纹快照并切分定长分块；按用户提问轮次边界对齐切窗，确保末轮结构与权威加载完全一致，杜绝水合换页闪跳。 */
     fun save(key: ConversationKey, state: ConversationState): Boolean {
         if (state.items.isEmpty() || state.running) return false
+        val dir = slotDir(key)
+        val saved = withSlot(dir) { saveLocked(dir, key, state) }
+        if (saved) pruneOldestSnapshotsIfNeeded(dir)
+        return saved
+    }
+
+    private fun saveLocked(dir: File, key: ConversationKey, state: ConversationState): Boolean {
         val slice = alignSnapshotSlice(state.items, maxItemsPerSnapshot)
         val sliceUserIds = slice.asSequence().filterIsInstance<TimelineItem.UserMessage>().mapTo(HashSet()) { it.id }
         val filteredDurations = state.turnDurations.filterKeys { it in sliceUserIds }
@@ -113,40 +138,19 @@ internal class ConversationSnapshotCache(
             .put("durations", JSONObject().apply { filteredDurations.forEach { (k, v) -> put(k, v) } })
             .toString()
         val fp = fnv1a64(payloadBytes, fnv1a64(metaJson.toByteArray(Charsets.UTF_8)))
-        if (savedFingerprints[key.route] == fp) return false
-
-        val dir = slotDir(key)
         val headerFile = File(dir, HEADER_FILE)
-        if (headerFile.isFile) {
-            val diskFp = runCatching { JSONObject(headerFile.readText(Charsets.UTF_8)).optLong("fingerprint", Long.MIN_VALUE) }
-                .getOrDefault(Long.MIN_VALUE)
-            if (diskFp == fp) {
-                savedFingerprints[key.route] = fp
-                return false
-            }
-        }
-
-        val chunkCount = ((payloadBytes.size + chunkSizeBytes - 1) / chunkSizeBytes).coerceAtLeast(1)
-        if (!dir.exists()) dir.mkdirs()
-
+        val previous = if (headerFile.isFile) runCatching { JSONObject(headerFile.readText()) }.getOrNull() else null
+        if (previous?.optInt("version") == SCHEMA_VERSION && previous.optLong("fingerprint") == fp) return false
+        val generation = Math.addExact(previous?.optLong("generation", 0L) ?: 0L, 1L)
+        val chunkCount = (payloadBytes.size - 1) / chunkSizeBytes + 1
+        if (chunkCount > MAX_CHUNKS) return false
+        dir.mkdirs()
+        val chunks = JSONArray()
         for (idx in 0 until chunkCount) {
             val start = idx * chunkSizeBytes
-            val end = (start + chunkSizeBytes).coerceAtMost(payloadBytes.size)
-            val tmp = File(dir, "chunk-$idx.tmp")
-            val dst = File(dir, "chunk-$idx.bin")
-            tmp.outputStream().use { out -> out.write(payloadBytes, start, end - start) }
-            if (!tmp.renameTo(dst)) {
-                dst.writeBytes(payloadBytes.copyOfRange(start, end))
-                tmp.delete()
-            }
-        }
-        // 清理多余旧分块
-        var stale = chunkCount
-        while (true) {
-            val f = File(dir, "chunk-$stale.bin")
-            if (!f.exists()) break
-            f.delete()
-            stale++
+            val length = minOf(chunkSizeBytes, payloadBytes.size - start)
+            chunkFile(dir, generation, idx).outputStream().use { it.write(payloadBytes, start, length) }
+            chunks.put(JSONObject().put("length", length).put("sha256", digest(payloadBytes, start, length)))
         }
 
         val now = System.currentTimeMillis()
@@ -156,7 +160,8 @@ internal class ConversationSnapshotCache(
             .put("route", key.route)
             .put("fingerprint", fp)
             .put("completeBlocks", slice.size)
-            .put("chunkCount", chunkCount)
+            .put("generation", generation)
+            .put("chunks", chunks)
             .put("updatedAtMs", now)
             .put("model", state.model ?: JSONObject.NULL)
             .put("historyCursor", state.historyCursor ?: JSONObject.NULL)
@@ -164,37 +169,41 @@ internal class ConversationSnapshotCache(
             .toString()
         val tmpHeader = File(dir, "$HEADER_FILE.tmp")
         tmpHeader.writeText(headerJson, Charsets.UTF_8)
-        if (!tmpHeader.renameTo(headerFile)) {
-            headerFile.writeText(headerJson, Charsets.UTF_8)
-            tmpHeader.delete()
-        }
-        savedFingerprints[key.route] = fp
-        pruneOldestSnapshotsIfNeeded()
+        check(tmpHeader.renameTo(headerFile)) { "Unable to publish snapshot manifest" }
+        dir.listFiles()?.filter { it.name.startsWith("chunk-") && !it.name.startsWith("chunk-$generation-") }
+            ?.forEach { it.delete() }
         return true
     }
 
     /** 顺序重组定长分块并校验版本，失败或损坏返回 null 以便优雅降级至常规加载。 */
     fun load(key: ConversationKey): ConversationSnapshot? {
         val dir = slotDir(key)
+        return withSlot(dir) { loadLocked(dir, key) }
+    }
+
+    private fun loadLocked(dir: File, key: ConversationKey): ConversationSnapshot? {
         val headerFile = File(dir, HEADER_FILE)
         if (!headerFile.isFile) return null
         return runCatching {
             val header = JSONObject(headerFile.readText(Charsets.UTF_8))
-            if (header.optInt("version", -1) != SCHEMA_VERSION) return null
-            if (header.optString("route") != key.route) return null
-            val chunkCount = header.optInt("chunkCount", 0)
-            if (chunkCount <= 0 || chunkCount > MAX_CHUNKS) return null
+            require(header.getInt("version") == SCHEMA_VERSION && header.getString("route") == key.route)
+            val generation = header.getLong("generation")
+            val chunks = header.getJSONArray("chunks")
+            require(generation > 0 && chunks.length() in 1..MAX_CHUNKS)
             val baos = ByteArrayOutputStream()
-            for (idx in 0 until chunkCount) {
-                val f = File(dir, "chunk-$idx.bin")
-                if (!f.isFile) return null
-                baos.write(f.readBytes())
+            for (idx in 0 until chunks.length()) {
+                val chunk = chunks.getJSONObject(idx)
+                val length = chunk.getInt("length")
+                val file = chunkFile(dir, generation, idx)
+                require(length in 1..chunkSizeBytes && file.length() == length.toLong())
+                val bytes = file.readBytes()
+                require(bytes.size == length && digest(bytes) == chunk.getString("sha256"))
+                baos.write(bytes)
             }
             val arr = JSONArray(baos.toString(Charsets.UTF_8.name()))
             val items = deserializeItems(arr)
-            if (items.isEmpty()) return null
-            val fp = header.optLong("fingerprint", computeFingerprint(items))
-            savedFingerprints[key.route] = fp
+            require(items.isNotEmpty())
+            val fp = header.getLong("fingerprint")
             headerFile.setLastModified(System.currentTimeMillis())
             val restoredDurations = buildMap<String, Long> {
                 val durObj = header.optJSONObject("turnDurations")
@@ -216,19 +225,18 @@ internal class ConversationSnapshotCache(
                 turnDurations = restoredDurations,
                 historyCursor = header.optString("historyCursor").takeIf { it.isNotBlank() && it != "null" },
             )
-        }.getOrNull()
+        }.onFailure { dir.deleteRecursively() }.getOrNull()
     }
 
     fun delete(key: ConversationKey) {
-        savedFingerprints.remove(key.route)
-        runCatching { slotDir(key).deleteRecursively() }
+        val dir = slotDir(key)
+        withSlot(dir) { dir.deleteRecursively() }
     }
 
     /** 彻底清理某个 Agent / 克隆体名下的全部快照缓存（零残留）。 */
-    fun purgeEngine(engineId: String) {
+    fun purgeEngine(engineId: String): Unit = maintenanceLock.write {
         val prefix = "$engineId/"
-        savedFingerprints.keys.filter { it.startsWith(prefix) }.forEach { savedFingerprints.remove(it) }
-        val dirs = rootDir.listFiles { f -> f.isDirectory } ?: return
+        val dirs = rootDir.listFiles { f -> f.isDirectory } ?: return@write
         for (d in dirs) {
             val route = runCatching {
                 val h = File(d, HEADER_FILE)
@@ -246,10 +254,10 @@ internal class ConversationSnapshotCache(
         return File(rootDir, hex)
     }
 
-    private fun pruneOldestSnapshotsIfNeeded() {
-        val dirs = rootDir.listFiles { f -> f.isDirectory } ?: return
-        if (dirs.size <= maxCachedConversations) return
-        dirs.sortedBy { File(it, HEADER_FILE).lastModified() }
+    private fun pruneOldestSnapshotsIfNeeded(committed: File): Unit = maintenanceLock.write {
+        val dirs = rootDir.listFiles { f -> f.isDirectory } ?: return@write
+        if (dirs.size <= maxCachedConversations) return@write
+        dirs.sortedWith(compareBy<File> { File(it, HEADER_FILE).lastModified() }.thenBy { it == committed })
             .take(dirs.size - maxCachedConversations)
             .forEach { runCatching { it.deleteRecursively() } }
     }
@@ -352,13 +360,17 @@ internal class ConversationSnapshotCache(
                     turnId = optStr(o, "turnId"),
                     durationMs = optLong(o, "dur"),
                 )
-                "agent" -> TimelineItem.AgentMessage(
-                    id = id,
-                    text = o.optString("text"),
-                    streaming = false,
-                    phase = optStr(o, "phase"),
-                    delivery = optStr(o, "delivery"),
-                )
+                "agent" -> {
+                    out.addAll(
+                        normalizeSoftErrorAgentMessage(
+                            id = id,
+                            text = o.optString("text"),
+                            phase = optStr(o, "phase"),
+                            delivery = optStr(o, "delivery"),
+                        ),
+                    )
+                    continue
+                }
                 "reasoning" -> TimelineItem.Reasoning(
                     id = id,
                     text = o.optString("text"),
@@ -430,7 +442,15 @@ internal class ConversationSnapshotCache(
                         status = optStatus(o, "st"),
                     )
                 }
-                "notice" -> TimelineItem.Notice(id = id, text = o.optString("text"), error = o.optBoolean("err", false))
+                "notice" -> {
+                    val isErr = o.optBoolean("err", false)
+                    val rawText = o.optString("text")
+                    TimelineItem.Notice(
+                        id = id,
+                        text = if (isErr) stripSoftErrorPrefix(rawText).ifBlank { rawText } else rawText,
+                        error = isErr,
+                    )
+                }
                 else -> continue
             }
             out += item
@@ -439,7 +459,10 @@ internal class ConversationSnapshotCache(
     }
 
     companion object {
-        private const val SCHEMA_VERSION = 2
+        private val maintenanceLock = ReentrantReadWriteLock()
+        private val slotLocks = Array(64) { Any() }
+        private const val HEX = "0123456789abcdef"
+        private const val SCHEMA_VERSION = 3
         private const val HEADER_FILE = "header.json"
         private const val DEFAULT_CHUNK_BYTES = 256 * 1024
         private const val MAX_CHUNKS = 64

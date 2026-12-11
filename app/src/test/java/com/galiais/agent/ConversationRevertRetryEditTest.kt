@@ -18,6 +18,8 @@ import com.galiais.agent.ui.SendBlockReason
 import com.galiais.agent.ui.computeComposerState
 import com.galiais.agent.ui.countChatTimelineRows
 import com.galiais.agent.ui.groupIntoTurnBlocks
+import com.galiais.agent.ui.remapTraceChoicesForMigration
+import java.io.File
 import java.nio.file.Files
 import java.util.Base64
 import org.junit.Assert.assertEquals
@@ -220,5 +222,41 @@ class ConversationRevertRetryEditTest {
         )
         // user_msg (1) + notice (1) + turn_footer for image-only retry (1) = 3
         assertEquals(3, rows)
+    }
+
+    @Test
+    fun `migrated chat handoff remaps trace choices and consumes once for zero-flash reveal`() {
+        ChatTimelinePrepCache.clearForTests()
+        val newKey = ConversationKey(EngineKind.CLAUDE, "forked-reveal-route")
+        val oldTraces = mapOf("old-u1" to true, "old-u2" to false, "unmapped" to true)
+        val idMap = mapOf("old-u1" to "new-u1", "old-u2" to "new-u2")
+
+        assertEquals(
+            mapOf("new-u1" to true, "new-u2" to false, "unmapped" to true),
+            remapTraceChoicesForMigration(oldTraces, idMap),
+        )
+
+        ChatTimelinePrepCache.recordMigratedHandoff(newKey, oldTraces, idMap)
+        val first = ChatTimelinePrepCache.consumeMigratedHandoff(newKey)
+        assertNotNull(first)
+        assertEquals(true, first!!.traceChoices["new-u1"])
+        assertEquals(false, first.traceChoices["new-u2"])
+        // 一次性消费，防止后续重新进入同一路由误用陈旧迁移状态
+        assertNull(ChatTimelinePrepCache.consumeMigratedHandoff(newKey))
+        ChatTimelinePrepCache.clearForTests()
+    }
+
+    @Test
+    fun `watchdog script installs baseline dm before launch and avoids early dex2oat cpu storm`() {
+        val candidates = listOf(
+            File("runtime/self-update-watchdog.sh"),
+            File("../runtime/self-update-watchdog.sh"),
+        )
+        val scriptFile = candidates.firstOrNull { it.isFile }
+        assertNotNull("Expected runtime/self-update-watchdog.sh", scriptFile)
+        val script = scriptFile!!.readText(Charsets.UTF_8)
+        assertTrue("watchdog should support multi-file pm install with base.dm", script.contains("pm_install_with_optional_dm"))
+        assertTrue("watchdog should write base.dm during install session", script.contains("base.dm"))
+        assertFalse("watchdog must not trigger dex2oat 2s after launch while user enters chat", script.contains("sleep 2\n                    cmd package compile"))
     }
 }

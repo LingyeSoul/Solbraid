@@ -14,7 +14,11 @@ data class EditorDraft(
     val encodingId: String,
     val lineEndingName: String,
     val updatedAtMs: Long,
-)
+) {
+    fun conflictsWith(revision: String): Boolean = FileRevision.decode(revision)?.let {
+        !TargetWrites.matches(baseRevision, it)
+    } ?: true
+}
 
 /**
  * 编辑器本地草稿持久库（`files/editor-drafts/<sha1>.json`）：
@@ -23,7 +27,7 @@ data class EditorDraft(
  */
 object EditorDraftStore {
     private const val DIR_NAME = "editor-drafts"
-    private const val MAX_SINGLE_DRAFT_BYTES = 2 * 1024 * 1024
+    internal const val MAX_SINGLE_DRAFT_BYTES = 2 * 1024 * 1024
     private const val MAX_TOTAL_DRAFT_BYTES = 20L * 1024 * 1024
 
     fun draftDir(context: Context): File = File(context.filesDir, DIR_NAME).apply { mkdirs() }
@@ -53,7 +57,7 @@ object EditorDraftStore {
         encoding: TextEncoding,
         lineEnding: LineEnding,
     ): Boolean {
-        if (draftText.toByteArray(Charsets.UTF_8).size > MAX_SINGLE_DRAFT_BYTES) return false
+        if (draftText.length > MAX_SINGLE_DRAFT_BYTES || draftText.toByteArray(Charsets.UTF_8).size > MAX_SINGLE_DRAFT_BYTES) return false
         dir.mkdirs()
         val obj = JSONObject()
             .put("scopeId", ref.scope.id)
@@ -64,13 +68,10 @@ object EditorDraftStore {
             .put("lineEndingName", lineEnding.name)
             .put("updatedAtMs", System.currentTimeMillis())
         val target = draftFile(dir, ref)
-        val tmp = File(dir, ".${target.name}.tmp")
+        val tmp = runCatching { File.createTempFile(".draft-", ".tmp", dir) }.getOrElse { return false }
         return runCatching {
             tmp.writeText(obj.toString(), Charsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                target.writeText(obj.toString(), Charsets.UTF_8)
-                tmp.delete()
-            }
+            LocalFsHelper.replaceAtomically(tmp, target)
             pruneDir(dir, keepFile = target)
             true
         }.getOrElse {

@@ -7,6 +7,8 @@ import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 
+class TextEncodingException(message: String) : IllegalArgumentException(message)
+
 /** 支持的文本编码选项。 */
 enum class TextEncoding(val id: String, val label: String, val charsetName: String, val withBom: Boolean = false) {
     UTF_8("utf-8", "UTF-8", "UTF-8", false),
@@ -69,6 +71,7 @@ data class TextPageChunk(
     val totalPages: Int,
     val startLineNumber: Int = 1,
     val lineCount: Int = 0,
+    val rangeSha256: String = "",
 )
 
 /** 超大文件稀疏行号索引（每 strideBytes 建立 1 个锚点，100MB 仅占用 < 4KB 内存）。 */
@@ -283,14 +286,16 @@ object TextCodec {
     }
 
     fun sha256File(file: File): String {
+        return file.inputStream().use { sha256Stream(it) }
+    }
+
+    internal fun sha256Stream(input: java.io.InputStream): String {
         val md = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(65_536)
-        file.inputStream().use { input ->
-            while (true) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                md.update(buf, 0, n)
-            }
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            md.update(buf, 0, n)
         }
         return md.digest().joinToString("") { "%02x".format(it) }
     }
@@ -359,7 +364,24 @@ object TextCodec {
             normalized += "\n"
         }
         val finalText = if (lineEnding == LineEnding.CRLF) normalized.replace("\n", "\r\n") else normalized
-        val body = finalText.toByteArray(encoding.charset())
+        val charset = Charset.forName(encoding.charsetName)
+        val input = java.nio.CharBuffer.wrap(finalText)
+        fun encodingFailure(index: Int): Nothing {
+            val code = finalText.codePointAt(index).toString(16).uppercase()
+            throw TextEncodingException("${encoding.label} 无法无损编码 U+$code（输出文本 UTF-16 偏移 $index），请检查字符或改选 UTF-8")
+        }
+        val encoded = try {
+            charset.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).encode(input)
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            encodingFailure(input.position())
+        }
+        // Some legacy encoders accept aliases that decode to a different character.
+        val decoded = charset.decode(encoded.asReadOnlyBuffer())
+        for (index in finalText.indices) {
+            if (index >= decoded.length || finalText[index] != decoded[index]) encodingFailure(index)
+        }
+        val body = ByteArray(encoded.remaining()).also { encoded.get(it) }
         if (!includeBom) return body
         val bom = when (encoding) {
             TextEncoding.UTF_8_BOM -> byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
@@ -485,6 +507,40 @@ object TextCodec {
         }
     }
 
+    private fun pageBoundary(raf: RandomAccessFile, raw: Long, total: Long, encoding: TextEncoding): Long {
+        if (raw <= 0L || raw >= total) return raw.coerceIn(0L, total)
+        val start = if (isUtf16(encoding)) raw - raw % 2L else raw
+        raf.seek(start)
+        val probe = ByteArray(minOf(4096L, total - start).toInt())
+        val got = readFully(raf, probe, probe.size)
+        var previous: Byte = 0
+        for (i in 0 until got) {
+            if (endsLineFeed(probe[i], previous, start + i, encoding)) return start + i + 1
+            previous = probe[i]
+        }
+        var end = start + got
+        if (end == total) return end
+        if (isUtf16(encoding)) {
+            end -= end % 2L
+            if (end >= 2L) {
+                raf.seek(end - 2)
+                val a = raf.readUnsignedByte()
+                val b = raf.readUnsignedByte()
+                val unit = if (encoding == TextEncoding.UTF_16_LE) a or (b shl 8) else (a shl 8) or b
+                if (unit in 0xD800..0xDBFF) end -= 2
+            }
+        } else if (encoding == TextEncoding.UTF_8 || encoding == TextEncoding.UTF_8_BOM) {
+            raf.seek(end)
+            var next = raf.read()
+            while (end > start && (next and 0xC0) == 0x80) {
+                end--
+                raf.seek(end)
+                next = raf.read()
+            }
+        }
+        return end
+    }
+
     /**
      * 按页读取文本；相邻页共享同一边界算法，UTF-16 按码元和代理对对齐。
      */
@@ -499,56 +555,22 @@ object TextCodec {
         val totalPages = ((total + pageBytes - 1) / pageBytes).toInt().coerceAtLeast(1)
         val safePage = pageIndex.coerceIn(0, totalPages - 1)
         if (total == 0L) {
-            return TextPageChunk("", 0L, 0L, 0L, 0, 1, startLineNumber = 1, lineCount = 1)
+            return TextPageChunk("", 0L, 0L, 0L, 0, 1, startLineNumber = 1, lineCount = 1, rangeSha256 = sha256Hex(byteArrayOf()))
         }
         val rawStart = safePage.toLong() * pageBytes
         val rawEnd = minOf(total, rawStart + pageBytes)
-        val maxLookAhead = 4096
 
         var alignedStart = rawStart
         var alignedEnd = rawEnd
         RandomAccessFile(file, "r").use { raf ->
-            fun boundary(raw: Long): Long {
-                if (raw <= 0L || raw >= total) return raw.coerceIn(0L, total)
-                val start = if (isUtf16(encoding)) raw - raw % 2L else raw
-                raf.seek(start)
-                val probe = ByteArray(minOf(maxLookAhead.toLong(), total - start).toInt())
-                val got = readFully(raf, probe, probe.size)
-                var previous: Byte = 0
-                for (i in 0 until got) {
-                    if (endsLineFeed(probe[i], previous, start + i, encoding)) return start + i + 1
-                    previous = probe[i]
-                }
-                var end = start + got
-                if (end == total) return end
-                if (isUtf16(encoding)) {
-                    end -= end % 2L
-                    if (end >= 2L) {
-                        raf.seek(end - 2)
-                        val a = raf.readUnsignedByte()
-                        val b = raf.readUnsignedByte()
-                        val unit = if (encoding == TextEncoding.UTF_16_LE) a or (b shl 8) else (a shl 8) or b
-                        if (unit in 0xD800..0xDBFF) end -= 2
-                    }
-                } else if (encoding == TextEncoding.UTF_8 || encoding == TextEncoding.UTF_8_BOM) {
-                    raf.seek(end)
-                    var next = raf.read()
-                    while (end > start && (next and 0xC0) == 0x80) {
-                        end--
-                        raf.seek(end)
-                        next = raf.read()
-                    }
-                }
-                return end
-            }
-            alignedStart = boundary(rawStart)
-            alignedEnd = boundary(rawEnd)
+            alignedStart = pageBoundary(raf, rawStart, total, encoding)
+            alignedEnd = pageBoundary(raf, rawEnd, total, encoding)
             if (alignedStart > alignedEnd) alignedStart = alignedEnd
             val readLen = (alignedEnd - alignedStart).toInt().coerceAtLeast(0)
             val buf = ByteArray(readLen)
             if (readLen > 0) {
                 raf.seek(alignedStart)
-                readFully(raf, buf, readLen)
+                raf.readFully(buf)
             }
             val bomBytes = if (alignedStart == 0L && encoding == TextEncoding.UTF_8_BOM &&
                 buf.size >= 3 && buf[0] == 0xEF.toByte() && buf[1] == 0xBB.toByte() && buf[2] == 0xBF.toByte()
@@ -571,6 +593,7 @@ object TextCodec {
                 totalPages = totalPages,
                 startLineNumber = startLine,
                 lineCount = linesInChunk.coerceAtLeast(1),
+                rangeSha256 = sha256Hex(buf),
             )
         }
     }
@@ -593,56 +616,48 @@ object TextCodec {
         val hits = mutableListOf<LargeSearchHit>()
         val charset = encoding.charset()
         var lineNo = 1
-        var byteOffset = 0L
+        var lineStart = 0L
+        var offset = 0L
+        var previous: Byte = 0
         val lineBuf = java.io.ByteArrayOutputStream(256)
         val chunk = ByteArray(65_536)
+        fun appendPrefix(start: Int, end: Int) {
+            lineBuf.write(chunk, start, minOf(end - start, 256 * 1024 - lineBuf.size()))
+        }
+        fun checkLine() {
+            var text = String(lineBuf.toByteArray(), charset).trimEnd('\r', '\n')
+            if (lineStart == 0L) text = text.removePrefix("\uFEFF")
+            if (regex?.containsMatchIn(text) ?: text.contains(query, ignoreCase = !caseSensitive)) {
+                var page = (lineStart / pageBytes).toInt()
+                if (page > 0) RandomAccessFile(file, "r").use { raf ->
+                    while (page > 0 && pageBoundary(raf, page.toLong() * pageBytes, raf.length(), encoding) > lineStart) page--
+                }
+                hits += LargeSearchHit(lineNo, lineStart, page, text.trim().take(160))
+            }
+        }
         file.inputStream().use { input ->
             while (hits.size < maxHits) {
                 val n = input.read(chunk)
                 if (n <= 0) break
-                var segStart = 0
+                var start = 0
                 for (i in 0 until n) {
-                    if (chunk[i] == '\n'.code.toByte()) {
-                        lineBuf.write(chunk, segStart, i - segStart)
-                        val lineBytesLen = lineBuf.size() + 1L
-                        val text = String(lineBuf.toByteArray(), charset).trimEnd('\r')
-                        val matched = if (regex != null) regex.containsMatchIn(text) else text.contains(query, ignoreCase = !caseSensitive)
-                        if (matched) {
-                            hits += LargeSearchHit(
-                                lineNumber = lineNo,
-                                byteOffset = byteOffset,
-                                pageIndex = (byteOffset / pageBytes).toInt(),
-                                previewLine = text.trim().take(160),
-                            )
-                            if (hits.size >= maxHits) break
-                        }
-                        byteOffset += lineBytesLen
+                    val lf = endsLineFeed(chunk[i], previous, offset + i, encoding)
+                    previous = chunk[i]
+                    if (lf) {
+                        appendPrefix(start, i + 1)
+                        checkLine()
+                        lineStart = offset + i + 1
                         lineNo++
                         lineBuf.reset()
-                        segStart = i + 1
+                        start = i + 1
+                        if (hits.size == maxHits) break
                     }
                 }
-                if (segStart < n && hits.size < maxHits) {
-                    if (lineBuf.size() < 256 * 1024) {
-                        lineBuf.write(chunk, segStart, n - segStart)
-                    } else {
-                        byteOffset += (n - segStart)
-                    }
-                }
+                if (hits.size < maxHits) appendPrefix(start, n)
+                offset += n
             }
         }
-        if (hits.size < maxHits && lineBuf.size() > 0) {
-            val text = String(lineBuf.toByteArray(), charset).trimEnd('\r')
-            val matched = if (regex != null) regex.containsMatchIn(text) else text.contains(query, ignoreCase = !caseSensitive)
-            if (matched) {
-                hits += LargeSearchHit(
-                    lineNumber = lineNo,
-                    byteOffset = byteOffset,
-                    pageIndex = (byteOffset / pageBytes).toInt(),
-                    previewLine = text.trim().take(160),
-                )
-            }
-        }
+        if (hits.size < maxHits && lineStart < offset) checkLine()
         return hits
     }
 

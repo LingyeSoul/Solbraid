@@ -9,10 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -28,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.ui.ds.SolLinearProgress
 import kotlinx.coroutines.launch
 
 /** 三端原生超低延迟程序本机交叉编译与 SSH 自动部署面板。 */
@@ -64,11 +62,12 @@ fun ComputerUseBuildTab(
                     Text(p.message.ifBlank { p.stage }, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = G.ink, modifier = Modifier.weight(1f))
                     Text("${p.percent.coerceIn(0, 100)}%", fontFamily = Mono, style = MaterialTheme.typography.labelSmall, color = G.accent)
                 }
-                LinearProgressIndicator(
-                    progress = { (p.percent.coerceIn(0, 100) / 100f) },
+                SolLinearProgress(
+                    progress = p.percent.coerceIn(0, 100) / 100f,
                     modifier = Modifier.fillMaxWidth(),
                     color = G.accent,
                     trackColor = G.surface,
+                    height = 5.dp,
                 )
             }
         }

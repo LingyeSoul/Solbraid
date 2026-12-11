@@ -744,7 +744,7 @@ fun SftpBrowserSheet(
                                             })
                                             GaliaisMenuRow("重命名", icon = GaliaisIcons.FilePen, onClick = { rowMenu = false; entryAction = "rename"; actionEntry = entry })
                                             GaliaisMenuRow("修改权限", icon = GaliaisIcons.ShieldCheck, onClick = { rowMenu = false; entryAction = "chmod"; actionEntry = entry })
-                                            Hairline(Modifier.padding(vertical = 2.dp))
+                                            MenuDivider()
                                             GaliaisMenuRow("删除", icon = GaliaisIcons.Trash, danger = true, onClick = { rowMenu = false; entryAction = "delete"; actionEntry = entry })
                                         }
                                     }

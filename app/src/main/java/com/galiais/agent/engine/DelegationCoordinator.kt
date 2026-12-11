@@ -487,6 +487,13 @@ internal fun formatDelegationResultForParent(
  * - 默认继承父会话的 Agent、服务商、模型、推理强度与权限策略，同时支持用户通过设置/面板或审批卡即时指定 Agent 与模型；
  * - 支持同会话最多 6 个子代理并行、同引擎隔离派生（深度固定为 1）、`resume_session_id` 上下文续跑与实时遥测。
  */
+internal suspend fun interruptDelegatedChild(interrupt: suspend () -> Unit): String? = try {
+    interrupt()
+    null
+} catch (failure: Exception) {
+    failure.message ?: "中断未确认"
+}
+
 class DelegationCoordinator(private val repo: ConversationRepository) {
     private class ActiveRun(
         val parent: ConversationKey,
@@ -531,8 +538,15 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
     private val resumeReservations = mutableMapOf<ConversationKey, ActiveRun>()
     private val accepted = mutableSetOf<String>()
     private val pendingConfigs = mutableMapOf<String, DelegationApprovalSnapshot>()
-    private val preparing = mutableMapOf<String, Pair<ConversationKey, Job>>()
-    private val uncertainInterrupts = mutableSetOf<ConversationKey>()
+    internal class Preparing(val parent: ConversationKey, val requestId: Any, val reply: (String) -> Unit) {
+        val completed = CompletableDeferred<Unit>()
+        lateinit var job: Job
+        fun fail(reason: String) { if (completed.complete(Unit)) reply(reason) }
+        fun cancel() { fail("用户取消了准备中的委派"); job.cancel() }
+    }
+    private val preparing = mutableMapOf<String, Preparing>()
+    private val uncertainInterrupts = mutableMapOf<ConversationKey, ConversationKey>()
+    private fun occupiedSlots(parent: ConversationKey) = active.values.count { it.parent == parent } + uncertainInterrupts.values.count { it == parent }
 
     internal fun approvalSnapshot(request: PendingRequest.Delegation): DelegationApprovalSnapshot? =
         pendingConfigs["${request.engine.id}:${request.requestId}"]
@@ -619,19 +633,25 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 respond(from, requestId, "子代理正在运行或处理其他操作，请稍后重试", false)
                 return
             }
-            val job = repo.scope.launch(start = CoroutineStart.LAZY) {
+            val entry = Preparing(parent, requestId) { reason -> respond(from, requestId, reason, false) }
+            entry.job = repo.scope.launch(start = CoroutineStart.LAZY) {
                 try {
                     repo.loadForDelegation(resumeKey)
                     currentCoroutineContext().ensureActive()
                     check(repo.state(resumeKey)?.loaded == true) { "子代理上下文尚未加载" }
-                    preparing.remove(token)
+                    preparing.remove(token, entry)
                     requested(from, requestId, parent, target, task, cwd, description, model, effort, serviceTier, resumeSessionId)
-                } catch (cancel: CancellationException) { throw cancel }
-                catch (error: Exception) { respond(from, requestId, "恢复子代理失败：${error.message}", false) }
-                finally { preparing.remove(token, parent to currentCoroutineContext()[Job]!!) }
+                    entry.completed.complete(Unit)
+                } catch (cancel: CancellationException) { entry.fail("准备中的委派已取消"); throw cancel }
+                catch (error: Exception) { entry.fail("恢复子代理失败：" + error.message) }
+                finally { preparing.remove(token, entry) }
             }
-            preparing[token] = parent to job
-            job.start()
+            preparing[token] = entry
+            entry.job.invokeOnCompletion { cause ->
+                if (cause != null) entry.fail("准备中的委派已取消")
+                preparing.remove(token, entry)
+            }
+            entry.job.start()
             return
         }
         val launchConfig = if (resumedState != null) {
@@ -663,7 +683,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             respond(from, requestId, "未找到属于当前父会话且目标匹配的子代理会话", false)
             return
         }
-        val activeCount = parent?.let { p -> active.values.count { it.parent == p } } ?: 0
+        val activeCount = parent?.let(::occupiedSlots) ?: 0
         val targetAvailable = isTargetAvailable(resolvedTarget)
         val allowCustomOpts = !launchConfig.providerId.isNullOrEmpty()
         val reason = validateDelegationRequest(
@@ -785,7 +805,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
     }
 
     private fun startRun(parent: ConversationKey, request: PendingRequest.Delegation, launchConfig: DelegationLaunchConfig, manuallyApproved: Boolean = false) {
-        val activeCount = active.values.count { it.parent == parent }
+        val activeCount = occupiedSlots(parent)
         if (activeCount >= MAX_CONCURRENT_DELEGATIONS_PER_PARENT) {
             respond(request.engine, request.requestId, "当前会话并行委派数已达上限（最多 $MAX_CONCURRENT_DELEGATIONS_PER_PARENT 个），请稍后重试", false)
             return
@@ -850,7 +870,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             active.values.filter { it.parent == parent }.toList()
         }
         if (itemId == null) {
-            preparing.values.filter { it.first == parent }.forEach { it.second.cancel() }
+            preparing.values.filter { it.parent == parent }.forEach { it.cancel() }
             val pending = repo.requests.value.filterIsInstance<PendingRequest.Delegation>()
                 .filter { it.conversation == parent }
             for (req in pending) {
@@ -874,12 +894,10 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                     if (entry.invalidated) continue
                     var interruptError: String? = null
                     entry.child?.let { child ->
-                        try {
-                            repo.adapter(child.engine).interrupt(child)
-                            uncertainInterrupts -= child
-                        } catch (error: Exception) {
-                            if (!entry.invalidated) uncertainInterrupts += child
-                            interruptError = error.message ?: "中断未确认"
+                        interruptError = interruptDelegatedChild { repo.adapter(child.engine).interrupt(child) }
+                        if (interruptError == null) uncertainInterrupts -= child
+                        else if (!entry.invalidated) {
+                            uncertainInterrupts[child] = parent
                             repo.notify("子代理中断未确认：$interruptError；请再次停止或重连后续跑")
                         }
                     }
@@ -931,7 +949,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
     }
 
     fun reset() {
-        preparing.values.toList().forEach { it.second.cancel() }
+        preparing.values.toList().forEach { it.cancel() }
         preparing.clear()
         uncertainInterrupts.clear()
         for (entry in active.values.toList()) {
@@ -1282,9 +1300,9 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
 
     private fun respond(from: EngineKind, requestId: Any, text: String, success: Boolean) {
         try {
-            when (from.id) {
-                "codex" -> repo.codex.respondToolCall(requestId, text, success)
-                "claude" -> repo.claude.respondDelegation(requestId, text, success)
+            when {
+                from.isCodexFamily -> repo.codexFor(from).respondToolCall(requestId, text, success)
+                from.isClaudeFamily -> repo.claudeFor(from).respondDelegation(requestId, text, success)
                 else -> repo.runtime.hubRespond(requestId, jsonOf("ok" to success, "text" to text))
             }
         } catch (error: Exception) { repo.notify("无法回传委派结果：${error.message}") }

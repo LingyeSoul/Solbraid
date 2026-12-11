@@ -3,10 +3,19 @@
 (function (global) {
   "use strict";
 
+  if (global.location) {
+    const initial = new URLSearchParams(global.location.search);
+    if (initial.get("dark") === "1") document.documentElement.classList.add("dark");
+    const bg = initial.get("bg") || "";
+    if (/^#[0-9a-f]{6}$/i.test(bg)) document.documentElement.style.setProperty("--bg", bg);
+  }
+
   const stage = document.getElementById("stage");
+  const frameDocuments = new WeakMap();
   let lastPayload = null;
   let heightTimer = null;
 
+  const {sanitizeCssColor, sanitizeGeneratedSvg} = global.SolbraidMermaid;
   const PALETTE = ["#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16"];
 
   function esc(s) {
@@ -57,7 +66,8 @@
 
   window.addEventListener("message", ev => {
     const d = ev && ev.data;
-    if (!d || typeof d !== "object") return;
+    const frame = stage.querySelector("iframe.sandbox-frame");
+    if (!d || typeof d !== "object" || !frame || ev.source !== frame.contentWindow || !lastPayload || frameDocuments.get(frame) !== lastPayload.documentToken) return;
     if (d.type === "solbraid:height" && Number.isFinite(d.height) && d.height > 20) {
       const iframe = stage.querySelector("iframe.sandbox-frame");
       if (iframe) {
@@ -72,19 +82,21 @@
     } else if (d.type === "solbraid:console") {
       emitConsole(d.level, d.message);
     } else if (d.type === "solbraid:widget_action" && d.action) {
-      const act = String(d.action || "");
-      const pl = String(d.payload || "");
+      const act = d.action, pl = d.payload;
+      if (!["prompt", "copy", "notify"].includes(act) || typeof pl !== "string" || pl.length > 8000) return;
       try {
         if (global.SolbraidStudioBridge && typeof global.SolbraidStudioBridge.onWidgetAction === "function") {
-          global.SolbraidStudioBridge.onWidgetAction(act, pl);
+          global.SolbraidStudioBridge.onWidgetAction(lastPayload.documentToken, act, pl);
         } else if (global.SolbraidInlineBridge && typeof global.SolbraidInlineBridge.onWidgetAction === "function") {
-          global.SolbraidInlineBridge.onWidgetAction(act, pl);
+          global.SolbraidInlineBridge.onWidgetAction(lastPayload.documentToken, act, pl);
         }
       } catch {}
-    } else if (d.type === "solbraid:plugin_rpc" && d.reqId && d.method) {
+    } else if (d.type === "solbraid:plugin_rpc") {
+      if (typeof d.reqId !== "string" || !d.reqId || d.reqId.length > 128 ||
+          typeof d.method !== "string" || !/^[a-zA-Z0-9._-]{1,64}$/.test(d.method)) return;
       try {
-        if (global.SolbraidStudioBridge && typeof global.SolbraidStudioBridge.onPluginRpc === "function") {
-          global.SolbraidStudioBridge.onPluginRpc(String(d.reqId), String(d.method), JSON.stringify(d.params || {}));
+        if (lastPayload.pluginId && global.SolbraidPluginRpcBridge && typeof global.SolbraidPluginRpcBridge.onPluginRpc === "function") {
+          global.SolbraidPluginRpcBridge.onPluginRpc(lastPayload.documentToken, d.reqId, d.method, JSON.stringify(d.params || {}));
         } else {
           const iframe = stage.querySelector("iframe.sandbox-frame");
           iframe?.contentWindow?.postMessage({type: "solbraid:plugin_rpc_reply", reqId: d.reqId, ok: false, payload: "当前宿主未启用插件 RPC 桥"}, "*");
@@ -126,11 +138,22 @@
     })();<\/script>`;
   }
 
-  function renderHtml(content, dark, inlineMode, pluginId) {
-    stage.className = stage.className.replace(/\bpad\b/g, "").trim();
+  function mountSandbox(html, permissions) {
     const iframe = document.createElement("iframe");
     iframe.className = "sandbox-frame";
-    iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-modals");
+    iframe.setAttribute("sandbox", permissions);
+    frameDocuments.set(iframe, lastPayload.documentToken);
+    iframe.src = "artifact-sandbox.html";
+    iframe.addEventListener("load", () => {
+      iframe.contentWindow.postMessage({type: "solbraid:init", html}, "*");
+      reportHeight();
+    }, {once: true});
+    stage.innerHTML = "";
+    stage.appendChild(iframe);
+  }
+
+  function renderHtml(content, dark, inlineMode, pluginId) {
+    stage.className = stage.className.replace(/\bpad\b/g, "").trim();
     const themeVars = dark
       ? '<style>:root{--bg:#11141c;--surface:#191e2b;--ink:#eceff4;--muted:#94a3b8;--border:#2b3245;--accent:#60a5fa;}html{color-scheme:dark;}</style>'
       : '<style>:root{--bg:#ffffff;--surface:#f7f8fa;--ink:#14171f;--muted:#64748b;--border:#dfe3eb;--accent:#2563eb;}</style>';
@@ -150,10 +173,7 @@
     } else {
       html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${themeVars}${bridge}<style>*{box-sizing:border-box;}body{margin:${inlineMode ? "10px" : "16px"};background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans SC",sans-serif;line-height:1.55;}</style></head><body>${content}</body></html>`;
     }
-    iframe.srcdoc = html;
-    iframe.onload = () => reportHeight();
-    stage.innerHTML = "";
-    stage.appendChild(iframe);
+    mountSandbox(html, "allow-scripts allow-forms allow-modals");
   }
 
   const DANGEROUS_SVG_TAGS = new Set(["script", "foreignobject", "iframe", "object", "embed", "applet", "meta", "link", "base", "form"]);
@@ -282,7 +302,9 @@
   function renderMermaid(content, dark) {
     stage.classList.add("pad");
     const svg = global.SolbraidMermaid.render(content, dark);
-    mountZoomableSvg(svg);
+    const clean = sanitizeGeneratedSvg(svg);
+    if (clean) mountZoomableSvg(clean);
+    else renderCode(content);
   }
 
   function renderLatex(content, inlineMode) {
@@ -430,7 +452,7 @@
     return out;
   }
 
-  function renderReact(content, dark, inlineMode) {
+  function renderReact(content, dark, inlineMode, pluginId) {
     stage.className = stage.className.replace(/\bpad\b/g, "").trim();
     const compiled = transpileJsx(content);
     const fnMatch = /(?:function|const|let)\s+([A-Z][A-Za-z0-9_]*)\b/.exec(compiled);
@@ -439,7 +461,7 @@
     const safeCompiled = String(compiled || "")
       .replace(/<\/(script)/gi, "<\\/$1")
       .replace(/<!--/g, "<\\!--");
-    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${sandboxBridgeScript()}<style>
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${sandboxBridgeScript(pluginId)}<style>
       :root{--bg:${dark ? "#11141c" : "#ffffff"};--surface:${dark ? "#191e2b" : "#f7f8fa"};--ink:${dark ? "#eceff4" : "#14171f"};--muted:${dark ? "#94a3b8" : "#64748b"};--border:${dark ? "#2b3245" : "#dfe3eb"};--accent:${dark ? "#60a5fa" : "#2563eb"};}
       *{box-sizing:border-box;}
       body{margin:${inlineMode ? "10px" : "16px"};font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans SC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.5;}
@@ -604,13 +626,7 @@ ${safeCompiled}
       window.__SolbraidReactRuntime.useCallback
     );
     <\/script></body></html>`;
-    const iframe = document.createElement("iframe");
-    iframe.className = "sandbox-frame";
-    iframe.setAttribute("sandbox", "allow-scripts allow-forms");
-    iframe.srcdoc = html;
-    iframe.onload = () => reportHeight();
-    stage.innerHTML = "";
-    stage.appendChild(iframe);
+    mountSandbox(html, "allow-scripts allow-forms");
   }
 
 
@@ -627,7 +643,7 @@ ${safeCompiled}
         labels: labels.map(String),
         series: raw.series.map((s, idx) => ({
           name: String(s.name || `系列 ${idx + 1}`),
-          color: s.color || PALETTE[idx % PALETTE.length],
+          color: sanitizeCssColor(s.color, PALETTE[idx % PALETTE.length]),
           values: (s.values || s.data || []).map(v => typeof v === "object" && v !== null ? Number(v.value ?? v.y ?? 0) : Number(v)),
           points: Array.isArray(s.points) ? s.points : null,
         })),
@@ -642,7 +658,7 @@ ${safeCompiled}
         labels,
         series: raw.data.datasets.map((ds, idx) => ({
           name: String(ds.label || `系列 ${idx + 1}`),
-          color: Array.isArray(ds.backgroundColor) ? ds.backgroundColor[0] : (ds.borderColor || ds.backgroundColor || PALETTE[idx % PALETTE.length]),
+          color: sanitizeCssColor(Array.isArray(ds.backgroundColor) ? ds.backgroundColor[0] : (ds.borderColor || ds.backgroundColor), PALETTE[idx % PALETTE.length]),
           values: (ds.data || []).map(Number),
         })),
       };
@@ -665,7 +681,7 @@ ${safeCompiled}
         unit: String(raw.unit || ""),
         max: raw.max,
         labels: [String(raw.label || raw.title || "指标")],
-        series: [{name: String(raw.label || "数值"), color: raw.color || PALETTE[0], values: [raw.value]}],
+        series: [{name: String(raw.label || "数值"), color: sanitizeCssColor(raw.color, PALETTE[0]), values: [raw.value]}],
       };
     }
     return null;
@@ -928,11 +944,14 @@ ${safeCompiled}
       spec.series.forEach((s, idx) => {
         const chip = document.createElement("span");
         chip.className = "chart-legend-item" + (hidden.has(idx) ? " off" : "");
-        chip.innerHTML = `<span class="chart-dot" style="background:${s.color}"></span>${esc(s.name)}`;
+        const dot = document.createElement("span");
+        dot.className = "chart-dot";
+        dot.style.backgroundColor = s.color;
+        chip.append(dot, document.createTextNode(s.name));
         chip.onclick = () => { if (hidden.has(idx)) hidden.delete(idx); else hidden.add(idx); draw(); };
         legendEl.appendChild(chip);
       });
-      svgBox.innerHTML = buildChartSvg(spec, hidden, dark);
+      svgBox.innerHTML = sanitizeGeneratedSvg(buildChartSvg(spec, hidden, dark));
       svgBox.querySelectorAll(".chart-hit").forEach(el => {
         const show = () => {
           tipEl.textContent = el.getAttribute("data-tip") || "";
@@ -1164,7 +1183,7 @@ ${safeCompiled}
           i++;
           const code = buf.join("\n");
           if ((lang === "mermaid" || lang === "mmd") && global.SolbraidMermaid) {
-            out.push(`<div class="svg-wrap" style="margin:10px 0">${global.SolbraidMermaid.render(code, dark) || `<pre class="code-box">${esc(code)}</pre>`}</div>`);
+            out.push(`<div class="svg-wrap" style="margin:10px 0">${sanitizeGeneratedSvg(global.SolbraidMermaid.render(code, dark)) || `<pre class="code-box">${esc(code)}</pre>`}</div>`);
           } else if (lang === "svg") {
             out.push(`<div class="svg-wrap" style="margin:10px 0">${sanitizeSvgMarkup(code)}</div>`);
           } else if ((lang === "math" || lang === "latex" || lang === "tex") && global.SolbraidLatex) {
@@ -1349,17 +1368,23 @@ ${safeCompiled}
     const dark = Boolean(payload.dark);
     const inlineMode = Boolean(payload.inline);
     const viewportMode = String(payload.viewport || "auto");
-    setTheme(dark, inlineMode, viewportMode, payload.palette);
-    if (kind === "html") renderHtml(content, dark, inlineMode, payload.pluginId || "");
-    else if (kind === "svg") renderSvg(content);
-    else if (kind === "mermaid") renderMermaid(content, dark);
-    else if (kind === "chart") renderChart(content, dark);
-    else if (kind === "math") renderMath(content);
-    else if (kind === "latex") renderLatex(content, inlineMode);
-    else if (kind === "react") renderReact(content, dark, inlineMode);
-    else if (kind === "csv") renderCsv(content, dark);
-    else if (kind === "markdown") renderMarkdown(content, dark);
-    else renderCode(content);
+    try {
+      setTheme(dark, inlineMode, viewportMode, payload.palette);
+      if (kind === "html") renderHtml(content, dark, inlineMode, payload.pluginId || "");
+      else if (kind === "svg") renderSvg(content);
+      else if (kind === "mermaid") renderMermaid(content, dark);
+      else if (kind === "chart") renderChart(content, dark);
+      else if (kind === "math") renderMath(content);
+      else if (kind === "latex") renderLatex(content, inlineMode);
+      else if (kind === "react") renderReact(content, dark, inlineMode, payload.pluginId || "");
+      else if (kind === "csv") renderCsv(content, dark);
+      else if (kind === "markdown") renderMarkdown(content, dark);
+      else renderCode(content);
+    } catch (error) {
+      stage.innerHTML = "";
+      stage.className = "pad";
+      stage.innerHTML = `<div class="err-banner">${esc(kind)} 渲染失败：${esc(error.message || error)}</div>`;
+    }
     if (payload.id && prevId && payload.id !== prevId) {
       window.scrollTo(0, 0);
     }
@@ -1383,8 +1408,9 @@ ${safeCompiled}
       setTheme(Boolean(lastPayload && lastPayload.dark), Boolean(lastPayload && lastPayload.inline), vp, lastPayload && lastPayload.palette);
       reportHeight();
     },
-    resolvePluginRpc(reqId, ok, payload) {
+    resolvePluginRpc(token, reqId, ok, payload) {
       const iframe = stage.querySelector("iframe.sandbox-frame");
+      if (!lastPayload?.pluginId || lastPayload.documentToken !== token || frameDocuments.get(iframe) !== token) return;
       iframe?.contentWindow?.postMessage({type: "solbraid:plugin_rpc_reply", reqId, ok: Boolean(ok), payload}, "*");
     },
     transpileJsx,

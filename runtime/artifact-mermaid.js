@@ -7,7 +7,241 @@
   function esc(s) {
     return String(s || "")
       .replace(/&/g, "&amp;").replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  const SAFE_NAMED_COLORS = new Set([
+    "transparent", "currentcolor",
+    "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige", "bisque", "black",
+    "blanchedalmond", "blue", "blueviolet", "brown", "burlywood", "cadetblue", "chartreuse",
+    "chocolate", "coral", "cornflowerblue", "cornsilk", "crimson", "cyan", "darkblue", "darkcyan",
+    "darkgoldenrod", "darkgray", "darkgreen", "darkgrey", "darkkhaki", "darkmagenta", "darkolivegreen",
+    "darkorange", "darkorchid", "darkred", "darksalmon", "darkseagreen", "darkslateblue",
+    "darkslategray", "darkslategrey", "darkturquoise", "darkviolet", "deeppink", "deepskyblue",
+    "dimgray", "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen", "fuchsia",
+    "gainsboro", "ghostwhite", "gold", "goldenrod", "gray", "green", "greenyellow", "grey",
+    "honeydew", "hotpink", "indianred", "indigo", "ivory", "khaki", "lavender", "lavenderblush",
+    "lawngreen", "lemonchiffon", "lightblue", "lightcoral", "lightcyan", "lightgoldenrodyellow",
+    "lightgray", "lightgreen", "lightgrey", "lightpink", "lightsalmon", "lightseagreen",
+    "lightskyblue", "lightslategray", "lightslategrey", "lightsteelblue", "lightyellow", "lime",
+    "limegreen", "linen", "magenta", "maroon", "mediumaquamarine", "mediumblue", "mediumorchid",
+    "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen", "mediumturquoise",
+    "mediumvioletred", "midnightblue", "mintcream", "mistyrose", "moccasin", "navajowhite", "navy",
+    "oldlace", "olive", "olivedrab", "orange", "orangered", "orchid", "palegoldenrod", "palegreen",
+    "paleturquoise", "palevioletred", "papayawhip", "peachpuff", "peru", "pink", "plum", "powderblue",
+    "purple", "rebeccapurple", "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown",
+    "seagreen", "seashell", "sienna", "silver", "skyblue", "slateblue", "slategray", "slategrey",
+    "snow", "springgreen", "steelblue", "tan", "teal", "thistle", "tomato", "turquoise", "violet",
+    "wheat", "white", "whitesmoke", "yellow", "yellowgreen",
+  ]);
+
+  function parseRgbChannel(tok) {
+    if (/^\d{1,3}%$/.test(tok)) {
+      const n = Number(tok.slice(0, -1));
+      return Number.isFinite(n) && n >= 0 && n <= 100 ? `${n}%` : null;
+    }
+    if (/^\d{1,3}$/.test(tok)) {
+      const n = Number(tok);
+      return Number.isFinite(n) && n >= 0 && n <= 255 ? String(n) : null;
+    }
+    return null;
+  }
+
+  function parseAlphaChannel(tok) {
+    if (/^(?:0|1|0?\.\d+|1\.0+)$/.test(tok)) {
+      const n = Number(tok);
+      return Number.isFinite(n) && n >= 0 && n <= 1 ? String(n) : null;
+    }
+    if (/^\d{1,3}(?:\.\d+)?%$/.test(tok)) {
+      const n = Number(tok.slice(0, -1));
+      return Number.isFinite(n) && n >= 0 && n <= 100 ? `${n}%` : null;
+    }
+    return null;
+  }
+
+  function sanitizeCssColor(raw, fallback = "#2563eb", allowNone = false) {
+    const safeFallback = typeof fallback === "string" && /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(fallback.trim())
+      ? fallback.trim()
+      : (fallback === "" ? "" : "#2563eb");
+    if (typeof raw !== "string") return safeFallback;
+    const s = raw.trim();
+    if (!s || s.length > 64) return safeFallback;
+    if (/["'`;<>\\{}:\r\n\0]|url\s*\(|expression\s*\(|javascript:|vbscript:|var\s*\(|\/\*/i.test(s)) {
+      return safeFallback;
+    }
+    if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
+    const lower = s.toLowerCase();
+    if (allowNone && lower === "none") return "none";
+    if (SAFE_NAMED_COLORS.has(lower)) return lower;
+
+    const rgbM = /^(rgba?)\(\s*([^)]+)\s*\)$/i.exec(s);
+    if (rgbM) {
+      const fn = rgbM[1].toLowerCase();
+      const parts = rgbM[2].split(/\s*,\s*/);
+      if (fn === "rgb" && parts.length === 3) {
+        const c = parts.map(parseRgbChannel);
+        if (c.every(Boolean)) return `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+      } else if (fn === "rgba" && parts.length === 4) {
+        const c = parts.slice(0, 3).map(parseRgbChannel);
+        const a = parseAlphaChannel(parts[3]);
+        if (c.every(Boolean) && a) return `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${a})`;
+      }
+      return safeFallback;
+    }
+
+    const hslM = /^(hsla?)\(\s*([^)]+)\s*\)$/i.exec(s);
+    if (hslM) {
+      const fn = hslM[1].toLowerCase();
+      const parts = hslM[2].split(/\s*,\s*/);
+      const parseH = tok => (/^-?\d{1,3}(?:\.\d+)?(?:deg)?$/i.test(tok) ? tok.toLowerCase() : null);
+      const parsePct = tok => {
+        if (!/^\d{1,3}(?:\.\d+)?%$/.test(tok)) return null;
+        const n = Number(tok.slice(0, -1));
+        return Number.isFinite(n) && n >= 0 && n <= 100 ? `${n}%` : null;
+      };
+      if (fn === "hsl" && parts.length === 3) {
+        const h = parseH(parts[0]), sat = parsePct(parts[1]), lit = parsePct(parts[2]);
+        if (h && sat && lit) return `hsl(${h}, ${sat}, ${lit})`;
+      } else if (fn === "hsla" && parts.length === 4) {
+        const h = parseH(parts[0]), sat = parsePct(parts[1]), lit = parsePct(parts[2]), a = parseAlphaChannel(parts[3]);
+        if (h && sat && lit && a) return `hsla(${h}, ${sat}, ${lit}, ${a})`;
+      }
+      return safeFallback;
+    }
+
+    return safeFallback;
+  }
+
+  function sanitizeStrokeWidth(raw, fallback = "") {
+    if (typeof raw !== "string" && typeof raw !== "number") return fallback;
+    const m = /^(\d+(?:\.\d+)?)(?:px)?$/i.exec(String(raw).trim());
+    if (!m) return fallback;
+    const n = Number(m[1]);
+    if (!Number.isFinite(n) || n < 0.4 || n > 10) return fallback;
+    return String(Math.round(n * 100) / 100);
+  }
+
+  function sanitizeDashArray(raw) {
+    if (typeof raw !== "string") return "";
+    const s = raw.trim().replace(/\s+/g, ",");
+    if (!s || s.length > 32) return "";
+    return /^\d+(?:\.\d+)?(?:,\d+(?:\.\d+)?){0,7}$/.test(s) ? s : "";
+  }
+
+  function splitStyleDecls(raw) {
+    const out = [];
+    let cur = "", depth = 0;
+    for (const ch of String(raw || "")) {
+      if (ch === "(") depth++;
+      else if (ch === ")" && depth > 0) depth--;
+      if ((ch === "," || ch === ";") && depth === 0) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+
+  function parseStyleProps(raw) {
+    const kv = {};
+    for (const decl of splitStyleDecls(raw)) {
+      const idx = decl.indexOf(":");
+      if (idx <= 0) continue;
+      const k = decl.slice(0, idx).trim().toLowerCase();
+      const v = decl.slice(idx + 1).trim();
+      if (!v) continue;
+      if (k === "fill") {
+        const c = sanitizeCssColor(v, "", true);
+        if (c) kv.fill = c;
+      } else if (k === "stroke") {
+        const c = sanitizeCssColor(v, "", true);
+        if (c) kv.stroke = c;
+      } else if (k === "color") {
+        const c = sanitizeCssColor(v, "", false);
+        if (c) kv.color = c;
+      } else if (k === "stroke-width") {
+        const sw = sanitizeStrokeWidth(v, "");
+        if (sw) kv.strokeWidth = sw;
+      } else if (k === "stroke-dasharray") {
+        const da = sanitizeDashArray(v);
+        if (da) kv.strokeDasharray = da;
+      }
+    }
+    return kv;
+  }
+
+  const SAFE_MERMAID_SVG_TAGS = new Set([
+    "svg", "defs", "marker", "g", "path", "rect", "circle", "ellipse", "line", "polygon", "polyline", "text", "tspan",
+  ]);
+  const SAFE_MERMAID_SVG_ATTRS = new Set([
+    "data-tip", "transform", "xmlns", "viewbox", "width", "height", "id", "class", "style",
+    "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "d", "points",
+    "fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-linecap", "stroke-linejoin",
+    "opacity", "font-size", "font-weight", "font-family", "text-anchor",
+    "refx", "refy", "markerwidth", "markerheight", "orient", "marker-start", "marker-end",
+  ]);
+
+  function sanitizeGeneratedSvg(svgMarkup) {
+    const input = String(svgMarkup || "");
+    if (!input.trim().toLowerCase().startsWith("<svg")) return "";
+    if (typeof DOMParser !== "undefined") {
+      try {
+        const doc = new DOMParser().parseFromString(`<div>${input}</div>`, "text/html");
+        const container = doc.body && doc.body.firstElementChild;
+        if (container) {
+          const walk = node => {
+            for (const child of [...node.childNodes]) {
+              if (child.nodeType !== 1) continue;
+              const tag = child.tagName.toLowerCase();
+              if (child.namespaceURI !== "http://www.w3.org/2000/svg" || !SAFE_MERMAID_SVG_TAGS.has(tag)) { child.remove(); continue; }
+              for (const attr of [...child.attributes]) {
+                const name = attr.name.toLowerCase();
+                const val = String(attr.value || "").trim();
+                if (name.startsWith("on") || !SAFE_MERMAID_SVG_ATTRS.has(name)) {
+                  child.removeAttribute(attr.name);
+                  continue;
+                }
+                if (name === "fill" || name === "stroke") {
+                  const cleanColor = sanitizeCssColor(val, "", true);
+                  if (!cleanColor) child.removeAttribute(attr.name);
+                  else child.setAttribute(attr.name, cleanColor);
+                } else if (name === "marker-start" || name === "marker-end") {
+                  if (!/^url\(#(?:m-arr|s-arr|c-arr)\)$/.test(val)) child.removeAttribute(attr.name);
+                } else if (name === "style") {
+                  const safeDecls = [];
+                  for (const part of val.split(";")) {
+                    const ci = part.indexOf(":");
+                    if (ci <= 0) continue;
+                    const pk = part.slice(0, ci).trim().toLowerCase();
+                    const pv = part.slice(ci + 1).trim();
+                    if (pk === "background") {
+                      const c = sanitizeCssColor(pv, "", false);
+                      if (c) safeDecls.push(`background:${c}`);
+                    } else if (pk === "max-height" && /^\d{1,3}px$/.test(pv)) {
+                      safeDecls.push("max-height:" + pv);
+                    } else if (pk === "border-radius" && /^\d{1,3}(?:px)?$/.test(pv)) {
+                      safeDecls.push(`border-radius:${pv}`);
+                    }
+                  }
+                  if (safeDecls.length) child.setAttribute("style", safeDecls.join(";"));
+                  else child.removeAttribute("style");
+                } else if (/(?:javascript|vbscript):|data\s*:\s*text\/html/i.test(val)) {
+                  child.removeAttribute(attr.name);
+                }
+              }
+              walk(child);
+            }
+          };
+          walk(container);
+          return container.innerHTML;
+        }
+      } catch {}
+    }
+    return "";
   }
 
   // CJK-aware text pixel width estimator (prevents Chinese text overflow in SVG boxes)
@@ -35,17 +269,24 @@
   }
 
   function renderMultiLineText(cx, cy, label, fontSize, fill, weight = "500") {
+    const safeFill = sanitizeCssColor(fill, "#14171f", false);
+    const safeWeight = /^(?:normal|bold|[1-9]00)$/.test(String(weight || "")) ? String(weight) : "500";
+    const safeCx = Number.isFinite(cx) ? cx : 0;
+    const safeCy = Number.isFinite(cy) ? cy : 0;
+    const safeSize = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 13;
     const parts = String(label || "").split(/<br\s*\/?>|\\n/i).map(s => s.trim()).filter(Boolean);
     if (parts.length <= 1) {
-      return `<text x="${cx}" y="${cy + fontSize * 0.35}" text-anchor="middle" font-size="${fontSize}" font-weight="${weight}" fill="${fill}">${esc(parts[0] || "")}</text>`;
+      return `<text x="${safeCx}" y="${safeCy + safeSize * 0.35}" text-anchor="middle" font-size="${safeSize}" font-weight="${safeWeight}" fill="${safeFill}">${esc(parts[0] || "")}</text>`;
     }
-    const lineH = fontSize + 4;
-    const startY = cy - ((parts.length - 1) * lineH) / 2 + fontSize * 0.35;
-    return parts.map((p, i) => `<text x="${cx}" y="${(startY + i * lineH).toFixed(1)}" text-anchor="middle" font-size="${fontSize}" font-weight="${weight}" fill="${fill}">${esc(p)}</text>`).join("");
+    const lineH = safeSize + 4;
+    const startY = safeCy - ((parts.length - 1) * lineH) / 2 + safeSize * 0.35;
+    return parts.map((p, i) => `<text x="${safeCx}" y="${(startY + i * lineH).toFixed(1)}" text-anchor="middle" font-size="${safeSize}" font-weight="${safeWeight}" fill="${safeFill}">${esc(p)}</text>`).join("");
   }
 
   function parseNodeToken(raw) {
-    const s = raw.trim().replace(/:::[A-Za-z0-9_-]+$/, "").trim();
+    const classMatch = /:::([A-Za-z0-9_-]+)\s*$/.exec(String(raw || "").trim());
+    const className = classMatch ? classMatch[1] : "";
+    const s = String(raw || "").trim().replace(/:::[A-Za-z0-9_-]+$/, "").trim();
     const patterns = [
       [/^([A-Za-z0-9_.-]+)\s*\(\[([^\]]+)\]\)$/, "stadium"],
       [/^([A-Za-z0-9_.-]+)\s*\(\(([^)]+)\)\)$/, "circle"],
@@ -59,10 +300,19 @@
     ];
     for (const [re, shape] of patterns) {
       const m = re.exec(s);
-      if (m) return {id: m[1], label: m[2].replace(/^["']|["']$/g, ""), shape};
+      if (m) return {id: m[1], label: m[2].replace(/^["']|["']$/g, ""), shape, className};
     }
     const id = s.replace(/[^A-Za-z0-9_.-]/g, "") || ("n" + Math.random().toString(36).slice(2, 6));
-    return {id, label: s.replace(/^["']|["']$/g, "") || id, shape: "rect"};
+    return {id, label: s.replace(/^["']|["']$/g, "") || id, shape: "rect", className};
+  }
+
+  const MAX_NODES = 200;
+  const MAX_EDGES = 400;
+  function checkNodes(count) {
+    if (count > MAX_NODES) throw new Error(`Mermaid 节点超出预算（${MAX_NODES}）`);
+  }
+  function checkEdges(count) {
+    if (count > MAX_EDGES) throw new Error(`Mermaid 展开边数超出预算（${MAX_EDGES}）`);
   }
 
   function renderFlowchart(input, dark) {
@@ -77,21 +327,52 @@
     const subgraphs = [];
     const subStack = [];
     const styles = new Map();
+    const classDefs = new Map();
+    const nodeClasses = new Map();
+    const linkStyles = new Map();
 
     function upsert(tok) {
       const prev = nodes.get(tok.id);
+      if (!prev) checkNodes(nodes.size + subgraphs.length + 1);
       if (!prev || (prev.label === prev.id && tok.label !== tok.id)) nodes.set(tok.id, tok);
+      if (tok.className) nodeClasses.set(tok.id, tok.className);
       if (subStack.length) subStack[subStack.length - 1].nodeIds.add(tok.id);
       return tok.id;
+    }
+
+    function endpoints(left, right) {
+      const sources = left.split("&", MAX_EDGES + 1);
+      const targets = right.split("&", MAX_EDGES + 1);
+      checkEdges(edges.length + sources.length * targets.length);
+      return [sources, targets].map(side => side.map(s => upsert(parseNodeToken(s))));
     }
 
     const edgeMidRe = /^(.+?)\s*(?:--\s+([^-]+?)\s+-->|-\.\s+([^.]+?)\s+\.->|==\s+([^=]+?)\s+==>)\s*(.+)$/;
     const edgeRe = /^(.+?)\s*(<-->|-->|-.->|==>|---|--)\s*(?:\|([^|]+)\|\s*)?(.+)$/;
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i].trim().replace(/;$/, "");
-      if (!line || line.startsWith("%%") || /^(classDef|class|linkStyle|click|direction)\b/i.test(line)) continue;
+      if (!line || line.startsWith("%%") || /^(click|direction)\b/i.test(line)) continue;
+      const cdM = /^classDef\s+([A-Za-z0-9_-]+)\s+(.+)$/i.exec(line);
+      if (cdM) {
+        classDefs.set(cdM[1], parseStyleProps(cdM[2]));
+        continue;
+      }
+      const clM = /^class\s+([A-Za-z0-9_.,\s-]+)\s+([A-Za-z0-9_-]+)$/i.exec(line);
+      if (clM) {
+        clM[1].split(",").map(s => s.trim()).filter(Boolean).forEach(nid => nodeClasses.set(nid, clM[2]));
+        continue;
+      }
+      const lsM = /^linkStyle\s+(default|\d+(?:\s*,\s*\d+)*)\s+(.+)$/i.exec(line);
+      if (lsM) {
+        const props = parseStyleProps(lsM[2]);
+        const target = lsM[1].trim().toLowerCase();
+        if (target === "default") linkStyles.set("default", props);
+        else target.split(",").map(s => s.trim()).forEach(idxStr => linkStyles.set(idxStr, props));
+        continue;
+      }
       const sgM = /^subgraph\s+(?:([A-Za-z0-9_.-]+)\s*\[([^\]]+)\]|"?([^"]+)"?)$/i.exec(line);
       if (sgM) {
+        checkNodes(nodes.size + subgraphs.length + 1);
         const sg = {title: (sgM[2] || sgM[3] || sgM[1] || "").replace(/^["']|["']$/g, ""), nodeIds: new Set()};
         subgraphs.push(sg);
         subStack.push(sg);
@@ -100,17 +381,14 @@
       if (/^end$/i.test(line)) { subStack.pop(); continue; }
       const stM = /^style\s+([A-Za-z0-9_.-]+)\s+(.+)$/i.exec(line);
       if (stM) {
-        const kv = {};
-        stM[2].split(",").forEach(p => { const [k, v] = p.split(":").map(x => x && x.trim()); if (k && v) kv[k] = v; });
-        styles.set(stM[1], kv);
+        styles.set(stM[1], parseStyleProps(stM[2]));
         continue;
       }
       let m = edgeMidRe.exec(line);
       if (m) {
         const label = (m[2] || m[3] || m[4] || "").trim();
         const dashed = Boolean(m[3]), thick = Boolean(m[4]);
-        const lefts = m[1].split("&").map(s => upsert(parseNodeToken(s)));
-        const rights = m[5].split("&").map(s => upsert(parseNodeToken(s)));
+        const [lefts, rights] = endpoints(m[1], m[5]);
         for (const a of lefts) for (const b of rights) edges.push({from: a, to: b, label, dashed, thick, bi: false});
         continue;
       }
@@ -118,8 +396,7 @@
       if (m) {
         const op = m[2];
         const label = (m[3] || "").trim();
-        const lefts = m[1].split("&").map(s => upsert(parseNodeToken(s)));
-        const rights = m[4].split("&").map(s => upsert(parseNodeToken(s)));
+        const [lefts, rights] = endpoints(m[1], m[4]);
         const noArrow = op === "---" || op === "-.-" || op === "===";
         for (const a of lefts) for (const b of rights) {
           edges.push({from: a, to: b, label, dashed: op.includes("-."), thick: op.includes("=="), bi: op === "<-->", noArrow});
@@ -264,12 +541,16 @@
     const pal = themePalette(dark);
     const lines = src.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith("%%") && !/^sequenceDiagram/i.test(l));
     const actors = [];
+    let messages = 0;
     const actorLabels = new Map();
     const events = [];
     const blockStack = [];
     function ensureActor(id, label) {
       const clean = id.trim();
-      if (!actors.includes(clean)) actors.push(clean);
+      if (!actors.includes(clean)) {
+        checkNodes(actors.length + 1);
+        actors.push(clean);
+      }
       if (label) actorLabels.set(clean, label.trim());
     }
     for (const line of lines) {
@@ -303,6 +584,7 @@
       const mm = /^([^:\-]+?)\s*(-->>|->>|-->|->|--x|-x|--\)|-\))\s*[+-]?([^:]+?)\s*:\s*(.*)$/.exec(line);
       if (mm) {
         const from = mm[1].trim(), op = mm[2], to = mm[3].trim(), label = mm[4].trim();
+        checkEdges(++messages);
         ensureActor(from); ensureActor(to);
         events.push({type: "msg", from, to, label, dashed: op.startsWith("--")});
       }
@@ -394,7 +676,10 @@
     let curClass = null;
     function ensure(name) {
       const k = name.trim();
-      if (!classes.has(k)) classes.set(k, {name: k, fields: [], methods: []});
+      if (!classes.has(k)) {
+        checkNodes(classes.size + 1);
+        classes.set(k, {name: k, fields: [], methods: []});
+      }
       return classes.get(k);
     }
     for (const line of lines) {
@@ -408,6 +693,7 @@
       }
       const rm = /^([A-Za-z0-9_.-]+)\s*(<\|--|--\|>|\*--|--\*|o--|--o|<--|-->|\.\.>|\.\.\|>|--)\s*([A-Za-z0-9_.-]+)(?:\s*:\s*(.*))?$/.exec(line);
       if (rm) {
+        checkEdges(rels.length + 1);
         ensure(rm[1]); ensure(rm[3]);
         rels.push({from: rm[1], op: rm[2], to: rm[3], label: (rm[4] || "").trim()});
         continue;
@@ -480,7 +766,10 @@
     let cur = null;
     function ensure(name) {
       const k = name.trim();
-      if (!entities.has(k)) entities.set(k, {name: k, attrs: []});
+      if (!entities.has(k)) {
+        checkNodes(entities.size + 1);
+        entities.set(k, {name: k, attrs: []});
+      }
       return entities.get(k);
     }
     for (const line of lines) {
@@ -490,6 +779,7 @@
       if (cur) { cur.attrs.push(line); continue; }
       const rm = /^([A-Za-z0-9_-]+)\s+([|o}][|o]--[|o][|o{]|[|o}][|o]\.\.[|o][|o{]|[|o}\.{-]+)\s+([A-Za-z0-9_-]+)(?:\s*:\s*(.*))?$/.exec(line);
       if (rm) {
+        checkEdges(rels.length + 1);
         ensure(rm[1]); ensure(rm[3]);
         rels.push({from: rm[1], card: rm[2], to: rm[3], label: (rm[4] || "").replace(/^"|"$/g, "").trim()});
       }
@@ -610,6 +900,7 @@
     const pal = themePalette(dark);
     const rawLines = src.split(/\r?\n/).filter(l => l.trim() && !l.trim().startsWith("%%") && !/^mindmap\b/i.test(l.trim()));
     if (!rawLines.length) return null;
+    checkNodes(rawLines.length);
     const nodes = [];
     const stack = [];
     for (const raw of rawLines) {
@@ -777,5 +1068,5 @@
     return renderFlowchart(src, dark);
   }
 
-  global.SolbraidMermaid = {render};
+  global.SolbraidMermaid = {render, sanitizeGeneratedSvg, sanitizeCssColor};
 })(window);

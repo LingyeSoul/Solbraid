@@ -15,6 +15,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.*
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolButton
+import com.galiais.agent.ui.ds.SolButtonVariant
+import com.galiais.agent.ui.ds.SolSize
+import com.galiais.agent.ui.ds.SolTone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -255,6 +260,7 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
         Text("全局与项目配置 · 可视化／源码编辑 · 校验与恢复", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
     }
     if (open) Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
+        SyncFullscreenDialogWindow(G.canvas)
         AgentConfigurationEditor(app, agentId) { open = false }
     }
 }
@@ -422,12 +428,33 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SecondaryPillButton("校验", enabled = !busy, onClick = {
-                            run { app.runtime.hubRequest("agentConfig/validate", params()); message = "格式校验通过。" }
-                        }, modifier = Modifier.weight(1f))
-                        SecondaryPillButton("重新读取", enabled = !busy, onClick = { openFile(file) }, modifier = Modifier.weight(1f))
-                        SecondaryPillButton("恢复备份", enabled = !busy && doc.optBoolean("hasBackup"), onClick = { restorePrompt = true }, modifier = Modifier.weight(1f))
+                    SolActionStrip(spacing = 8.dp) {
+                        SolButton(
+                            text = "校验",
+                            enabled = !busy,
+                            onClick = {
+                                run { app.runtime.hubRequest("agentConfig/validate", params()); message = "格式校验通过。" }
+                            },
+                            variant = SolButtonVariant.Tonal,
+                            tone = SolTone.Neutral,
+                            size = SolSize.Sm,
+                        )
+                        SolButton(
+                            text = "重新读取",
+                            enabled = !busy,
+                            onClick = { openFile(file) },
+                            variant = SolButtonVariant.Tonal,
+                            tone = SolTone.Neutral,
+                            size = SolSize.Sm,
+                        )
+                        SolButton(
+                            text = "恢复备份",
+                            enabled = !busy && doc.optBoolean("hasBackup"),
+                            onClick = { restorePrompt = true },
+                            variant = SolButtonVariant.Tonal,
+                            tone = SolTone.Warning,
+                            size = SolSize.Sm,
+                        )
                     }
                     SecondaryPillButton(
                         text = "重新加载 Agent 使配置生效",

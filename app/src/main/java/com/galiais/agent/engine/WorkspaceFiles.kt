@@ -75,19 +75,18 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
         val fm = fileManager()
         if (fm != null) {
             val ref = refFor(path)
-            val node = runCatching { fm.stat(ref) }.getOrNull()
-            if (node != null && !node.isDirectory) {
-                if (imgMime != null && node.size in 1L..(8L * 1024 * 1024)) {
-                    val imgBytes = fm.stageReadableFile(ref, maxBytes = 8L * 1024 * 1024).readBytes()
-                    if (imgBytes.isNotEmpty()) return FilePreview.Image(imgBytes, imgMime)
-                }
-                val head = fm.readHeaderBytes(ref, 8192)
-                if (TextCodec.looksBinary(head)) {
-                    return FilePreview.Binary(node.size.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
-                }
-                val (doc, _) = fm.readTextDocument(ref, maxBytes = limit.toLong())
-                return FilePreview.Text(doc.text, doc.truncated || node.size > limit.toLong())
+            val node = fm.stat(ref)
+            require(!node.isDirectory) { "无法按文件读取目录" }
+            if (imgMime != null && node.size in 1L..(8L * 1024 * 1024)) {
+                val imgBytes = fm.stageReadableFile(ref, maxBytes = 8L * 1024 * 1024).readBytes()
+                if (imgBytes.isNotEmpty()) return FilePreview.Image(imgBytes, imgMime)
             }
+            val head = fm.readHeaderBytes(ref, 8192)
+            if (TextCodec.looksBinary(head)) {
+                return FilePreview.Binary(node.size.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+            }
+            val (doc, _) = fm.readTextDocument(ref, maxBytes = limit.toLong())
+            return FilePreview.Text(doc.text, doc.truncated || node.size > limit.toLong())
         }
         val bytes = Base64.decode(runtime.requestObject(EngineKind.CODEX, "fs/readFile", jsonOf("path" to path)).optString("dataBase64"), Base64.DEFAULT)
         if (imgMime != null && bytes.isNotEmpty() && bytes.size <= 8 * 1024 * 1024) {
@@ -104,11 +103,10 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
         val fm = fileManager()
         if (fm != null) {
             val ref = refFor(path)
-            val node = runCatching { fm.stat(ref) }.getOrNull()
-            if (node != null && !node.isDirectory) {
-                require(node.size <= maxBytes.toLong()) { "文件超过大小上限（${maxBytes / (1024 * 1024)} MB）" }
-                return fm.stageReadableFile(ref, maxBytes = maxBytes.toLong()).readBytes()
-            }
+            val node = fm.stat(ref)
+            require(!node.isDirectory) { "无法按文件读取目录" }
+            require(node.size <= maxBytes.toLong()) { "文件超过大小上限（${maxBytes / (1024 * 1024)} MB）" }
+            return fm.stageReadableFile(ref, maxBytes = maxBytes.toLong()).readBytes()
         }
         val raw = Base64.decode(runtime.requestObject(EngineKind.CODEX, "fs/readFile", jsonOf("path" to path)).optString("dataBase64"), Base64.DEFAULT)
         require(raw.size <= maxBytes) { "文件超过大小上限（${maxBytes / (1024 * 1024)} MB）" }
@@ -131,6 +129,17 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
         }
         val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         runtime.requestObject(EngineKind.CODEX, "fs/writeFile", jsonOf("path" to path, "dataBase64" to b64))
+    }
+
+    suspend fun writePreviewToOriginal(path: String, content: String) {
+        check(path)
+        val cap = 4L * 1024 * 1024
+        require(content.toByteArray(Charsets.UTF_8).size <= cap) { "文件超过 4 MiB，无法原位保存" }
+        val fm = requireNotNull(fileManager()) { "文件服务不可用" }
+        val ref = refFor(path)
+        val (original, _) = fm.readTextDocument(ref, maxBytes = cap)
+        check(!original.truncated) { "原文件超过 4 MiB，请使用分页代码编辑器" }
+        fm.writeTextDocument(ref, content, original.encoding, original.lineEnding)
     }
 
     suspend fun write(path: String, content: String) {

@@ -204,18 +204,27 @@ fun HostPluginsSection(
                     Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            plugin.name,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = G.ink,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        TagPill(statusLabel, fg = statusFg, bg = statusBg)
-                        Box(Modifier.weight(1f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                plugin.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = G.ink,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            TagPill(statusLabel, fg = statusFg, bg = statusBg)
+                        }
                         GaliaisSwitch(
                             checked = plugin.enabled,
                             enabled = runtimeReady && !hostPlugins.safeMode,
@@ -618,7 +627,7 @@ fun HostPluginsSection(
                                 scope.launch {
                                     onBusy("正在回滚 ${plugin.name} 至 v${snap.version}…")
                                     try { app.extensions.rollbackHostPluginSnapshot(plugin.id, snap.id) }
-                                    catch (e: Exception) { app.conversations.notify("回滚失败：${e.message}") }
+                                    catch (e: Exception) { app.conversations.notify("${plugin.name} 回滚至 v${snap.version} 失败：${e.message}") }
                                     finally { onBusy(null) }
                                 }
                             })

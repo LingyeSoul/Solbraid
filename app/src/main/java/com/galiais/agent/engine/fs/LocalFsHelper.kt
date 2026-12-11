@@ -13,6 +13,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 
 /**
  * 直通本地文件系统工具：
@@ -20,7 +24,148 @@ import java.io.OutputStream
  * 2. 支持 Android SAF 持久化授权目录（`saf://<treeId>/...`）遍历与读写。
  */
 internal object LocalFsHelper {
+    fun replaceAtomically(tmp: File, target: File) {
+        try {
+            Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: java.io.IOException) {
+            throw java.io.IOException("无法原子替换 ${target.name}，原件已保留：${e.message}", e)
+        }
+    }
+
+    fun writeSafWithBackup(context: Context, treeUri: Uri, docId: String, staged: File) {
+        replaceSafContent(File(context.cacheDir, "saf-recovery"), staged,
+            { openSafInput(context, treeUri, docId) }, { openSafOutput(context, treeUri, docId) })
+    }
+
+    internal fun replaceSafContent(dir: File, staged: File, openInput: () -> InputStream, openOutput: () -> OutputStream) {
+        dir.mkdirs()
+        val backup = File.createTempFile("original-", ".bak", dir)
+        var retain = false
+        fun writeAndVerify(source: File) {
+            openOutput().use { out ->
+                source.inputStream().use { it.copyTo(out) }
+            }
+            check(openInput().use(TextCodec::sha256Stream) == TextCodec.sha256File(source)) {
+                "SAF 写后内容校验失败"
+            }
+        }
+        try {
+            openInput().use { input ->
+                backup.outputStream().use { out -> input.copyTo(out); out.fd.sync() }
+            }
+            try {
+                writeAndVerify(staged)
+            } catch (writeError: Exception) {
+                try {
+                    writeAndVerify(backup)
+                } catch (restoreError: Exception) {
+                    retain = true
+                    writeError.addSuppressed(restoreError)
+                    throw java.io.IOException("SAF 写入及还原失败，原件备份位于 ${backup.absolutePath}", writeError)
+                }
+                throw java.io.IOException("SAF 写入失败，已恢复原件：${writeError.message}", writeError)
+            }
+        } finally {
+            if (!retain) backup.delete()
+        }
+    }
+
     fun linuxRootDir(context: Context, runtimeMode: String): File = LinuxRuntime(context, runtimeMode).root
+
+    /** Resolve links as the guest sees them. lstat errors other than ENOENT must fail closed. */
+    internal fun resolveGuestPath(
+        domainRoot: File,
+        guestPath: String,
+        followLeaf: Boolean = true,
+        checkLinkTarget: ((File) -> Unit)? = null,
+        readLink: (File) -> String? = ::localLinkTarget,
+    ): File {
+        if (Files.isSymbolicLink(domainRoot.toPath())) throw SecurityException("Linux 根目录不能是符号链接")
+        val root = File(requireNotNull(domainRoot.absoluteFile.parentFile).canonicalFile, domainRoot.name)
+        require(root.parentFile != null && !guestPath.contains(0.toChar())) { "无效的容器路径" }
+        var hops = 0
+        fun resolve(start: File, path: String, followLast: Boolean): File {
+            var current = if (path.startsWith('/')) root else start
+            val parts = path.split('/').filter { it.isNotEmpty() }
+            for ((index, part) in parts.withIndex()) {
+                when (part) {
+                    "." -> continue
+                    ".." -> {
+                        if (current == root) throw SecurityException("路径越出 Linux 根目录：" + guestPath)
+                        current = requireNotNull(current.parentFile)
+                    }
+                    else -> {
+                        val child = File(current, part)
+                        val target = if (followLast || index < parts.lastIndex) readLink(child) else null
+                        current = if (target == null) child else {
+                            if (++hops > 40) throw SecurityException("Linux 符号链接跳转过多：" + guestPath)
+                            resolve(current, target, true).also { checkLinkTarget?.invoke(it) }
+                        }
+                    }
+                }
+            }
+            return current
+        }
+        return resolve(root, guestPath, followLeaf)
+    }
+
+    /** Pin each directory with O_NOFOLLOW before using its children for I/O. */
+    internal fun <T> withGuestParent(root: File?, target: File, createParents: Boolean = false, action: (File) -> T): T {
+        if (root == null) return action(target)
+        if (!target.toPath().startsWith(root.toPath()) || target == root) throw SecurityException("无效的 Linux 文件目标")
+        var handle = openGuestDirectory(root)
+        try {
+            for (part in root.toPath().relativize(target.parentFile!!.toPath())) {
+                val name = part.toString()
+                if (name.isEmpty()) continue
+                require(name != "." && name != "..")
+                val dir = File("/proc/self/fd/${handle.fd}", name)
+                if (createParents) {
+                    try { Os.mkdir(dir.path, 0x1FF) } catch (e: ErrnoException) {
+                        if (e.errno != OsConstants.EEXIST) throw e
+                    }
+                }
+                val next = openGuestDirectory(dir)
+                handle.close()
+                handle = next
+            }
+            return action(File("/proc/self/fd/${handle.fd}", target.name))
+        } finally {
+            handle.close()
+        }
+    }
+
+    private fun openGuestDirectory(dir: File): android.os.ParcelFileDescriptor {
+        val flags = OsConstants.O_RDONLY or OsConstants.O_NONBLOCK or OsConstants.O_NOFOLLOW
+        val fd = Os.open(dir.path, flags, 0)
+        return try {
+            check((Os.fstat(fd).st_mode and OsConstants.S_IFMT) == OsConstants.S_IFDIR) { "Linux 路径组件不是目录" }
+            android.os.ParcelFileDescriptor.dup(fd)
+        } finally { Os.close(fd) }
+    }
+
+    internal fun deleteGuestTree(entry: File) {
+        if (Files.isDirectory(entry.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            openGuestDirectory(entry).use { dir ->
+                val pinned = File("/proc/self/fd/${dir.fd}")
+                for (name in pinned.list() ?: throw java.io.IOException("无法列出 Linux 目录")) {
+                    deleteGuestTree(File(pinned, name))
+                }
+            }
+        }
+        Files.delete(entry.toPath())
+    }
+
+    internal fun localLinkTarget(file: File): String? {
+        val path = file.toPath()
+        val attrs = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        }
+        return if (attrs.isSymbolicLink) Files.readSymbolicLink(path).toString() else null
+    }
 
     /** 将虚拟路径映射为宿主物理 File（仅适用于本地/容器存储域），并阻止跨存储域路径逃逸。 */
     fun resolvePhysicalFile(context: Context, scope: FileScope, virtualPath: String, runtimeMode: String): File {
@@ -28,14 +173,7 @@ internal object LocalFsHelper {
         val norm = normalizeVfsPath(virtualPath)
         return when (scope) {
             FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT -> {
-                val root = linuxRootDir(context, runtimeMode).absoluteFile
-                val resolved = if (norm == "/") root else File(root, norm.removePrefix("/"))
-                val rootPrefix = root.absolutePath.trimEnd(File.separatorChar)
-                val absPath = resolved.absolutePath
-                check(absPath == rootPrefix || absPath.startsWith(rootPrefix + File.separatorChar)) {
-                    "路径越界，已拦截容器外访问：$virtualPath"
-                }
-                resolved
+                resolveGuestPath(linuxRootDir(context, runtimeMode), virtualPath)
             }
             FileScope.HOST_ROOT -> File(norm)
             FileScope.ANDROID_STORAGE -> {
@@ -112,7 +250,7 @@ internal object LocalFsHelper {
         return perm to octal
     }
 
-    fun statLocalFile(file: File, scope: FileScope, virtualPath: String): FileNode {
+    fun statLocalFile(file: File, scope: FileScope, virtualPath: String, resolveTarget: (() -> File)? = null): FileNode {
         val st = Os.lstat(file.absolutePath)
         val fmt = st.st_mode and OsConstants.S_IFMT
         val isLink = fmt == OsConstants.S_IFLNK
@@ -121,7 +259,7 @@ internal object LocalFsHelper {
         var broken = false
         var effectiveSize = st.st_size
         if (isLink) {
-            val resolved = runCatching { Os.stat(file.absolutePath) }.getOrNull()
+            val resolved = runCatching { Os.stat((resolveTarget?.invoke() ?: file).absolutePath) }.getOrNull()
             if (resolved == null) {
                 broken = true
             } else {
@@ -152,7 +290,7 @@ internal object LocalFsHelper {
     }
 
     /** 列出本地目录（若因权限不足返回 null，交由调用方自动无缝切换至 RootFsDaemon）。 */
-    fun listLocalDirectoryOrNull(dir: File, scope: FileScope, virtualDir: String): List<FileNode>? {
+    fun listLocalDirectoryOrNull(dir: File, scope: FileScope, virtualDir: String, resolveChild: ((String) -> File)? = null): List<FileNode>? {
         if (!dir.exists() || !dir.isDirectory) return null
         val names = dir.list() ?: return null
         val base = normalizeVfsPath(virtualDir)
@@ -160,15 +298,15 @@ internal object LocalFsHelper {
         for (name in names) {
             val childFile = File(dir, name)
             val childVPath = if (base == "/") "/$name" else "$base/$name"
-            val node = runCatching { statLocalFile(childFile, scope, childVPath) }.getOrNull()
+            val node = runCatching { statLocalFile(childFile, scope, childVPath) { resolveChild?.invoke(childVPath) ?: childFile } }.getOrNull()
                 ?: FileNode(
                     scope = scope,
                     path = childVPath,
                     name = name,
-                    isDirectory = childFile.isDirectory,
-                    size = if (childFile.isFile) childFile.length() else 0L,
-                    lastModifiedMs = childFile.lastModified(),
-                    mimeType = if (childFile.isDirectory) "inode/directory" else TextCodec.guessMimeType(name),
+                    isDirectory = false,
+                    size = 0L,
+                    lastModifiedMs = 0L,
+                    mimeType = TextCodec.guessMimeType(name),
                 )
             nodes.add(node)
         }
@@ -357,17 +495,19 @@ internal object LocalFsHelper {
      * - 若目标已存在：返回原 File 与当前权限位（07777 掩码）；
      * - 若目标尚不存在：返回原 File 与 null。
      */
-    fun resolveWritableTargetPreservingSymlink(file: File): Pair<File, Int?> {
+    fun resolveWritableTargetPreservingSymlink(file: File, domainRoot: File? = null): Pair<File, Int?> {
+        if (domainRoot != null && !file.canonicalFile.toPath().startsWith(domainRoot.toPath())) {
+            throw SecurityException("Linux 写入目标已变更")
+        }
         val st = try {
             Os.lstat(file.absolutePath)
         } catch (e: ErrnoException) {
             if (e.errno == OsConstants.ENOENT) return file to null
-            return file to null
-        } catch (_: Throwable) {
-            return file to null
+            throw e
         }
         val fmt = st.st_mode and OsConstants.S_IFMT
         if (fmt == OsConstants.S_IFLNK) {
+            if (domainRoot != null) throw SecurityException("Linux 写入目标已变更")
             val resolvedSt = try {
                 Os.stat(file.absolutePath)
             } catch (e: ErrnoException) {
@@ -397,15 +537,16 @@ internal object LocalFsHelper {
             try {
                 FileOutputStream(fd).use { out ->
                     if (initialBytes.isNotEmpty()) out.write(initialBytes)
+                    Os.fchmod(fd, octalMode)
                     out.flush()
                     fd.sync()
                 }
             } catch (e: Exception) {
                 runCatching { file.delete() }
                 throw e
+            } finally {
+                if (fd.valid()) Os.close(fd)
             }
-            // 显式 chmod 以不受进程 umask 掩码影响（例如新建 .sh 精确保留 0755）
-            runCatching { Os.chmod(file.absolutePath, octalMode) }
         } catch (e: ErrnoException) {
             if (e.errno == OsConstants.EEXIST) {
                 throw FileAlreadyExistsException(file, null, "目标文件已存在：${file.name}")

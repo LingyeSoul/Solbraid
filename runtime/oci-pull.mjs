@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import {createWriteStream} from "node:fs";
 import path from "node:path";
 import {pipeline} from "node:stream/promises";
+import {createHash} from "node:crypto";
 import {Readable} from "node:stream";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
@@ -20,6 +21,7 @@ export function parseOciImageRef(rawRef) {
   let digest = "";
   const atIdx = clean.indexOf("@");
   if (atIdx > 0) {
+    if (!/^sha256:[a-f0-9]{64}$/.test(clean.slice(atIdx + 1))) throw new Error("无效的 manifest digest");
     withoutDigest = clean.slice(0, atIdx);
     digest = clean.slice(atIdx + 1).trim();
   }
@@ -82,33 +84,35 @@ async function fetchRegistry(url, headers = {}, tokenRef = {token: ""}) {
 
 export function selectPlatformManifest(indexJson, targetArch = "arm64") {
   const manifests = Array.isArray(indexJson?.manifests) ? indexJson.manifests : [];
-  if (!manifests.length) return null;
-  const want = targetArch === "x86_64" || targetArch === "amd64" ? "amd64" : "arm64";
-  const exact = manifests.find(m => m.platform?.os === "linux" && m.platform?.architecture === want && (!m.platform?.variant || m.platform.variant === "v8"));
-  if (exact) return exact;
-  return manifests.find(m => m.platform?.os === "linux" && m.platform?.architecture === want) || manifests[0];
+  const [arch, variant] = targetArch.split("/");
+  const architecture = ({aarch64: "arm64", x86_64: "amd64", armhf: "arm", armv7l: "arm", x86: "386"})[arch] || arch;
+  const expected = variant || (architecture === "arm64" ? "v8" : ["armv7l", "armhf"].includes(arch) ? "v7" : undefined);
+  const match = manifests.find(({platform: p}) => p?.os === "linux" && p.architecture === architecture &&
+    (p.variant || (architecture === "arm64" ? "v8" : undefined)) === expected);
+  if (match) return match;
+  const supported = manifests.map(({platform: p}) => [p?.os, p?.architecture, p?.variant].filter(Boolean).join("/"));
+  throw new Error(`镜像缺少 linux/${targetArch}，支持的平台：${supported.join(", ")}`);
 }
 
 /** 处理 OCI layer 解压前后的 whiteout 标记（.wh..wh..opq 清空目录，.wh.<name> 删除单文件）。 */
 export async function applyOciWhiteouts(targetRoot, layerEntries) {
   for (const rawEntry of layerEntries) {
-    const norm = String(rawEntry || "").replace(/^\.?\//, "").replace(/\/$/, "");
-    if (!norm || norm.includes("..")) continue;
-    const base = path.posix.basename(norm);
-    const dir = path.posix.dirname(norm);
-    const hostDir = dir === "." ? targetRoot : path.join(targetRoot, dir);
+    const norm = String(rawEntry);
+    if (path.isAbsolute(norm) || norm.split("/").some(s => s === "..")) throw new Error("非法 whiteout 路径");
+    const base = path.basename(norm);
+    if (!base.startsWith(".wh.")) continue;
+    let dir = path.resolve(targetRoot);
+    for (const part of path.dirname(norm).split("/").filter(s => s && s !== ".")) {
+      dir = path.join(dir, part);
+      try { await fs.mkdir(dir); } catch (e) { if (e.code !== "EEXIST") throw e; }
+      if (!(await fs.lstat(dir)).isDirectory()) throw new Error("非法 whiteout 父目录");
+    }
     if (base === ".wh..wh..opq") {
-      try {
-        const existing = await fs.readdir(hostDir);
-        for (const name of existing) {
-          await fs.rm(path.join(hostDir, name), {recursive: true, force: true});
-        }
-      } catch {}
-    } else if (base.startsWith(".wh.")) {
+      for (const name of await fs.readdir(dir)) await fs.rm(path.join(dir, name), {recursive: true});
+    } else {
       const victim = base.slice(4);
-      if (victim && !victim.includes("/")) {
-        await fs.rm(path.join(hostDir, victim), {recursive: true, force: true}).catch(() => {});
-      }
+      if (!victim || victim === "." || victim === "..") throw new Error("非法 whiteout 目标");
+      await fs.rm(path.join(dir, victim), {recursive: true, force: true});
     }
   }
 }
@@ -238,15 +242,20 @@ export async function pullOciImageToRootfs({imageRef, destDir, arch = "arm64", t
   const manifestUrl = `https://${ref.registry}/v2/${ref.repo}/manifests/${encodeURIComponent(ref.reference)}`;
   let mRes = await fetchRegistry(manifestUrl, {Accept: acceptIndex}, tokenRef);
   if (!mRes.ok) throw new Error(`获取 OCI 清单失败 (HTTP ${mRes.status}): ${await mRes.text().catch(() => "")}`);
-  let manifest = await mRes.json();
+  async function readManifest(response, digest) {
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (digest && "sha256:" + createHash("sha256").update(bytes).digest("hex") !== digest) throw new Error("manifest digest 不匹配");
+    return JSON.parse(bytes.toString("utf8"));
+  }
+  let manifest = await readManifest(mRes, ref.reference.includes(":") ? ref.reference : null);
 
   if (Array.isArray(manifest.manifests)) {
     const picked = selectPlatformManifest(manifest, arch);
-    if (!picked?.digest) throw new Error(`镜像不包含 ${arch} 架构变体`);
+    if (!/^sha256:[0-9a-f]{64}$/.test(picked.digest)) throw new Error("平台清单的 digest 无效");
     onProgress(`已匹配 ${picked.platform?.architecture || arch} 清单，正在拉取层信息...`);
     mRes = await fetchRegistry(`https://${ref.registry}/v2/${ref.repo}/manifests/${picked.digest}`, {Accept: acceptIndex}, tokenRef);
     if (!mRes.ok) throw new Error(`获取架构清单失败 (HTTP ${mRes.status})`);
-    manifest = await mRes.json();
+    manifest = await readManifest(mRes, picked.digest);
   }
 
   const layers = Array.isArray(manifest.layers) ? manifest.layers : [];
@@ -254,32 +263,54 @@ export async function pullOciImageToRootfs({imageRef, destDir, arch = "arm64", t
   await fs.mkdir(destDir, {recursive: true});
   await fs.mkdir(tempDir, {recursive: true});
 
-  for (let i = 0; i < layers.length; i++) {
-    const layer = layers[i];
-    const digest = layer.digest;
-    const blobFile = path.join(tempDir, `layer-${i}.tar`);
-    onProgress(`正在下载并解压层 ${i + 1}/${layers.length} (${Math.round((layer.size || 0) / 1024)} KB)...`);
-    const bRes = await fetchRegistry(`https://${ref.registry}/v2/${ref.repo}/blobs/${digest}`, {}, tokenRef);
-    if (!bRes.ok || !bRes.body) throw new Error(`下载镜像层 ${i + 1} 失败 (HTTP ${bRes.status})`);
-    await pipeline(Readable.fromWeb(bRes.body), createWriteStream(blobFile));
+  if ((await fs.readdir(destDir)).length) throw new Error("需要空的 OCI 暂存目录");
+  const blobs = await fs.mkdtemp(path.join(tempDir, "layers-"));
+  try {
+    for (let i = 0; i < layers.length; i++) {
+      const layer = layers[i];
+      const digest = layer.digest;
+      if (!/^sha256:[0-9a-f]{64}$/.test(digest) || !Number.isSafeInteger(layer.size) || layer.size < 0) {
+        throw new Error("OCI layer digest / size 描述无效");
+      }
+      const blobFile = path.join(blobs, `layer-${i}.tar`);
+      onProgress(`正在下载并解压层 ${i + 1}/${layers.length} (${Math.round((layer.size || 0) / 1024)} KB)...`);
+      const bRes = await fetchRegistry(`https://${ref.registry}/v2/${ref.repo}/blobs/${digest}`, {}, tokenRef);
+      if (!bRes.ok || !bRes.body) throw new Error(`下载镜像层 ${i + 1} 失败 (HTTP ${bRes.status})`);
+      const hash = createHash("sha256");
+      let size = 0;
+      await pipeline(Readable.fromWeb(bRes.body), async function* (source) {
+        for await (const chunk of source) {
+          size += chunk.length;
+          if (size > layer.size) throw new Error("OCI layer size 不匹配");
+          hash.update(chunk);
+          yield chunk;
+        }
+      }, createWriteStream(blobFile));
+      if (size !== layer.size || "sha256:" + hash.digest("hex") !== digest) throw new Error("OCI layer digest / size 不匹配");
 
-    const tarEnv = {
-      ...process.env,
-      PATH: `/opt/galiais-codex/usr/lib/chatgpt/resources:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
-    };
-    const {stdout: listOut} = await execFileAsync("tar", ["-tf", blobFile], {env: tarEnv, maxBuffer: 32 * 1024 * 1024}).catch(() => ({stdout: ""}));
-    const entries = listOut.split("\n").filter(Boolean);
-    const whiteouts = entries.filter(e => path.posix.basename(e.replace(/\/$/, "")).startsWith(".wh."));
-    if (whiteouts.length) await applyOciWhiteouts(destDir, whiteouts);
+      const tarEnv = {
+        ...process.env,
+        PATH: `/opt/galiais-codex/usr/lib/chatgpt/resources:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+      };
+      const {stdout: listOut} = await execFileAsync("tar", ["-tf", blobFile], {env: tarEnv, maxBuffer: 32 * 1024 * 1024});
+      const entries = listOut.split("\n").filter(Boolean);
+      const whiteouts = entries.filter(e => path.posix.basename(e.replace(/\/$/, "")).startsWith(".wh."));
+      if (whiteouts.length) await applyOciWhiteouts(destDir, whiteouts);
 
-    await execFileAsync("tar", [
-      "-xf", blobFile,
-      "-C", destDir,
-      "--exclude=.wh.*",
-      "--exclude=*/.wh.*",
-      "--no-same-owner",
-    ], {env: tarEnv, maxBuffer: 16 * 1024 * 1024});
-    await fs.rm(blobFile, {force: true}).catch(() => {});
+      await execFileAsync("tar", [
+        "-xf", blobFile,
+        "-C", destDir,
+        "--exclude=.wh.*",
+        "--exclude=*/.wh.*",
+        "--no-same-owner",
+      ], {env: tarEnv, maxBuffer: 16 * 1024 * 1024});
+      await fs.rm(blobFile, {force: true}).catch(() => {});
+    }
+  } catch (error) {
+    for (const name of await fs.readdir(destDir)) await fs.rm(path.join(destDir, name), {recursive: true});
+    throw error;
+  } finally {
+    await fs.rm(blobs, {recursive: true, force: true});
   }
   return {ok: true, layers: layers.length, registry: ref.registry, repo: ref.repo, reference: ref.reference};
 }

@@ -72,6 +72,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -98,17 +99,18 @@ import com.galiais.agent.engine.displayState
 import com.galiais.agent.engine.normalizePlanStepStatus
 import com.galiais.agent.engine.primaryRunningStepIndex
 import com.galiais.agent.engine.shouldShowPlanHeaderSpinner
+import com.galiais.agent.engine.SubagentInspectTarget
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.computeStats
 import com.galiais.agent.engine.extractArtifactsFromItems
 import com.galiais.agent.engine.formatDelegationDuration
+import com.galiais.agent.engine.stripSoftErrorPrefix
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 private val ITEM_WS_RE = Regex("\\s+")
-private val ITEM_AGENT_ID_RE = Regex("""agentId["']?\s*[:=]\s*["']?([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
 
 val LocalPluginMessageFooter = compositionLocalOf<Pair<List<HostPluginUiSlot>, (HostPluginUiSlot, TimelineItem.AgentMessage) -> Unit>?> { null }
 
@@ -125,7 +127,7 @@ fun TimelineItemView(
     isEditing: Boolean = false,
     expandThinking: Boolean = false,
     onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
-    onInspectSubagent: ((String?) -> Unit)? = null,
+    onInspectSubagent: ((SubagentInspectTarget?) -> Unit)? = null,
     onApprovePlan: ((TimelineItem.Plan) -> Unit)? = null,
     onRevisePlan: ((TimelineItem.Plan, String) -> Unit)? = null,
 ) {
@@ -144,28 +146,93 @@ fun TimelineItemView(
         is TimelineItem.ToolCall -> SmartToolCallCard(item, onOpenArtifact = onOpenArtifact, onInspectSubagent = onInspectSubagent)
         is TimelineItem.Delegation -> DelegationCard(item, onOpenConversation, onCancelDelegation)
         is TimelineItem.InteractionReceipt -> InteractionReceiptCard(item)
-        is TimelineItem.Notice -> Surface(
-            Modifier,
-            shape = D.shape(10.dp),
-            color = if (item.error) G.dangerTint else G.surfaceSubtle,
-            border = BorderStroke(D.borderWidth, if (item.error) G.danger.copy(alpha = 0.35f) else G.border),
+        is TimelineItem.Notice -> TimelineNoticeCard(item)
+    }
+}
+
+@Composable
+private fun TimelineNoticeCard(item: TimelineItem.Notice) {
+    val displayText = remember(item.text, item.error) {
+        if (item.error) stripSoftErrorPrefix(item.text).ifBlank { item.text } else item.text
+    }
+    if (item.error) {
+        val clipboard = LocalClipboard.current
+        val haptics = rememberSolbraidHaptics()
+        val scope = rememberCoroutineScope()
+        var copied by remember(item.id, displayText) { mutableStateOf(false) }
+        LaunchedEffect(copied) { if (copied) { delay(1400); copied = false } }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = D.shape(12.dp),
+            color = G.dangerTint,
+            border = BorderStroke(D.borderWidth, G.danger.copy(alpha = 0.35f)),
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
-                    if (item.error) GaliaisIcons.AlertTriangle else GaliaisIcons.Info,
+                    GaliaisIcons.AlertTriangle,
                     contentDescription = null,
-                    tint = if (item.error) G.danger else G.inkMuted,
-                    modifier = Modifier.size(15.dp),
+                    tint = G.danger,
+                    modifier = Modifier.padding(top = 1.5.dp).size(15.dp),
+                )
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        displayText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = G.danger,
+                    )
+                }
+                if (displayText.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(D.shape(7.dp))
+                            .semantics { contentDescription = if (copied) "已复制错误信息" else "复制错误信息" }
+                            .clickable(role = Role.Button) {
+                                haptics.confirm()
+                                scope.launch {
+                                    clipboard.setClipEntry(ClipData.newPlainText("error", displayText).toClipEntry())
+                                    copied = true
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (copied) GaliaisIcons.Check else GaliaisIcons.Copy,
+                            contentDescription = null,
+                            tint = if (copied) G.success else G.danger.copy(alpha = 0.72f),
+                            modifier = Modifier.size(13.5.dp),
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        Surface(
+            Modifier,
+            shape = D.shape(10.dp),
+            color = G.surfaceSubtle,
+            border = BorderStroke(D.borderWidth, G.border),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    GaliaisIcons.Info,
+                    contentDescription = null,
+                    tint = G.inkMuted,
+                    modifier = Modifier.padding(top = 1.5.dp).size(15.dp),
                 )
                 SelectionContainer(modifier = Modifier.weight(1f, fill = false)) {
                     Text(
-                        item.text,
+                        displayText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (item.error) G.danger else G.inkMuted,
+                        color = G.inkMuted,
                     )
                 }
             }
@@ -357,7 +424,7 @@ internal fun UserMessageBubble(
                         horizontalArrangement = Arrangement.spacedBy(3.5.dp),
                     ) {
                         Icon(GaliaisIcons.Edit, contentDescription = null, tint = G.accent, modifier = Modifier.size(12.5.dp))
-                        Text("编辑重发", style = MaterialTheme.typography.labelSmall, color = G.accent, fontWeight = FontWeight.SemiBold)
+                        Text("编辑重发", style = MaterialTheme.typography.labelSmall, color = G.accent, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                     }
                 }
                 if (onRegenerate != null) {
@@ -375,7 +442,7 @@ internal fun UserMessageBubble(
                         horizontalArrangement = Arrangement.spacedBy(3.5.dp),
                     ) {
                         Icon(GaliaisIcons.Refresh, contentDescription = null, tint = G.ink, modifier = Modifier.size(12.5.dp))
-                        Text("重试", style = MaterialTheme.typography.labelSmall, color = G.ink, fontWeight = FontWeight.Medium)
+                        Text("重试", style = MaterialTheme.typography.labelSmall, color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                     }
                 }
                 if (item.text.isNotBlank()) {
@@ -386,7 +453,7 @@ internal fun UserMessageBubble(
                         horizontalArrangement = Arrangement.spacedBy(3.5.dp),
                     ) {
                         Icon(if (copied) GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copied) G.success else G.inkSubtle, modifier = Modifier.size(12.5.dp))
-                        Text(if (copied) "已复制" else "复制", style = MaterialTheme.typography.labelSmall, color = if (copied) G.success else G.inkSubtle)
+                        Text(if (copied) "已复制" else "复制", style = MaterialTheme.typography.labelSmall, color = if (copied) G.success else G.inkSubtle, maxLines = 1, softWrap = false)
                     }
                 }
                 if (onQuote != null && item.text.isNotBlank()) {
@@ -439,7 +506,7 @@ internal fun UserMessageBubble(
 private fun SmartToolCallCard(
     item: TimelineItem.ToolCall,
     onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
-    onInspectSubagent: ((String?) -> Unit)? = null,
+    onInspectSubagent: ((SubagentInspectTarget?) -> Unit)? = null,
 ) {
     val parsed = remember(item.name, item.input, item.kind) { describeToolCall(item.name, item.input, item.kind) }
     val widgetArtifact = remember(item.id, item.name, item.input) { extractArtifactsFromItems(listOf(item)).firstOrNull() }
@@ -483,16 +550,47 @@ private fun SmartToolCallCard(
                 if (widgetArtifact != null && onOpenArtifact != null) {
                     CompactActionButton(text = "预览组件", tonal = true, onClick = { onOpenArtifact(widgetArtifact) })
                 }
-                if (parsed.kind == ToolCallKind.SUBAGENT && onInspectSubagent != null) {
-                    val hintId = remember(item.result, item.id) {
-                        ITEM_AGENT_ID_RE
-                            .find(item.result.orEmpty())?.groupValues?.getOrNull(1)
-                            ?: item.id.takeIf { it.isNotBlank() }
+                if (parsed.kind == ToolCallKind.SUBAGENT && isInspectableSubagentToolCall(item) && onInspectSubagent != null) {
+                    val target = remember(item.id, item.name, item.input, item.result, item.status) {
+                        extractSubagentInspectTarget(item)
                     }
-                    TagPill("查看子代理", fg = G.claude, bg = G.claudeTint, onClick = { onInspectSubagent(hintId) })
+                    TagPill("查看子代理", fg = G.claude, bg = G.claudeTint, onClick = { onInspectSubagent(target) })
                 }
                 if (item.status == ItemStatus.FAILED || item.status == ItemStatus.DECLINED) {
                     StatusMark(item.status)
+                }
+            }
+            val recallPreview = remember(item.name, item.input, item.result, item.status) {
+                if (parsed.kind == ToolCallKind.SUBAGENT && (item.status == ItemStatus.COMPLETED || item.status == ItemStatus.FAILED)) {
+                    extractSubagentRecallPreview(item)
+                } else null
+            }
+            if (!open && recallPreview != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                        .clip(D.shape(8.dp))
+                        .background(G.surfaceSubtle)
+                        .clickable(interactionSource = null, indication = null, role = Role.Button) { open = true }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Text(
+                        "↩ 召回",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (item.status == ItemStatus.FAILED) G.danger else G.claude,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        recallPreview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = G.ink,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
             AnimatedExpandable(expanded = open) {
@@ -1107,6 +1205,7 @@ fun PlanArtifactCard(
         Column {
             Row(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .background(accentTint)
                     .clickable(interactionSource = null, indication = null, role = Role.Button) { open = !open }
                     .padding(horizontal = 13.dp, vertical = 10.dp),
@@ -1124,7 +1223,7 @@ fun PlanArtifactCard(
                     )
                 }
                 Row(
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -1819,7 +1918,7 @@ internal fun ThinkingBlock(item: TimelineItem.Reasoning, initiallyOpen: Boolean,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         Icon(if (copied) GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copied) G.success else G.inkSubtle, modifier = Modifier.size(11.dp))
-                        Text(if (copied) "已复制" else "复制摘要", fontSize = 11.sp, color = if (copied) G.success else G.inkSubtle)
+                        Text(if (copied) "已复制" else "复制摘要", fontSize = 11.sp, color = if (copied) G.success else G.inkSubtle, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -1854,7 +1953,7 @@ private fun CommandCard(item: TimelineItem.CommandRun) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(commandRunIcon(item), contentDescription = null, tint = G.codex, modifier = Modifier.size(14.dp))
+                Icon(commandRunIcon(item), contentDescription = null, tint = G.codeCodex, modifier = Modifier.size(14.dp))
                 Text(
                     oneLineTitle,
                     fontFamily = Mono,
@@ -1866,7 +1965,8 @@ private fun CommandCard(item: TimelineItem.CommandRun) {
                 )
                 AnimatedChevron(expanded = open, tint = G.codeMuted, size = 14.dp)
                 item.exitCode?.let { code ->
-                    TagPill("exit $code", fg = if (code == 0) G.success else G.danger, bg = if (code == 0) G.successTint else G.dangerTint)
+                    val exitFg = if (code == 0) G.codeSuccess else G.codeDanger
+                    TagPill("exit $code", fg = exitFg, bg = exitFg.copy(alpha = if (D.code.dark) 0.16f else 0.12f))
                 }
                 StatusMark(item.status)
             }
@@ -1875,7 +1975,7 @@ private fun CommandCard(item: TimelineItem.CommandRun) {
                     if (item.command.isNotBlank()) {
                         Surface(shape = D.shape(7.dp), color = G.codeHeader, border = BorderStroke(D.hairline, G.codeBorder)) {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("$", fontFamily = Mono, fontSize = 11.sp, color = G.codex, fontWeight = FontWeight.Bold)
+                                Text("$", fontFamily = Mono, fontSize = 11.sp, color = G.codeCodex, fontWeight = FontWeight.Bold)
                                 Box(Modifier.weight(1f).let { m -> if (expandFullCommand) m.heightIn(max = 124.dp).verticalScroll(rememberScrollState()) else m }) {
                                     Text(
                                         item.command,
@@ -1889,10 +1989,12 @@ private fun CommandCard(item: TimelineItem.CommandRun) {
                                 }
                                 if (isLongCommand) {
                                     Text(
-                                        if (expandFullCommand) "收起" else "展开(${cmdLines.size}行)",
+                                        if (expandFullCommand) "收起" else if (cmdLines.size > 1) "展开(${cmdLines.size}行)" else "展开",
                                         fontSize = 11.sp,
-                                        color = G.accent,
+                                        color = G.codeAccent,
                                         fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
                                         modifier = Modifier.clip(D.shape(4.dp)).clickable { expandFullCommand = !expandFullCommand }.padding(horizontal = 4.dp, vertical = 2.dp),
                                     )
                                 }
@@ -1910,8 +2012,8 @@ private fun CommandCard(item: TimelineItem.CommandRun) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
-                                Icon(if (copiedLabel == "cmd") GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copiedLabel == "cmd") G.codex else G.codeMuted, modifier = Modifier.size(12.dp))
-                                Text(if (copiedLabel == "cmd") "已复制" else "复制命令", fontSize = 11.sp, color = if (copiedLabel == "cmd") G.codex else G.codeMuted)
+                                Icon(if (copiedLabel == "cmd") GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copiedLabel == "cmd") G.codeSuccess else G.codeMuted, modifier = Modifier.size(12.dp))
+                                Text(if (copiedLabel == "cmd") "已复制" else "复制命令", fontSize = 11.sp, color = if (copiedLabel == "cmd") G.codeSuccess else G.codeMuted, maxLines = 1, softWrap = false)
                             }
                         }
                         if (item.output.isNotBlank()) {
@@ -1922,8 +2024,8 @@ private fun CommandCard(item: TimelineItem.CommandRun) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
-                                Icon(if (copiedLabel == "out") GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copiedLabel == "out") G.codex else G.codeMuted, modifier = Modifier.size(12.dp))
-                                Text(if (copiedLabel == "out") "已复制" else "复制输出", fontSize = 11.sp, color = if (copiedLabel == "out") G.codex else G.codeMuted)
+                                Icon(if (copiedLabel == "out") GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copiedLabel == "out") G.codeSuccess else G.codeMuted, modifier = Modifier.size(12.dp))
+                                Text(if (copiedLabel == "out") "已复制" else "复制输出", fontSize = 11.sp, color = if (copiedLabel == "out") G.codeSuccess else G.codeMuted, maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -1978,150 +2080,181 @@ private fun DelegationCard(
     val startedAt = item.startedAtMs
     val ticking = item.status == ItemStatus.RUNNING && startedAt != null
     val sharedNowMs by rememberSharedSecondClockMs(active = ticking)
-    val liveDurationMs: Long? = if (ticking && startedAt != null) {
+    val liveDurationMs: Long? = if (item.status == ItemStatus.RUNNING && startedAt != null) {
         (sharedNowMs - startedAt).coerceAtLeast(0L)
     } else {
         item.durationMs
     }
-    val heading = item.description?.takeIf { it.isNotBlank() } ?: "子代理 · ${item.target.label}"
+    var open by rememberSaveable(item.id) { mutableStateOf(item.status == ItemStatus.FAILED) }
+    val heading = item.description?.takeIf { it.isNotBlank() }
+        ?: item.task.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(60)
+        ?: "子代理 · ${item.target.label}"
+    val recallPreview = remember(item.result, item.status) {
+        if (item.status == ItemStatus.COMPLETED || item.status == ItemStatus.FAILED) {
+            extractDelegationRecallPreview(item.result)
+        } else null
+    }
     val borderColor = when {
-        item.awaitingApproval && item.status == ItemStatus.RUNNING -> G.warning.copy(alpha = 0.72f)
-        item.status == ItemStatus.RUNNING -> accent.copy(alpha = 0.55f)
-        else -> accent.copy(alpha = 0.36f)
+        item.awaitingApproval && item.status == ItemStatus.RUNNING -> G.warning.copy(alpha = 0.68f)
+        item.status == ItemStatus.FAILED -> G.danger.copy(alpha = 0.45f)
+        item.status == ItemStatus.RUNNING -> accent.copy(alpha = 0.45f)
+        else -> G.border
     }
     Surface(
         Modifier.fillMaxWidth(),
-        shape = D.cardShape,
+        shape = D.shape(10.dp),
         color = G.surface,
-        border = BorderStroke(1.dp, borderColor),
+        border = BorderStroke(0.75.dp, borderColor),
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(D.shape(8.dp))
-                    .then(item.child?.let { child ->
-                        Modifier.clickable(
-                            role = Role.Button,
-                            onClickLabel = if (item.status == ItemStatus.RUNNING) "实时查看子代理" else "查看子代理会话",
-                        ) { onOpenConversation(child) }
-                    } ?: Modifier),
+                    .clickable(interactionSource = null, indication = null, role = Role.Button) { open = !open },
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                AgentAppIcon(engine = item.target, size = 20.dp)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        heading,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = G.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        TagPill("委派 → ${item.target.label}", fg = accent, bg = tint)
-                        if (item.inheritsParent) {
-                            TagPill("继承父会话", fg = G.accent, bg = G.accentContainer)
-                        }
-                        if (item.resumed) {
-                            TagPill("续跑", fg = G.accent, bg = G.accentContainer)
-                        }
-                        item.model?.takeIf { it.isNotBlank() }?.let { model ->
-                            TagPill(model, fg = G.inkMuted, bg = G.surfaceSubtle, border = G.border)
-                        }
-                        item.effort?.takeIf { it.isNotBlank() }?.let { effort ->
-                            TagPill(effortLabel(effort), fg = G.inkMuted, bg = G.surfaceSubtle, border = G.border)
-                        }
-                    }
-                }
+                if (item.status == ItemStatus.RUNNING) PulsingDot(if (item.awaitingApproval) G.warning else accent, size = 6.dp)
+                AgentAppIcon(engine = item.target, size = 15.dp)
+                Text(
+                    heading,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = G.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TagPill(item.target.label, fg = accent, bg = tint)
                 liveDurationMs?.let { dur ->
                     Text(
                         formatDelegationDuration(dur),
                         fontFamily = Mono,
-                        fontSize = 11.sp,
-                        color = G.inkMuted,
+                        fontSize = 10.5.sp,
+                        color = G.inkSubtle,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
-                StatusMark(item.status)
-                if (item.child != null) {
-                    Icon(
-                        GaliaisIcons.ChevronRight,
-                        contentDescription = null,
-                        tint = G.inkSubtle,
-                        modifier = Modifier.size(14.dp),
-                    )
+                if (item.awaitingApproval && item.status == ItemStatus.RUNNING && item.child != null) {
+                    TagPill("待审批 →", fg = G.warning, bg = G.warningTint, onClick = { onOpenConversation(item.child) })
+                } else if (item.child != null) {
+                    TagPill(if (item.status == ItemStatus.RUNNING) "查看" else "子会话", fg = G.inkMuted, bg = G.surfaceSubtle, border = G.border, onClick = { onOpenConversation(item.child) })
                 }
+                if (item.status == ItemStatus.FAILED) {
+                    TagPill("失败", fg = G.danger, bg = G.dangerTint)
+                } else if (item.status != ItemStatus.RUNNING) {
+                    StatusMark(item.status)
+                }
+                AnimatedChevron(expanded = open, tint = G.inkSubtle, size = 12.dp)
             }
 
-            if (item.awaitingApproval && item.status == ItemStatus.RUNNING) {
-                Surface(
-                    shape = D.shape(8.dp),
-                    color = G.warningTint,
-                    border = BorderStroke(D.borderWidth, G.warning.copy(alpha = 0.45f)),
+            if (item.status == ItemStatus.RUNNING) {
+                val liveLine = buildList {
+                    if (item.awaitingApproval) add("等待审批确认")
+                    else item.liveActivity?.takeIf { it.isNotBlank() }?.let(::add)
+                    if (item.toolCount > 0) add("工具 ${item.toolCount}")
+                    if (item.fileEditCount > 0) add("文件 ${item.fileEditCount}")
+                }.joinToString(" · ")
+                if (liveLine.isNotBlank()) {
+                    Text(
+                        "↳ $liveLine",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (item.awaitingApproval) G.warning else G.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else if (!open && recallPreview != null) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(item.child?.let { child -> Modifier.clickable(role = Role.Button) { onOpenConversation(child) } } ?: Modifier),
+                        .clip(D.shape(7.dp))
+                        .background(G.surfaceSubtle)
+                        .clickable(interactionSource = null, indication = null, role = Role.Button) { open = true }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.Top,
                 ) {
-                    Row(
-                        Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            "子代理等待审批确认",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = G.warning,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (item.child != null) {
-                            Text("点击处理 →", style = MaterialTheme.typography.labelSmall, color = G.warning)
+                    Text(
+                        "↩ 召回",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (item.status == ItemStatus.FAILED) G.danger else accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        recallPreview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = G.ink,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            AnimatedExpandable(expanded = open) {
+                Column(Modifier.padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val metaChips = buildList {
+                        item.model?.takeIf { it.isNotBlank() }?.let(::add)
+                        item.effort?.takeIf { it.isNotBlank() }?.let { add(effortLabel(it)) }
+                        if (item.inheritsParent) add("继承父会话")
+                        if (item.resumed) add("续跑")
+                        if (item.toolCount > 0) add("工具 ${item.toolCount}")
+                        if (item.fileEditCount > 0) add("文件 ${item.fileEditCount}")
+                    }
+                    if (metaChips.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            metaChips.forEach { chip ->
+                                TagPill(chip, fg = G.inkMuted, bg = G.surfaceSubtle, border = G.border)
+                            }
                         }
                     }
-                }
-            } else if (item.status == ItemStatus.RUNNING && !item.liveActivity.isNullOrBlank()) {
-                Text(
-                    "↳ ${item.liveActivity}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = G.inkMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            if (item.toolCount > 0 || item.fileEditCount > 0) {
-                val statsText = buildList {
-                    if (item.toolCount > 0) add("工具调用 ${item.toolCount} 次")
-                    if (item.fileEditCount > 0) add("编辑文件 ${item.fileEditCount} 个")
-                }.joinToString(" · ")
-                Text(statsText, fontFamily = Mono, fontSize = 11.sp, color = G.inkSubtle)
-            }
-
-            if (!item.description.isNullOrBlank() && item.task.length > 140) {
-                Collapsible("查看任务指令", initiallyOpen = false) {
-                    Text(item.task, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
-                }
-            } else {
-                Text(item.task, maxLines = 4, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, color = G.ink)
-            }
-
-            item.result?.let { Collapsible("查看子代理结果", initiallyOpen = item.status == ItemStatus.FAILED) { Markdown(it) } }
-            if (item.child != null || item.status == ItemStatus.RUNNING) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    item.child?.let { child ->
-                        PrimaryPillButton(
-                            when {
-                                item.awaitingApproval && item.status == ItemStatus.RUNNING -> "进入处理审批 →"
-                                item.status == ItemStatus.RUNNING -> "实时查看 →"
-                                else -> "查看子会话 →"
-                            },
-                            onClick = { onOpenConversation(child) },
-                        )
+                    if (item.task.isNotBlank()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(D.shape(7.dp))
+                                .background(G.surfaceSubtle)
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text("任务指令", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
+                            Text(item.task, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                        }
                     }
-                    if (item.status == ItemStatus.RUNNING) {
-                        SecondaryPillButton("取消委派", danger = true, onClick = { onCancelDelegation(item.id) })
+                    item.result?.takeIf { it.isNotBlank() }?.let { res ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(D.shape(7.dp))
+                                .background(G.surfaceSubtle)
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                if (item.status == ItemStatus.FAILED) "失败输出" else "召回结果",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (item.status == ItemStatus.FAILED) G.danger else accent,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Markdown(res)
+                        }
+                    }
+                    if (item.child != null || item.status == ItemStatus.RUNNING) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            item.child?.let { child ->
+                                CompactActionButton(
+                                    text = if (item.awaitingApproval && item.status == ItemStatus.RUNNING) "处理审批" else "进入子会话",
+                                    primary = item.awaitingApproval && item.status == ItemStatus.RUNNING,
+                                    tonal = !(item.awaitingApproval && item.status == ItemStatus.RUNNING),
+                                    onClick = { onOpenConversation(child) },
+                                )
+                            }
+                            if (item.status == ItemStatus.RUNNING) {
+                                CompactActionButton(text = "取消委派", danger = true, onClick = { onCancelDelegation(item.id) })
+                            }
+                        }
                     }
                 }
             }

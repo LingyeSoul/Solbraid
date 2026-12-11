@@ -5,6 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+internal val serviceIdPattern = Regex("^[a-zA-Z0-9_-]{1,64}$")
+internal fun requireServiceId(id: String) = id.also { require(serviceIdPattern.matches(it)) { "非法服务 ID" } }
+
 private val SAFE_LINUX_ENV_ID_RE = Regex("^[a-z0-9]{4,12}$")
 
 /** 自定义宿主机 → 容器绑定挂载项。 */
@@ -143,6 +146,14 @@ data class LinuxDevicePassthrough(
     }
 }
 
+internal val linuxLoginName = Regex("[a-z_][a-z0-9_-]{0,31}")
+internal const val linuxLoginHint = "登录名须以小写字母或下划线开头，仅可包含小写字母、数字、下划线和连字符，最多 32 位"
+
+internal fun requireLinuxLogin(value: String): String {
+    require(linuxLoginName.matches(value)) { linuxLoginHint }
+    return value
+}
+
 /** 用户身份、Shell 与 Root chroot / PRoot 底层运行参数微调。 */
 @Immutable
 data class LinuxRuntimeTuning(
@@ -172,7 +183,7 @@ data class LinuxRuntimeTuning(
     val envPassthroughWhitelist: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
-        put("defaultUser", defaultUser)
+        put("defaultUser", requireLinuxLogin(defaultUser))
         put("uid", uid)
         put("loginShell", loginShell)
         put("sudoNoPasswd", sudoNoPasswd)
@@ -204,7 +215,7 @@ data class LinuxRuntimeTuning(
                 if (arr != null) for (i in 0 until arr.length()) arr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(::add)
             }
             return LinuxRuntimeTuning(
-                defaultUser = obj.optString("defaultUser", "agent").ifBlank { "agent" },
+                defaultUser = obj.optString("defaultUser", "agent").takeIf(linuxLoginName::matches) ?: "agent",
                 uid = obj.optInt("uid", 1000).coerceIn(0, 65534),
                 loginShell = obj.optString("loginShell").trim(),
                 sudoNoPasswd = obj.optBoolean("sudoNoPasswd", true),
@@ -241,6 +252,8 @@ data class LinuxManagedService(
     val autoStart: Boolean = false,
     val runAsRoot: Boolean = false,
 ) {
+    init { requireServiceId(id) }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("name", name)
@@ -256,8 +269,10 @@ data class LinuxManagedService(
             val name = obj.optString("name").trim()
             val cmd = obj.optString("command").trim()
             if (name.isEmpty() || cmd.isEmpty()) return null
+            val id = if (obj.has("id")) obj.opt("id") as? String ?: return null else UUID.randomUUID().toString()
+            if (!serviceIdPattern.matches(id)) return null
             return LinuxManagedService(
-                id = obj.optString("id").ifBlank { UUID.randomUUID().toString().replace("-", "").take(8) },
+                id = id,
                 name = name.take(48),
                 command = cmd.take(1024),
                 cwd = obj.optString("cwd", "/home/agent").ifBlank { "/home/agent" },
@@ -386,6 +401,7 @@ data class LinuxEnvConfig(
     val isPrimaryDefault: Boolean get() = id == DEFAULT_LINUX_ENV_ID
 
     fun normalized(): LinuxEnvConfig {
+        requireLinuxLogin(tuning.defaultUser)
         val cleanId = sanitizeEnvId(id)
         val cleanDistro = distroId.trim().lowercase().ifEmpty { "ubuntu" }
         val musl = isMusl || cleanDistro == "alpine"

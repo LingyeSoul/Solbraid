@@ -7,7 +7,6 @@ import {validateSocketSecurity} from "./security-policy.mjs";
 
 const MAX_TASK_CHARS = 100_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-const ALLOWED_EFFORTS = new Set(["inherit", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 // 在 MCP wait 调用中单次等待上限设为 150s，远低于 Antigravity 180s 硬超时，避免客户端误杀正在运行的子代理。
 const MAX_MCP_WAIT_SEC = 150;
 const DEFAULT_MCP_WAIT_SEC = 90;

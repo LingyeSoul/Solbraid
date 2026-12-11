@@ -11,7 +11,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 
 enum class DeferredInstallPhase {
     /** 已完成编译与签名校验，等待当前运行的 Agent 回合结束。 */
@@ -48,7 +50,7 @@ class SelfBuildInstallCoordinator(
     private val agentBusyFlow: StateFlow<Boolean>,
     private val settleDelayMs: Long = 2_000L,
     private val executeInstall: suspend (PendingSelfBuildInstall) -> Unit,
-    private val onCleanupStaged: (String) -> Unit = { path -> runCatching { File(path).delete() } },
+    private val onCleanupStaged: (String) -> Unit = { path -> discardStagedFiles(File(path)) },
     private val onNotify: (String) -> Unit = {},
 ) {
     private val lock = Any()
@@ -62,7 +64,7 @@ class SelfBuildInstallCoordinator(
     fun schedule(install: PendingSelfBuildInstall) {
         val stalePath: String?
         synchronized(lock) {
-            watcherJob?.cancel()
+            if (current?.id != triggeredId) watcherJob?.cancel()
             watcherJob = null
             stalePath = current?.takeIf { triggeredId != it.id }?.stagedApkPath
             val initialPhase = if (agentBusyFlow.value) {
@@ -183,5 +185,169 @@ class SelfBuildInstallCoordinator(
                 }
             }
         }
+    }
+}
+
+private fun discardStagedFiles(apk: File) {
+    val dm = File(apk.parentFile, apk.nameWithoutExtension + ".dm")
+    for (file in listOf(apk, dm, File(dm.path + ".tmp"), File(apk.path + ".tmp"))) file.delete()
+}
+
+/** The watchdog unlinks its source only after copying both files. An ambiguous
+ * IPC disconnect leaves the same grace period as the system installer. */
+internal class StagedApkLeases {
+    private val active = mutableSetOf<File>()
+    private val handedOff = mutableMapOf<File, Long>()
+    private val retentionMs = 30 * 60_000L
+
+    @Synchronized fun acquire(apk: File) { active.add(apk) }
+
+    @Synchronized fun handOff(apk: File) {
+        val now = System.currentTimeMillis()
+        // Persist the grace period across package replacement or host process death.
+        for (file in listOf(apk, File(apk.parentFile, apk.nameWithoutExtension + ".dm"))) {
+            if (file.exists()) check(file.setLastModified(now))
+        }
+        handedOff[apk] = now
+        active.remove(apk)
+    }
+
+    @Synchronized fun discard(apk: File) {
+        if (apk in handedOff) return
+        active.remove(apk)
+        discardStagedFiles(apk)
+    }
+
+    @Synchronized fun releaseFailedHandoff(apk: File) {
+        handedOff.remove(apk)
+        discard(apk)
+    }
+
+    @Synchronized fun prune(directory: File) {
+        val cutoff = System.currentTimeMillis() - retentionMs
+        handedOff.entries.removeAll { it.value <= cutoff }
+        directory.listFiles()?.forEach { file ->
+            val artifact = File(directory, file.name.removeSuffix(".tmp"))
+            if (!artifact.name.startsWith("solbraid-") || artifact.extension !in setOf("apk", "dm")) return@forEach
+            val apk = File(directory, artifact.nameWithoutExtension + ".apk")
+            if (apk !in active && apk !in handedOff && file.lastModified() <= cutoff) file.delete()
+        }
+    }
+}
+
+internal fun extractLastJsonObject(raw: String): JSONObject? {
+    val trimmed = raw.trim()
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        runCatching { return JSONObject(trimmed) }
+    }
+    for (line in raw.lineSequence().map { it.trim() }.toList().asReversed()) {
+        if (line.startsWith("{") && line.endsWith("}")) {
+            runCatching { return JSONObject(line) }
+        }
+    }
+    return null
+}
+
+internal fun computeFileSha256Hex(file: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    val buf = ByteArray(64 * 1024)
+    file.inputStream().use { input ->
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
+        }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
+internal fun parseSelfBuildHostStatus(raw: String): JSONObject {
+    val data = extractLastJsonObject(raw)
+        ?: throw IllegalStateException("自更新状态 JSON 解析失败：${raw.take(240)}")
+    return JSONObject()
+        .put("hasBackup", data.optBoolean("hasBackup", false))
+        .put("backupApk", data.optString("backupApk", ""))
+        .put("backupGeneration", data.optString("backupGeneration", ""))
+        .put("backupVersionCode", data.optLong("backupVersionCode", 0L))
+        .put("backupSizeBytes", data.optLong("backupSizeBytes", 0L))
+        .put("backupCreatedTs", data.optLong("backupCreatedTs", 0L))
+        .put("watchdogActive", data.optBoolean("active", false))
+        .put("watchdogActivePid", data.optInt("activePid", 0))
+        .put("watchdogActiveTxId", data.optString("activeTxId", ""))
+        .put("diskFreeMb", data.optLong("diskFreeMb", 0L))
+        .put("watchdogLogFile", data.optString("logFile", ""))
+        .put("watchdogLogTail", data.optString("logTail", ""))
+        .put("heartbeat", data.optJSONObject("heartbeat") ?: JSONObject())
+        .put("watchdogStatus", data.optJSONObject("status") ?: JSONObject())
+}
+
+internal fun watchdogPhaseLabel(phase: String): String = when (phase) {
+    "preparing" -> "准备与备份"
+    "installing" -> "安装中"
+    "verifying" -> "首帧心跳校验"
+    "healthy" -> "健康通过"
+    "installed_no_watchdog" -> "已直接安装"
+    "rolling_back" -> "正在回滚"
+    "verifying_rollback" -> "回滚校验中"
+    "rolled_back" -> "已回滚"
+    "backup_failed" -> "旧版备份失败"
+    "insufficient_space" -> "空间不足"
+    "stage_failed" -> "候选包校验失败"
+    "install_failed" -> "安装失败"
+    "rollback_launch_failed" -> "回滚后未确认首帧"
+    "rollback_failed" -> "回滚安装失败"
+    "rollback_unavailable" -> "无可用回滚点"
+    "error" -> "执行错误"
+    else -> phase.ifBlank { "未知状态" }
+}
+
+private val WATCHDOG_TERMINAL_FAILURE_PHASES = setOf(
+    "backup_failed",
+    "insufficient_space",
+    "stage_failed",
+    "install_failed",
+    "error",
+    "rollback_failed",
+    "rollback_unavailable",
+    "rollback_launch_failed",
+)
+
+internal fun isWatchdogTerminalPhase(phase: String): Boolean =
+    phase in WATCHDOG_TERMINAL_FAILURE_PHASES || phase in setOf("healthy", "installed_no_watchdog", "rolled_back")
+
+internal fun formatWatchdogOutcomeNotice(
+    status: JSONObject,
+    expectedTxId: String? = null,
+    nowMs: Long = System.currentTimeMillis(),
+    maxAgeMs: Long = 5 * 60_000L,
+): String? {
+    val phase = status.optString("phase").trim()
+    if (phase.isEmpty()) return null
+    val txId = status.optString("txId").trim()
+    val ok = status.optBoolean("ok", false)
+    val rolledBack = status.optBoolean("rolledBack", false)
+    val detail = status.optString("detail").trim()
+
+    if (expectedTxId != null) {
+        if (txId != expectedTxId) return null
+        if (phase in WATCHDOG_TERMINAL_FAILURE_PHASES) {
+            val label = watchdogPhaseLabel(phase)
+            return if (detail.isNotEmpty()) "自更新看门狗已中止（$label）：$detail"
+            else "自更新看门狗已中止（$label）"
+        }
+        if (phase == "rolled_back" && !ok) {
+            return detail.ifEmpty { "新版本启动异常，看门狗已自动回滚至上一稳定版本" }
+        }
+        return null
+    }
+
+    val ts = status.optLong("ts", 0L)
+    if (ts <= 0L || (nowMs - ts) > maxAgeMs || (ts - nowMs) > 60_000L) return null
+    return when {
+        phase == "rolled_back" && rolledBack && !ok ->
+            detail.ifEmpty { "新版本启动异常，看门狗已自动回滚至上一稳定版本" }
+        phase in setOf("rollback_launch_failed", "rollback_failed", "rollback_unavailable") ->
+            "看门狗回滚告警（${watchdogPhaseLabel(phase)}）：${detail.ifEmpty { "请检查看门狗日志" }}"
+        else -> null
     }
 }

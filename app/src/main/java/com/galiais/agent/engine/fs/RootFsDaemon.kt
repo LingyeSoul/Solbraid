@@ -38,6 +38,77 @@ internal class RootFsDaemon(
 
     data class ExecOutput(val exitCode: Int, val stdout: String)
 
+    /** One operation owns this handle, including the race between stop and process publication. */
+    class CommandHandle : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+        companion object Key : kotlin.coroutines.CoroutineContext.Key<CommandHandle>
+        private var interrupted = false
+        private var stop: (() -> Unit)? = null
+
+        @Synchronized fun attach(callback: () -> Unit) {
+            check(stop == null)
+            stop = callback
+            if (interrupted) callback()
+        }
+        @Synchronized fun interrupt() {
+            interrupted = true
+            stop?.invoke()
+        }
+        @Synchronized fun checkActive() {
+            if (interrupted) throw java.util.concurrent.CancellationException("Root 操控已中断")
+        }
+        @Synchronized fun detach() { stop = null }
+    }
+
+    fun execInterruptible(script: String, timeoutMs: Long, handle: CommandHandle, beforeExecute: () -> Unit): ExecOutput {
+        handle.checkActive()
+        beforeExecute()
+        val managed = com.galiais.agent.ManagedRootProcess(context, File("/proc/self/fd/0"))
+        val close = java.util.concurrent.FutureTask<Unit> { managed.close(0L) }
+        val closing = AtomicBoolean(false)
+        val interrupt = {
+            if (closing.compareAndSet(false, true)) {
+                Thread(close, "MobileRoot-Interrupt").apply { isDaemon = true; start() }
+            }
+            Unit
+        }
+        handle.attach(interrupt)
+        val timer = watchdog.schedule({ interrupt() }, timeoutMs, TimeUnit.MILLISECONDS)
+        try {
+            val reader = managed.process.inputStream.bufferedReader()
+            managed.acknowledge(reader)
+            beforeExecute()
+            handle.checkActive()
+            managed.process.outputStream.bufferedWriter().use { it.write("(\n$script\n) 2>&1\n") }
+            val output = StringBuilder()
+            val buf = CharArray(8192)
+            while (true) {
+                val n = reader.read(buf)
+                if (n < 0) break
+                output.append(buf, 0, minOf(n, MAX_OUTPUT_CHARS - output.length))
+            }
+            val code = managed.process.waitFor()
+            handle.checkActive()
+            check(!closing.get()) { "Root 操控超时" }
+            return ExecOutput(code, output.toString().trimEnd('\n'))
+        } finally {
+            timer.cancel(false)
+            close.run()
+            try {
+                close.get()
+            } catch (failure: java.util.concurrent.ExecutionException) {
+                // Keep ownership until the driver confirms exit, even if the first reap timed out.
+                var retryDelay = 250L
+                while (runCatching { managed.close(0L) }.isFailure) {
+                    Thread.sleep(retryDelay)
+                    retryDelay = minOf(retryDelay * 2, 5_000L)
+                }
+                throw failure
+            } finally {
+                handle.detach()
+            }
+        }
+    }
+
     fun isProtectedSystemPath(path: String): Boolean {
         val p = normalizeVfsPath(path)
         return PROTECTED_PREFIXES.any { p == it || p.startsWith("$it/") }
@@ -59,7 +130,28 @@ internal class RootFsDaemon(
         }
     }
 
-    private fun shQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
+
+    fun guestTargetExists(file: File, root: File): Boolean {
+        if (file == root) return exec(enterGuestDirectory(root, root)).exitCode == 0
+        val path = shQuote("./" + file.name)
+        return exec(enterGuestDirectory(requireNotNull(file.parentFile), root) + "[ ! -L $path ] && [ -e $path ]").exitCode == 0
+    }
+
+    /** Called for a single component after its parent has been resolved under the guest root. */
+    fun guestLinkTarget(file: File, domainRoot: File): String? {
+        val path = shQuote("./" + file.name)
+        val parent = requireNotNull(file.parentFile)
+        val out = exec("""
+            ${enterGuestDirectory(parent, domainRoot)}
+            printf '.'
+            if [ -L $path ]; then readlink -n -- $path || exit 23; fi
+            printf '.'
+        """.trimIndent())
+        if (out.exitCode != 0 || !out.stdout.startsWith('.') || !out.stdout.endsWith('.') || out.stdout.length < 2) {
+            throw SecurityException("无法安全解析 Linux 符号链接")
+        }
+        return out.stdout.substring(1, out.stdout.lastIndex).ifEmpty { null }
+    }
 
     private fun ensureConnectedLocked() {
         val cur = process
@@ -154,9 +246,9 @@ internal class RootFsDaemon(
                         runCatching { w.close() }
                     }, timeoutMs, TimeUnit.MILLISECONDS)
                 }
-                w.write("{\n")
+                w.write("(\n")
                 w.write(script)
-                w.write("\n} 2>&1\n")
+                w.write("\n) 2>&1\n")
                 w.write("__rfs_rc=\$?\nprintf '\\n%s:%s\\n' '$sentinel' \"\$__rfs_rc\"\n")
                 w.flush()
                 val sb = StringBuilder()
@@ -193,11 +285,12 @@ internal class RootFsDaemon(
     }
 
     /** 毫秒级列出任意 Root 目录（使用 find -exec stat {} + 批量系统调用，百项目录 ~20ms，支持空格/中文/软链断链与 SELinux）。 */
-    fun listDirectory(physicalDir: String, scope: FileScope, virtualDir: String): List<FileNode> {
-        val qDir = shQuote(physicalDir)
+    fun listDirectory(physicalDir: String, scope: FileScope, virtualDir: String, domainRoot: File? = null): List<FileNode> {
+        val qDir = if (domainRoot == null) shQuote(physicalDir) else "."
         val sep = "\u001F"
         val marker = "__RFS_LINKS_${UUID.randomUUID().toString().replace("-", "")}__"
         val script = """
+            ${if (domainRoot == null) "" else enterGuestDirectory(File(physicalDir), domainRoot)}
             if [ ! -d $qDir ]; then echo "NOT_A_DIRECTORY"; exit 2; fi
             cd -- $qDir || exit 1
             find . -maxdepth 1 -mindepth 1 -exec stat -c '%A$sep%a$sep%U$sep%G$sep%s$sep%Y$sep%C$sep%n' {} + 2>/dev/null
@@ -207,7 +300,9 @@ internal class RootFsDaemon(
               [ -L "${'$'}__f" ] || continue
               __tgt=${'$'}(readlink -- "${'$'}__f" 2>/dev/null || true)
               __dir=0; __broken=0
-              if [ -d "${'$'}__f" ]; then __dir=1; elif [ ! -e "${'$'}__f" ]; then __broken=1; fi
+              if [ "${domainRoot == null}" = true ]; then
+                if [ -d "${'$'}__f" ]; then __dir=1; elif [ ! -e "${'$'}__f" ]; then __broken=1; fi
+              fi
               printf '%s$sep%s$sep%s$sep%s\n' "${'$'}__dir" "${'$'}__broken" "${'$'}__tgt" "${'$'}__f"
             done
         """.trimIndent()
@@ -249,8 +344,13 @@ internal class RootFsDaemon(
             val firstChar = perm.firstOrNull() ?: '-'
             val isLink = firstChar == 'l'
             val lm = if (isLink) linkMeta[name] else null
-            val isDir = if (isLink) (lm?.first == true) else (firstChar == 'd')
-            val broken = lm?.second == true
+            val resolvedLink = if (isLink && domainRoot != null) runCatching {
+                LocalFsHelper.resolveGuestPath(domainRoot, joinVfsPath(base, name)) { guestLinkTarget(it, domainRoot) }
+            }.getOrNull() else null
+            val isDir = if (domainRoot != null && isLink) {
+                resolvedLink != null && exec(enterGuestDirectory(resolvedLink, domainRoot)).exitCode == 0
+            } else if (isLink) (lm?.first == true) else (firstChar == 'd')
+            val broken = if (domainRoot != null && isLink) resolvedLink == null || !guestTargetExists(resolvedLink, domainRoot) else lm?.second == true
             val tgt = lm?.third
             val vPath = if (base == "/") "/$name" else "$base/$name"
             nodes += FileNode(
@@ -275,16 +375,19 @@ internal class RootFsDaemon(
         return nodes
     }
 
-    fun statNode(physicalPath: String, scope: FileScope, virtualPath: String): FileNode {
-        val qPath = shQuote(physicalPath)
+    fun statNode(physicalPath: String, scope: FileScope, virtualPath: String, targetPath: String = physicalPath, domainRoot: File? = null): FileNode {
+        val file = File(physicalPath)
+        val qPath = shQuote(if (domainRoot == null) physicalPath else if (file == domainRoot) "." else "./" + file.name)
+        val enter = if (domainRoot == null) "" else enterGuestDirectory(if (file == domainRoot) file else requireNotNull(file.parentFile), domainRoot)
+        val qTarget = shQuote(targetPath)
         val sep = "\u001F"
-        val script = """
-            [ -e $qPath ] || [ -L $qPath ] || { echo "ENOENT"; exit 2; }
+        val script = enter + """
+            [ -L $qPath ] || [ -e $qPath ] || { echo "ENOENT"; exit 2; }
             __st=${'$'}(stat -c '%A$sep%a$sep%U$sep%G$sep%s$sep%Y$sep%C' -- $qPath 2>/dev/null) || exit 1
             __dir=0; __broken=0; __tgt=""
             if [ -L $qPath ]; then
               __tgt=${'$'}(readlink -- $qPath 2>/dev/null || true)
-              if [ -d $qPath ]; then __dir=1; elif [ ! -e $qPath ]; then __broken=1; fi
+              ${if (domainRoot == null) "if [ -d $qTarget ]; then __dir=1; elif [ ! -e $qTarget ]; then __broken=1; fi" else ":"}
             elif [ -d $qPath ]; then
               __dir=1
             fi
@@ -299,14 +402,16 @@ internal class RootFsDaemon(
         val firstChar = perm.firstOrNull() ?: '-'
         val norm = normalizeVfsPath(virtualPath)
         val name = norm.substringAfterLast('/').ifEmpty { "/" }
+        val guestLink = firstChar == 'l' && domainRoot != null
+        val isDir = if (guestLink) exec(enterGuestDirectory(File(targetPath), requireNotNull(domainRoot))).exitCode == 0 else parts.getOrNull(7) == "1"
         return FileNode(
             scope = scope,
             path = norm,
             name = name,
-            isDirectory = parts.getOrNull(7) == "1",
+            isDirectory = isDir,
             isSymlink = firstChar == 'l',
             symlinkTarget = parts.getOrNull(9)?.takeIf { it.isNotEmpty() },
-            isBrokenSymlink = parts.getOrNull(8) == "1",
+            isBrokenSymlink = if (guestLink) !guestTargetExists(File(targetPath), requireNotNull(domainRoot)) else parts.getOrNull(8) == "1",
             size = parts.getOrNull(4)?.toLongOrNull() ?: 0L,
             lastModifiedMs = (parts.getOrNull(5)?.toLongOrNull() ?: 0L) * 1000L,
             permissions = perm,
@@ -314,15 +419,15 @@ internal class RootFsDaemon(
             owner = parts.getOrElse(2) { "" },
             group = parts.getOrElse(3) { "" },
             selinuxContext = parts.getOrNull(6)?.takeIf { it.isNotBlank() && it != "?" },
-            mimeType = if (parts.getOrNull(7) == "1") "inode/directory" else TextCodec.guessMimeType(name),
+            mimeType = if (isDir) "inode/directory" else TextCodec.guessMimeType(name),
             isSpecialFile = firstChar in setOf('c', 'b', 'p', 's'),
         )
     }
 
     /** 将任意 Root 权限文件高速拷贝到应用私有缓存文件（自动赋权为应用可读，兼容 /proc /sys 与容器内 proc/sys 伪文件并拦截特殊设备）。 */
-    fun stageFileToReadable(physicalSrc: String, destFile: File, maxBytes: Long = -1L) {
+    fun stageFileToReadable(physicalSrc: String, destFile: File, maxBytes: Long = -1L, domainRoot: File? = null) {
         destFile.parentFile?.mkdirs()
-        val qSrc = shQuote(physicalSrc)
+        val qSrc = if (domainRoot == null) shQuote(physicalSrc) else "/proc/self/fd/8"
         val qDst = shQuote(destFile.absolutePath)
         val isPseudoFs = physicalSrc.startsWith("/proc/") || physicalSrc.startsWith("/sys/") ||
             physicalSrc.contains("/proc/") || physicalSrc.contains("/sys/")
@@ -339,13 +444,30 @@ internal class RootFsDaemon(
         } else {
             "cp -fL -- $qSrc $qDst || cat -- $qSrc > $qDst"
         }
-        val script = """
-            [ -e $qSrc ] || { echo "源文件不存在"; exit 2; }
-            $specialGuard
-            $copyCmd || exit 1
-            chown $appUid:$appUid $qDst 2>/dev/null || true
-            chmod 600 $qDst 2>/dev/null || true
-        """.trimIndent()
+        val script = if (domainRoot != null) {
+            val src = File(physicalSrc)
+            val qLeaf = shQuote("./" + src.name)
+            """
+                ${enterGuestDirectory(requireNotNull(src.parentFile), domainRoot).trimEnd()}
+                [ ! -L $qLeaf ] && [ -f $qLeaf ] || exit 23
+                (
+                  [ "${'$'}(readlink -n /proc/self/fd/8 && printf .)" = ${shQuote(physicalSrc + ".")} ] || { echo 'Linux 读取目标已变更'; exit 23; }
+                  [ -e $qSrc ] || { echo "源文件不存在"; exit 2; }
+                  $specialGuard
+                  $copyCmd || exit 1
+                ) 8<$qLeaf || exit ${'$'}?
+                chown $appUid:$appUid $qDst 2>/dev/null || true
+                chmod 600 $qDst 2>/dev/null || true
+            """.trimIndent()
+        } else {
+            """
+                [ -e $qSrc ] || { echo "源文件不存在"; exit 2; }
+                $specialGuard
+                $copyCmd || exit 1
+                chown $appUid:$appUid $qDst 2>/dev/null || true
+                chmod 600 $qDst 2>/dev/null || true
+            """.trimIndent()
+        }
         val out = exec(script)
         if (out.exitCode != 0) throw IllegalStateException(out.stdout.ifBlank { "Root 读取文件失败：$physicalSrc" })
     }
@@ -378,22 +500,22 @@ internal class RootFsDaemon(
         createBackup: Boolean = false,
         createModeOctal: String = "644",
         failIfExists: Boolean = false,
+        domainRoot: File? = null,
     ) {
         val safeMode = createModeOctal.trim().takeIf { Regex("^[0-7]{3,4}$").matches(it) } ?: "644"
         val qSrc = shQuote(stagedSrc.absolutePath)
         val qDst = shQuote(physicalDst)
-        val suffix = UUID.randomUUID().toString().take(8)
         val failGuard = if (failIfExists) {
             "if [ -e $qDst ] || [ -L $qDst ]; then echo \"EEXIST\"; exit 17; fi"
         } else ""
-        val backupPart = if (createBackup) {
-            "if [ -f \"\$__target\" ]; then cp -p -- \"\$__target\" \"\$__target.bak\" 2>/dev/null || true; fi"
-        } else ""
+        val backupPart = if (createBackup) backupBeforeCommitScript else ""
         val protectedGuard = protectedShellGuard("__target")
         val script = """
             $failGuard
             __target=$qDst
-            if [ -L $qDst ]; then
+            if [ "${domainRoot != null}" = true ]; then
+              [ ! -L $qDst ] || exit 23
+            elif [ -L $qDst ]; then
               [ -e $qDst ] || { echo "DANGLING_SYMLINK"; exit 22; }
               __target=${'$'}(readlink -f -- $qDst 2>/dev/null) || { echo "无法解析符号链接目标"; exit 22; }
             else
@@ -403,31 +525,52 @@ internal class RootFsDaemon(
               if [ "${'$'}__parent_real" = "/" ]; then __target="/${'$'}__leaf"; else __target="${'$'}__parent_real/${'$'}__leaf"; fi
             fi
             $protectedGuard
+            ${if (domainRoot != null) {
+                val dst = File(physicalDst)
+                enterGuestDirectory(requireNotNull(dst.parentFile), domainRoot, create = true) +
+                    "__target=" + shQuote("./" + dst.name)
+            } else ""}
             if [ -d "${'$'}__target" ]; then echo "EISDIR"; exit 21; fi
             __parent=${'$'}(dirname -- "${'$'}__target")
             mkdir -p -- "${'$'}__parent" || exit 1
-            __tmp="${'$'}__target.galiais.tmp.$suffix"
-            __has=0; __mode=""; __ug=""; __ctx=""
-            if [ -e "${'$'}__target" ]; then
-              __has=1
-              __mode=${'$'}(stat -c '%a' -- "${'$'}__target" 2>/dev/null || true)
-              __ug=${'$'}(stat -c '%u:%g' -- "${'$'}__target" 2>/dev/null || true)
-              __ctx=${'$'}(stat -c '%C' -- "${'$'}__target" 2>/dev/null || true)
-            fi
-            $backupPart
-            (dd if=$qSrc of="${'$'}__tmp" bs=65536 conv=fsync 2>/dev/null || cp -f -- $qSrc "${'$'}__tmp") || { rm -f -- "${'$'}__tmp"; exit 1; }
-            if [ "${'$'}__has" = 1 ]; then
-              [ -n "${'$'}__mode" ] && chmod "${'$'}__mode" "${'$'}__tmp" 2>/dev/null || true
-              [ -n "${'$'}__ug" ] && chown "${'$'}__ug" "${'$'}__tmp" 2>/dev/null || true
-              if [ -n "${'$'}__ctx" ] && [ "${'$'}__ctx" != "?" ]; then chcon "${'$'}__ctx" "${'$'}__tmp" 2>/dev/null || true; fi
-            else
-              chmod $safeMode "${'$'}__tmp" 2>/dev/null || true
-              __pug=${'$'}(stat -c '%u:%g' -- "${'$'}__parent" 2>/dev/null || true)
-              [ -n "${'$'}__pug" ] && chown "${'$'}__pug" "${'$'}__tmp" 2>/dev/null || true
-            fi
-            mv -f -- "${'$'}__tmp" "${'$'}__target" || { rm -f -- "${'$'}__tmp"; exit 1; }
+            __leaf=${'$'}{__target##*/}
+            cd -P -- "${'$'}__parent" || exit 1
+            __target=./${'$'}__leaf
+            __work_path=${'$'}(mktemp -d -- ./.solbraid-edit.XXXXXXXX) || exit 1
+            (
+              trap 'rm -f -- "${'$'}__work/body" "${'$'}__work/backup"; rmdir -- "${'$'}__work_path" 2>/dev/null || true' EXIT
+              __work=/proc/self/fd/7
+              __cwd=${'$'}(readlink -n /proc/self/cwd && printf .) || exit 1
+              __cwd=${'$'}{__cwd%.}
+              [ "${'$'}(readlink -n "${'$'}__work" && printf .)" = "${'$'}{__cwd%/}/${'$'}{__work_path#./}." ] || exit 1
+              [ "${'$'}(stat -L -c '%u:%a' "${'$'}__work")" = "0:700" ] && [ -d "${'$'}__work" ] || exit 1
+              __tmp="${'$'}__work/body"
+              __has=0; __mode=""; __ug=""; __ctx=""
+              if [ -e "${'$'}__target" ]; then
+                __has=1
+                __mode=${'$'}(stat -c '%a' -- "${'$'}__target" 2>/dev/null || true)
+                __ug=${'$'}(stat -c '%u:%g' -- "${'$'}__target" 2>/dev/null || true)
+                __ctx=${'$'}(stat -c '%C' -- "${'$'}__target" 2>/dev/null || true)
+              fi
+              $backupPart
+              (dd if=$qSrc of="${'$'}__tmp" bs=65536 conv=fsync 2>/dev/null || cp -f -- $qSrc "${'$'}__tmp") || { rm -f -- "${'$'}__tmp"; exit 1; }
+              if [ "${'$'}__has" = 1 ]; then
+                [ -n "${'$'}__mode" ] && chmod "${'$'}__mode" "${'$'}__tmp" 2>/dev/null || true
+                [ -n "${'$'}__ug" ] && chown "${'$'}__ug" "${'$'}__tmp" 2>/dev/null || true
+                if [ -n "${'$'}__ctx" ] && [ "${'$'}__ctx" != "?" ]; then chcon "${'$'}__ctx" "${'$'}__tmp" 2>/dev/null || true; fi
+              else
+                chmod $safeMode "${'$'}__tmp" 2>/dev/null || true
+                __pug=${'$'}(stat -c '%u:%g' -- "${'$'}__parent" 2>/dev/null || true)
+                [ -n "${'$'}__pug" ] && chown "${'$'}__pug" "${'$'}__tmp" 2>/dev/null || true
+              fi
+              ${if (failIfExists) {
+                  "{ ln -T -- \"\$__tmp\" \"\$__target\" 2>/dev/null || { [ ! -e \"\$__target\" ] && [ ! -L \"\$__target\" ] && { ln -- \"\$__tmp\" \"\$__target\" 2>/dev/null || { (set -C; cat -- \"\$__tmp\" > \"\$__target\") && { chmod $safeMode \"\$__target\" 2>/dev/null || true; }; }; }; }; } || { echo EEXIST; exit 17; }"
+              } else {
+                  "{ mv -fT -- \"\$__tmp\" \"\$__target\" 2>/dev/null || { [ ! -d \"\$__target\" ] && mv -f -- \"\$__tmp\" \"\$__target\"; }; } || exit 1"
+              }}
+            ) 7<"${'$'}__work_path" || { __rc=${'$'}?; rmdir -- "${'$'}__work_path" 2>/dev/null || true; exit ${'$'}__rc; }
         """.trimIndent()
-        val out = exec(script)
+        val out = exec(script, retryOnDisconnect = false)
         if (out.exitCode != 0) {
             val msg = out.stdout.trim()
             if (out.exitCode == 13 || msg.startsWith("PROTECTED_SYSTEM_PATH")) {
@@ -470,7 +613,11 @@ internal class RootFsDaemon(
         """.trimIndent()
     }
 
-    fun mkdir(physicalPath: String) {
+    fun mkdir(physicalPath: String, domainRoot: File? = null) {
+        if (domainRoot != null) {
+            requireOk(enterGuestDirectory(File(physicalPath), domainRoot, create = true), "无法安全创建 Linux 目录")
+            return
+        }
         val q = shQuote(physicalPath)
         requireOk(
             """
@@ -482,7 +629,20 @@ internal class RootFsDaemon(
         )
     }
 
-    fun rename(oldPhysical: String, newPhysical: String) {
+    fun rename(oldPhysical: String, newPhysical: String, domainRoot: File? = null) {
+        if (domainRoot != null) {
+            val old = File(oldPhysical)
+            val new = File(newPhysical)
+            val qOldFd = shQuote("/proc/self/fd/8/" + old.name)
+            val qNewLeaf = shQuote("./" + new.name)
+            val script = enterGuestDirectory(requireNotNull(old.parentFile), domainRoot) +
+                "(\n" +
+                enterGuestDirectory(requireNotNull(new.parentFile), domainRoot) +
+                "{ mv -T -- $qOldFd $qNewLeaf 2>/dev/null || { [ ! -d $qNewLeaf ] && mv -- $qOldFd $qNewLeaf; }; }\n" +
+                ") 8<."
+            requireOk(script, "无法安全移动 Linux 文件")
+            return
+        }
         val qOld = shQuote(oldPhysical)
         val qNew = shQuote(newPhysical)
         requireOk(
@@ -492,7 +652,7 @@ internal class RootFsDaemon(
                 ${unremovableHostShellGuard("__old")}
                 ${protectedShellGuard("__old")}
                 ${protectedShellGuard("__new")}
-                mv -- $qOld $qNew
+                { mv -T -- $qOld $qNew 2>/dev/null || { [ ! -d $qNew ] && mv -- $qOld $qNew; }; }
             """.trimIndent(),
             "重命名/移动失败",
         )
@@ -524,7 +684,13 @@ internal class RootFsDaemon(
         )
     }
 
-    fun remove(physicalPath: String) {
+    fun remove(physicalPath: String, domainRoot: File? = null) {
+        if (domainRoot != null) {
+            val file = File(physicalPath)
+            requireOk(enterGuestDirectory(requireNotNull(file.parentFile), domainRoot) +
+                "rm -rf -- " + shQuote("./" + file.name), "无法安全删除 Linux 文件")
+            return
+        }
         val q = shQuote(physicalPath)
         requireOk(
             """
@@ -725,6 +891,42 @@ internal class RootFsDaemon(
     }
 
     companion object {
+        private fun shQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
+
+        /** Pin the current directory before using relative names in privileged guest operations. */
+        internal fun enterGuestDirectory(directory: File, root: File, create: Boolean = false): String {
+            val parts = root.toPath().relativize(directory.toPath())
+            var expected = root
+            return buildString {
+                fun enter(path: String) {
+                    appendLine("[ ! -L " + shQuote(path) + " ] || exit 23")
+                    appendLine("cd -P -- " + shQuote(path) + " || exit 23")
+                    appendLine("[ \"\$(readlink -n /proc/self/cwd && printf .)\" = " + shQuote(expected.path + ".") +
+                        " ] || { echo 'Linux 路径已变更'; exit 23; }")
+                }
+                enter(root.path)
+                for (part in parts) {
+                    val name = part.toString()
+                    if (name.isEmpty()) continue
+                    if (name == ".." || name == ".") throw SecurityException("路径越出 Linux 根目录")
+                    expected = File(expected, name)
+                    val child = "./$name"
+                    if (create) appendLine("[ -d " + shQuote(child) + " ] || mkdir -- " + shQuote(child) + " || exit 23")
+                    enter(child)
+                }
+            }
+        }
+
+        internal val backupBeforeCommitScript = """
+            if [ -e "${'$'}__target" ]; then
+              [ -f "${'$'}__target" ] && [ ! -L "${'$'}__target" ] || { echo "无法备份非普通文件"; exit 24; }
+              __bak="${'$'}__target.bak"
+              [ ! -L "${'$'}__bak" ] && [ ! -d "${'$'}__bak" ] || { echo "备份路径不安全"; exit 24; }
+              cp -Pp -- "${'$'}__target" "${'$'}__work/backup" && [ ! -L "${'$'}__work/backup" ] &&
+                { mv -fT -- "${'$'}__work/backup" "${'$'}__bak" 2>/dev/null || { [ ! -d "${'$'}__bak" ] && mv -f -- "${'$'}__work/backup" "${'$'}__bak"; }; } || { echo "创建备份失败"; exit 24; }
+            fi
+        """.trimIndent()
+
         private const val DEFAULT_CMD_TIMEOUT_MS = 45_000L
         private const val MAX_OUTPUT_CHARS = 4 * 1024 * 1024
         private val PROTECTED_PREFIXES = setOf("/system", "/vendor", "/product", "/odm", "/system_ext", "/apex", "/proc", "/sys", "/dev")

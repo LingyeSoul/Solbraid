@@ -1,5 +1,9 @@
 package com.galiais.agent.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +15,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -23,28 +28,32 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.ThemeConfig
 import com.galiais.agent.engine.ThemePresetCatalog
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolSingleLineText
+import com.galiais.agent.ui.ds.solVerticalScrollFade
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -76,6 +85,15 @@ private val textureOptions = listOf(
     "dot_grid" to "工程点阵",
     "paper_grain" to "柔光微渐变",
     "mesh_glow" to "顶部环境光晕",
+)
+
+private val backdropArtOptions = listOf(
+    "none" to "无背景图",
+    "solbraid_aurora" to "织光极夜",
+    "kyoto_washi" to "京都和纸",
+    "cyber_atelier" to "赛博工坊",
+    "alpine_mist" to "雪岭晨雾",
+    ThemeConfig.BACKDROP_CUSTOM to "自定义图片",
 )
 
 private val buttonOptions = listOf(
@@ -150,6 +168,53 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
     val t = settings.theme
     val customThemes = settings.customThemes
     val set: ((ThemeConfig) -> ThemeConfig) -> Unit = { app.settings.updateTheme(it) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var importingBackdrop by remember { mutableStateOf(false) }
+    val customBackdropThumb = rememberThemeBackdropImage(
+        backdropArt = if (t.customBackdropPath.isNotBlank()) ThemeConfig.BACKDROP_CUSTOM else "none",
+        customBackdropPath = t.customBackdropPath,
+        thumbnail = true,
+    )
+    val backdropPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            importingBackdrop = true
+            try {
+                val keepNames = customThemes.mapNotNull { it.config.customBackdropPath.takeIf(String::isNotBlank) }.toSet()
+                val savedName = ThemeBackdropStore.importFromUri(context, uri, keepNames = keepNames)
+                set { cur ->
+                    cur.copy(
+                        backdropArt = ThemeConfig.BACKDROP_CUSTOM,
+                        customBackdropPath = savedName,
+                        backdropOpacity = cur.backdropOpacity.coerceAtLeast(0.32f),
+                    )
+                }
+                app.conversations.notify("已应用自定义背景图片")
+            } catch (e: Exception) {
+                app.conversations.notify("导入背景图片失败：${e.message ?: "无法读取图片"}")
+            } finally {
+                importingBackdrop = false
+            }
+        }
+    }
+    fun launchBackdropPicker() {
+        backdropPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+    fun removeCustomBackdrop() {
+        val oldPath = t.customBackdropPath
+        val stillUsedBySaved = customThemes.any { it.config.customBackdropPath == oldPath }
+        set { cur ->
+            cur.copy(
+                backdropArt = if (cur.backdropArt == ThemeConfig.BACKDROP_CUSTOM) "none" else cur.backdropArt,
+                customBackdropPath = "",
+            )
+        }
+        if (oldPath.isNotBlank() && !stillUsedBySaved) {
+            ThemeBackdropStore.deleteCustom(context, oldPath)
+        }
+        app.conversations.notify("已移除自定义背景图片")
+    }
     var hexTarget by remember { mutableStateOf<String?>(null) }
     var savingCustom by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
@@ -197,31 +262,36 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
             "dark" -> "深色"
             else -> if (G.dark) "自动·深" else "自动·浅"
         }
-        Row(
+        Column(
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(G.canvas).border(0.6.dp, G.borderStrong, CircleShape))
-                Box(Modifier.size(8.dp).clip(CircleShape).background(G.surface).border(0.6.dp, G.borderStrong, CircleShape))
-                Box(Modifier.size(8.dp).clip(CircleShape).background(G.accent))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(G.canvas).border(0.6.dp, G.borderStrong, CircleShape))
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(G.surface).border(0.6.dp, G.borderStrong, CircleShape))
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(G.accent))
+                }
+                SolSingleLineText(
+                    text = matchedPreset?.name ?: "自定义混搭",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = G.ink,
+                    modifier = Modifier.weight(1f),
+                )
             }
-            Text(
-                text = matchedPreset?.name ?: "自定义混搭",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = G.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            CompactActionButton(text = modePillLabel, onClick = { set { it.copy(mode = nextMode) } })
-            CompactActionButton(text = if (showPreview) "收起" else "预览", onClick = { showPreview = !showPreview })
-            CompactActionButton(text = "收藏", tonal = true, onClick = { savingCustom = true })
+            SolActionStrip(spacing = 6.dp) {
+                CompactActionButton(text = modePillLabel, onClick = { set { it.copy(mode = nextMode) } })
+                CompactActionButton(text = if (showPreview) "收起预览" else "预览主题", onClick = { showPreview = !showPreview })
+                CompactActionButton(text = "收藏方案", tonal = true, onClick = { savingCustom = true })
+            }
         }
         AnimatedExpandable(expanded = showPreview) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -234,17 +304,17 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
             onSelect = { activeTab = it },
             modifier = Modifier.padding(horizontal = 16.dp),
         )
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
-        ) {
-            KeepAliveTabHost(activeTab = activeTab, modifier = Modifier.fillMaxWidth()) { tab ->
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
-                    when (tab) {
+        KeepAliveTabHost(activeTab = activeTab, modifier = Modifier.weight(1f).fillMaxWidth()) { tab ->
+            val tabScrollState = rememberScrollState()
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .solVerticalScrollFade(tabScrollState)
+                    .verticalScroll(tabScrollState)
+                    .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
+            ) {
+                when (tab) {
                         "presets" -> {
                             SectionLabel("主题预设（${ThemePresetCatalog.PRESETS.size} 套${if (customThemes.isNotEmpty()) " + ${customThemes.size} 收藏" else ""}）")
                             GaliaisScrollableTabBar(
@@ -298,10 +368,87 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                                                     inlineCodeColor = it.inlineCodeColor,
                                                     linkColor = it.linkColor,
                                                     linkStyle = it.linkStyle,
+                                                    customBackdropPath = it.customBackdropPath,
                                                 )
                                             }
                                         },
                                     )
+                                }
+                            }
+                            CrispCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(D.shape(10.dp))
+                                            .background(G.surfaceSubtle)
+                                            .border(0.75.dp, if (t.backdropArt == ThemeConfig.BACKDROP_CUSTOM) G.accent else G.border, D.shape(10.dp)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (customBackdropThumb != null) {
+                                            Image(
+                                                bitmap = customBackdropThumb,
+                                                contentDescription = "自定义背景图预览",
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.matchParentSize(),
+                                            )
+                                        } else {
+                                            Icon(GaliaisIcons.Image, contentDescription = null, tint = G.accent, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("自定义背景图片", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                                        Text(
+                                            when {
+                                                importingBackdrop -> "正在处理并优化图片…"
+                                                t.backdropArt == ThemeConfig.BACKDROP_CUSTOM -> "已启用 · 氛围浓度 ${(t.backdropOpacity * 100f).roundToInt()}%"
+                                                t.customBackdropPath.isNotBlank() -> "已保存专属图片，随时可重新启用"
+                                                else -> "从系统相册挑选图片作为应用背景"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = G.inkMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    CompactActionButton(
+                                        text = if (t.customBackdropPath.isNotBlank()) "更换" else "选择图片",
+                                        tonal = true,
+                                        enabled = !importingBackdrop,
+                                        onClick = { launchBackdropPicker() },
+                                    )
+                                }
+                                if (t.customBackdropPath.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        CompactActionButton(
+                                            text = if (t.backdropArt == ThemeConfig.BACKDROP_CUSTOM) "暂不使用" else "启用此图",
+                                            primary = t.backdropArt != ThemeConfig.BACKDROP_CUSTOM,
+                                            onClick = {
+                                                set { cur ->
+                                                    cur.copy(
+                                                        backdropArt = if (cur.backdropArt == ThemeConfig.BACKDROP_CUSTOM) "none" else ThemeConfig.BACKDROP_CUSTOM,
+                                                    )
+                                                }
+                                            },
+                                        )
+                                        CompactActionButton(
+                                            text = "移除图片",
+                                            danger = true,
+                                            onClick = { removeCustomBackdrop() },
+                                        )
+                                    }
+                                }
+                                if (t.backdropArt == ThemeConfig.BACKDROP_CUSTOM) {
+                                    Spacer(Modifier.height(10.dp))
+                                    ScaleSlider("背景氛围浓度", t.backdropOpacity, 0.08f, 0.75f, steps = 12) { v -> set { it.copy(backdropOpacity = v) } }
                                 }
                             }
                             SectionLabel("界面风格与明暗")
@@ -353,6 +500,39 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                                 AxisChipBlock("卡片材质", "边框与表面层次", cardOptions, D.cardStyle) { v -> set { it.copy(cardStyle = v) } }
                                 Hairline(Modifier.padding(vertical = 13.dp))
                                 AxisChipBlock("画布纹理", "点阵、纸感与光晕", textureOptions, t.canvasTexture) { v -> set { it.copy(canvasTexture = v) } }
+                                Hairline(Modifier.padding(vertical = 13.dp))
+                                AxisChipBlock("艺术背景画布", "内置典藏氛围画布或自定义相册图片", backdropArtOptions, t.backdropArt) { v ->
+                                    if (v == ThemeConfig.BACKDROP_CUSTOM && t.customBackdropPath.isBlank()) {
+                                        launchBackdropPicker()
+                                    } else {
+                                        set { it.copy(backdropArt = v) }
+                                    }
+                                }
+                                if (t.backdropArt == ThemeConfig.BACKDROP_CUSTOM || t.customBackdropPath.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        CompactActionButton(
+                                            text = if (t.customBackdropPath.isNotBlank()) "更换背景图片" else "从相册选择图片",
+                                            tonal = true,
+                                            enabled = !importingBackdrop,
+                                            onClick = { launchBackdropPicker() },
+                                        )
+                                        if (t.customBackdropPath.isNotBlank()) {
+                                            CompactActionButton(
+                                                text = "移除",
+                                                danger = true,
+                                                onClick = { removeCustomBackdrop() },
+                                            )
+                                        }
+                                    }
+                                }
+                                if (t.backdropArt != "none") {
+                                    Spacer(Modifier.height(10.dp))
+                                    ScaleSlider("背景氛围浓度", t.backdropOpacity, 0.08f, 0.75f, steps = 12) { v -> set { it.copy(backdropOpacity = v) } }
+                                }
                                 Hairline(Modifier.padding(vertical = 13.dp))
                                 AxisChipBlock("按钮形态", "轮廓与色块风格", buttonOptions, t.buttonStyle) { v -> set { it.copy(buttonStyle = v) } }
                                 Hairline(Modifier.padding(vertical = 13.dp))
@@ -427,7 +607,10 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                             }
                             SectionLabel("代码与会话")
                             CrispCard {
-                                OptionBlock("代码配色", "作用于代码块、终端输出与文件预览") {
+                                OptionBlock(
+                                    "代码配色",
+                                    if (G.dark) "作用于代码块、终端输出与文件预览（深色界面下浅色方案自动适配深色版）" else "作用于代码块、终端输出与文件预览",
+                                ) {
                                     LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         item(key = "auto", contentType = "code-theme") {
                                             CodeThemeCard(CodePalettes.resolve("auto", t.isMaterial, G.dark), "自动", t.codeTheme == "auto") { set { it.copy(codeTheme = "auto") } }
@@ -455,9 +638,7 @@ fun ThemeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                             }
                         }
                     }
-                }
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
 
@@ -793,18 +974,11 @@ private fun ScaleSlider(title: String, value: Float, min: Float, max: Float, ste
             Text(title, style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
             TagPill("${(value * 100).roundToInt()}%", fg = G.ink, bg = G.surfaceSubtle)
         }
-        Slider(
+        GaliaisSlider(
             value = value,
             onValueChange = { v -> snap(v).let { if (it != value) onChange(it) } },
             valueRange = min..max,
             steps = steps,
-            colors = if (D.material) SliderDefaults.colors() else SliderDefaults.colors(
-                thumbColor = G.accent,
-                activeTrackColor = G.accent,
-                inactiveTrackColor = G.surfaceSubtle,
-                activeTickColor = G.onAccent.copy(alpha = 0.5f),
-                inactiveTickColor = G.inkSubtle,
-            ),
         )
         Row {
             Text("${(min * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle, modifier = Modifier.weight(1f))

@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -191,6 +190,7 @@ fun QuickConnectSshDialog(
                 Row(
                     modifier = Modifier.fillMaxWidth().clickable { saveToBook = !saveToBook },
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     GaliaisCheckbox(checked = saveToBook, onCheckedChange = { saveToBook = it })
                     Text("同时保存到 SSH 主机簿", style = MaterialTheme.typography.bodySmall, color = G.ink)
@@ -267,7 +267,7 @@ fun TerminalSnippetsSheet(
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GaliaisCheckbox(checked = autoEnter, onCheckedChange = { autoEnter = it })
                     Text("发送后自动回车执行", style = MaterialTheme.typography.bodySmall, color = G.ink)
                     Spacer(Modifier.weight(1f))

@@ -270,8 +270,8 @@ fun DynamicIslandSettingsScreen(
                                 .padding(horizontal = 5.dp)
                                 .size(13.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF10131A))
-                                .border(0.5.dp, Color(0x18FFFFFF), CircleShape),
+                                .background(DarkOverlayTokens.chrome)
+                                .border(0.5.dp, Color.White.copy(alpha = 0.10f), CircleShape),
                         )
                         Box(modifier = Modifier.width(48.dp), contentAlignment = Alignment.CenterEnd) {
                             Text(chipLabel, fontSize = 10.sp, fontWeight = FontWeight.Medium, color = Color(DynamicIslandDesign.TEXT_PRIMARY), maxLines = 1)
@@ -315,7 +315,7 @@ fun DynamicIslandSettingsScreen(
                         }
                         Text(cardSub, fontSize = 11.sp, color = Color(DynamicIslandDesign.TEXT_SECONDARY), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (samplePhase == IslandPhase.TOOL_RUNNING) {
-                            Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(Color(0x1AFFFFFF))) {
+                            Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(DarkOverlayTokens.trackInactive)) {
                                 Box(Modifier.fillMaxWidth(0.62f).height(3.dp).clip(CircleShape).background(accent))
                             }
                         }

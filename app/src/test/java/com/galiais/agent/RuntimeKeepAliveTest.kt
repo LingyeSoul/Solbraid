@@ -502,4 +502,37 @@ class RuntimeKeepAliveTest {
         assertEquals(16L, RefreshTier.CONTENT_SMOOTH.ambientStepMs)
         assertEquals(33L, RefreshTier.AMBIENT_LOW.ambientStepMs)
     }
+
+    @Test
+    fun formatKeepAliveScriptFailureNeverEmitsBlankTrailingColonAndSourceGuardsHold() {
+        assertEquals(
+            "应用系统保活策略失败：exit 1",
+            RuntimeKeepAliveManager.formatKeepAliveScriptFailure("应用系统保活策略失败", 1, "", "   "),
+        )
+        assertEquals(
+            "应用系统保活策略失败：不可信的 /data/adb 目录",
+            RuntimeKeepAliveManager.formatKeepAliveScriptFailure(
+                "应用系统保活策略失败",
+                1,
+                "stdout fallback",
+                "不可信的 /data/adb 目录\n",
+            ),
+        )
+        assertEquals(
+            "Root 状态读取失败：stdout detail",
+            RuntimeKeepAliveManager.formatKeepAliveScriptFailure("Root 状态读取失败", 126, "stdout detail\n", ""),
+        )
+
+        val cwd = File(System.getProperty("user.dir") ?: ".")
+        val repo = if (File(cwd, "runtime/chroot-keepalive.sh").isFile) cwd else cwd.parentFile ?: cwd
+        val managerSrc = File(repo, "app/src/main/java/com/galiais/agent/RuntimeKeepAliveManager.kt").readText()
+        assertTrue(managerSrc.contains("--migrate-boot-entries >/dev/null 2>&1 || true"))
+        assertTrue(managerSrc.contains("export TMPDIR="))
+        assertTrue(managerSrc.contains("宿主脚本校验失败"))
+        assertTrue(managerSrc.contains("不可信的 /data/local 组权限"))
+
+        val cardSrc = File(repo, "app/src/main/java/com/galiais/agent/ui/RuntimeKeepAliveCard.kt").readText()
+        assertTrue(cardSrc.contains("Root 状态异常"))
+        assertTrue(cardSrc.contains("diag.error.isNullOrBlank()"))
+    }
 }

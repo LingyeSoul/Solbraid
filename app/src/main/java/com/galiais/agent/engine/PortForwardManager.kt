@@ -25,11 +25,54 @@ data class PortTunnel(val vmPort: Int, val localPort: Int)
  * 通过 Agent Hub 将 Android 回环端口转发到本地 Linux 开发服务。
  * 每个连接独立排队，保证数据顺序与 EOF 顺序一致。
  */
+internal data class ForwardFrame(val offset: Long, val data: ByteArray? = null)
+
+internal suspend fun drainForwardFrames(
+    frames: Channel<ForwardFrame>,
+    output: java.io.OutputStream,
+    onWrite: () -> Unit = {},
+) {
+    val progress = ForwardProgress()
+    for (frame in frames) {
+        val bytes = frame.data
+        if (bytes == null) {
+            progress.finish(frame.offset)
+        } else {
+            progress.checkFrame(frame.offset, bytes.size)
+            output.write(bytes)
+            output.flush()
+            progress.advanced(bytes.size)
+            onWrite()
+        }
+        if (progress.complete) return
+    }
+}
+
+internal class ForwardProgress {
+    var written = 0L
+        private set
+    private var finalOffset: Long? = null
+    fun finish(offset: Long) {
+        require(offset == -1L || offset >= written)
+        finalOffset = if (offset < 0) written else offset
+    }
+    fun checkFrame(offset: Long, size: Int) {
+        require(offset == -1L || offset == written)
+        require(finalOffset?.let { written + size <= it } ?: true)
+    }
+    fun advanced(size: Int) { written += size }
+    val complete get() = written == finalOffset
+}
+
 class PortForwardManager(private val hub: AgentHubController) {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val servers = ConcurrentHashMap<Int, Pair<ServerSocket, Job>>() // vmPort -> (ServerSocket, acceptJob)
     private val activeSockets = ConcurrentHashMap<String, Socket>()         // connId -> client Socket
-    private val remoteData = ConcurrentHashMap<String, Channel<ByteArray>>()
+    private class Incoming {
+        val frames = Channel<ForwardFrame>(256)
+        @Volatile var lastWrite = System.nanoTime()
+    }
+    private val remoteData = ConcurrentHashMap<String, Incoming>()
     private val connectionPorts = ConcurrentHashMap<String, Int>()
 
     private val tunnelsFlow = MutableStateFlow<Map<Int, Int>>(emptyMap())   // vmPort -> localPort
@@ -82,27 +125,44 @@ class PortForwardManager(private val hub: AgentHubController) {
         }
     }
 
-    internal fun onRemoteData(connId: String, dataBase64: String) {
+    internal fun onRemoteData(connId: String, dataBase64: String, offset: Long) {
         val channel = remoteData[connId] ?: return
         val bytes = try { Base64.decode(dataBase64, Base64.DEFAULT) } catch (_: IllegalArgumentException) {
             closeConn(connId, notifyRemote = true)
             return
         }
-        if (channel.trySend(bytes).isFailure) {
+        if (channel.frames.trySend(ForwardFrame(offset, bytes)).isFailure) {
             Log.w("GALIAIS", "预览连接接收队列已满，关闭连接以免数据损坏")
-            closeConn(connId, notifyRemote = true)
+            abortOverloadedConnection(connId)
         }
     }
 
-    internal fun onRemoteClosed(connId: String) {
-        // EOF 排在此前数据之后，不能在写入协程排空前关闭浏览器连接。
-        remoteData[connId]?.close()
+    internal fun onRemoteClosed(connId: String, finalOffset: Long) {
+        val channel = remoteData[connId] ?: return
+        val eof = ForwardFrame(finalOffset)
+        if (channel.frames.trySend(eof).isFailure) {
+            ioScope.launch {
+                try { channel.frames.send(eof) } catch (_: kotlinx.coroutines.channels.ClosedSendChannelException) {}
+            }
+        }
+        ioScope.launch {
+            var observed = channel.lastWrite
+            while (remoteData[connId] === channel) {
+                kotlinx.coroutines.delay(15_000)
+                val latest = channel.lastWrite
+                if (latest == observed) {
+                    if (remoteData[connId] === channel) abortOverloadedConnection(connId)
+                    break
+                }
+                observed = latest
+            }
+        }
     }
 
     private suspend fun bridgeClient(vmPort: Int, client: Socket, server: ServerSocket) {
         val connId = "tcp-" + newId()
         client.tcpNoDelay = true
-        val incoming = Channel<ByteArray>(256)
+        val incoming = Incoming()
         synchronized(servers) {
             if (servers[vmPort]?.first !== server || server.isClosed) { client.close(); return }
             activeSockets[connId] = client
@@ -111,8 +171,10 @@ class PortForwardManager(private val hub: AgentHubController) {
         }
         val receiver = ioScope.launch {
             try {
-                val output = client.getOutputStream()
-                for (bytes in incoming) { output.write(bytes); output.flush() }
+                drainForwardFrames(incoming.frames, client.getOutputStream()) { incoming.lastWrite = System.nanoTime() }
+            } catch (error: IllegalArgumentException) {
+                Log.w("GALIAIS", "预览数据偏移不连续，关闭连接")
+                abortOverloadedConnection(connId)
             } catch (error: java.io.IOException) {
                 Log.d("GALIAIS", "预览连接写入结束：${error.message}")
             } finally { closeConn(connId, notifyRemote = true) }
@@ -138,10 +200,16 @@ class PortForwardManager(private val hub: AgentHubController) {
         }
     }
 
+    internal fun abortOverloadedConnection(connId: String) {
+        // Make an incomplete response visible to the browser as a reset instead of a clean EOF.
+        runCatching { activeSockets[connId]?.setSoLinger(true, 0) }
+        closeConn(connId, notifyRemote = true)
+    }
+
     private fun closeConn(connId: String, notifyRemote: Boolean) {
         val sock = activeSockets.remove(connId) ?: return
         connectionPorts.remove(connId)
-        remoteData.remove(connId)?.cancel()
+        remoteData.remove(connId)?.frames?.cancel()
         runCatching { sock.close() }
         if (notifyRemote && hub.repo.runtime.hubAvailable) {
             ioScope.launch {

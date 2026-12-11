@@ -36,7 +36,17 @@ import {
 import {searchAllEnginesHistory} from "../runtime/history-search.mjs";
 import {agyFailureMessage, agyToolDetails} from "../runtime/tool-details.mjs";
 import {agyModelOptions} from "../runtime/agent-model-options.mjs";
-import {AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, parseAgyInternalRetryLine} from "../runtime/acp-driver.mjs";
+import {
+  AcpStreamStallError,
+  computeStallTimeoutMs,
+  extractHttpStatusFromSoftError,
+  extractStepUpdateDelta,
+  isSoftAgentErrorReply,
+  isSoftNetworkReply,
+  parseAgyInternalRetryLine,
+  splitTrailingSoftAgentError,
+  stripSoftErrorPrefix,
+} from "../runtime/acp-driver.mjs";
 import {parsePlanSteps} from "../runtime/plan-progress.mjs";
 
 /** 最小 RFC 6455 测试 WebSocket 服务端（零外部依赖），用于实测 CodexRemoteTransport codex_ws 往返。 */
@@ -187,10 +197,11 @@ export async function testDesktopParity() {
       kind: "antigravity_desktop_host",
       name: "Mac Studio",
       desktopHostPubKey: "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest\n-----END PUBLIC KEY-----",
-      setActive: true,
+      setActive: false,
     });
     assert.equal(up.ok, true);
     assert.equal(up.endpoint.desktopHostFingerprint.split("-").length, 4);
+    await assert.rejects(() => epStore.setActive("antigravity", up.endpoint.id), /仅包含发现或配对信息/);
     assert.equal(computeDesktopHostShortFingerprint("abc").length, 19);
 
     const sshArgs = buildHardenedSshArgs({host: "devbox.local", user: "alice", port: 2222, socksPort: 10808, remoteCommand: "agy acp"});
@@ -243,22 +254,39 @@ export async function testDesktopParity() {
     await new Promise(r => ccrServer.listen(0, "127.0.0.1", r));
     try {
       const ccrPort = ccrServer.address().port;
-      const ccrMsgs = [];
-      const ccrTr = new ClaudeRemoteTransport({
+      const insecureCcr = new ClaudeRemoteTransport({
         kind: "claude_ccr",
         url: `http://127.0.0.1:${ccrPort}`,
         sessionId: "cse_demo999",
         bearerToken: "oauth-ccr-tok",
-      }, {onMessage: m => ccrMsgs.push(m)});
-      await ccrTr.connect();
-      await ccrTr.sendMessage({type: "user", uuid: "u-1", message: {role: "user", content: "ping"}});
-      await new Promise(r => setTimeout(r, 150));
-      ccrTr.close();
-      assert.equal(ccrMsgs[0]?.type, "assistant");
-      assert.equal(ccrMsgs[0]?.message?.content, "hello-from-pc");
-      assert.equal(capturedCcrPost?.headers?.authorization, "Bearer oauth-ccr-tok");
-      assert.equal(capturedCcrPost?.headers?.["anthropic-version"], "2023-06-01");
-      assert.equal(capturedCcrPost?.body?.events?.[0]?.payload?.type, "user");
+      });
+      await assert.rejects(() => insecureCcr.connect(), /HTTPS 地址/);
+
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (input, init) => origFetch(
+        String(input).replace("https://ccr.test.local", `http://127.0.0.1:${ccrPort}`),
+        init,
+      );
+      try {
+        const ccrMsgs = [];
+        const ccrTr = new ClaudeRemoteTransport({
+          kind: "claude_ccr",
+          url: "https://ccr.test.local",
+          sessionId: "cse_demo999",
+          bearerToken: "oauth-ccr-tok",
+        }, {onMessage: m => ccrMsgs.push(m)});
+        await ccrTr.connect();
+        await ccrTr.sendMessage({type: "user", uuid: "u-1", message: {role: "user", content: "ping"}});
+        await new Promise(r => setTimeout(r, 150));
+        ccrTr.close();
+        assert.equal(ccrMsgs[0]?.type, "assistant");
+        assert.equal(ccrMsgs[0]?.message?.content, "hello-from-pc");
+        assert.equal(capturedCcrPost?.headers?.authorization, "Bearer oauth-ccr-tok");
+        assert.equal(capturedCcrPost?.headers?.["anthropic-version"], "2023-06-01");
+        assert.equal(capturedCcrPost?.body?.events?.[0]?.payload?.type, "user");
+      } finally {
+        globalThis.fetch = origFetch;
+      }
     } finally {
       ccrServer.close();
     }
@@ -365,6 +393,7 @@ export async function testDesktopParity() {
         fs: fsp, path, process, HOME: tmp, spawn, createInterface,
         setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs,
         extractStepUpdateDelta, parseAgyInternalRetryLine,
+        isSoftAgentErrorReply, isSoftNetworkReply, stripSoftErrorPrefix, extractHttpStatusFromSoftError, splitTrailingSoftAgentError,
         agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,
         resolveAgyConcreteModel: m => m, hubDelegateTokenMap: new Map(), writeAgyCustomSettings: async () => null,
       });

@@ -26,8 +26,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -55,11 +53,37 @@ import com.galiais.agent.engine.ChatArtifact
 import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.arr
 import com.galiais.agent.engine.objects
+import com.galiais.agent.ui.ds.SolAgentBranchGraph
+import com.galiais.agent.ui.ds.SolBanner
+import com.galiais.agent.ui.ds.SolBranchNode
+import com.galiais.agent.ui.ds.SolBreadcrumb
+import com.galiais.agent.ui.ds.SolButton
+import com.galiais.agent.ui.ds.SolButtonVariant
+import com.galiais.agent.ui.ds.SolCallout
+import com.galiais.agent.ui.ds.SolContextMeter
+import com.galiais.agent.ui.ds.SolEmptyState
+import com.galiais.agent.ui.ds.SolFlowEdge
+import com.galiais.agent.ui.ds.SolFlowNode
+import com.galiais.agent.ui.ds.SolFlowchartCanvas
+import com.galiais.agent.ui.ds.SolKbd
+import com.galiais.agent.ui.ds.SolMeter
+import com.galiais.agent.ui.ds.SolMeterStyle
+import com.galiais.agent.ui.ds.SolSize
+import com.galiais.agent.ui.ds.SolSkeleton
+import com.galiais.agent.ui.ds.SolStatusKind
+import com.galiais.agent.ui.ds.SolTone
+import com.galiais.agent.ui.ds.SolTraceSpan
+import com.galiais.agent.ui.ds.SolTraceWaterfall
+import com.galiais.agent.ui.ds.resolveSolMeterTone
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import kotlin.math.roundToInt
+
+private fun safeFiniteDouble(value: Double, fallback: Double = 0.0): Double =
+    if (value.isFinite()) value else fallback
 
 /** 允许聊天气泡内的原生 SDUI 与 HTML/React 组件将交互结果直接回传给当前 Agent 会话。 */
 val LocalChatPromptSender = compositionLocalOf<((String) -> Unit)?> { null }
@@ -142,6 +166,22 @@ internal fun SduiExtendedNode(
         "tree" -> SduiTreeNode(node, onAction, modifier)
         "diff" -> SduiDiffNode(node, modifier)
         "callout", "alert" -> SduiCalloutNode(node, onAction, modifier)
+        "meter" -> SduiMeterNode(node, modifier)
+        "context_meter" -> SduiContextMeterNode(node, onAction, modifier)
+        "banner" -> SduiBannerNode(node, onAction, modifier)
+        "kbd" -> SolKbd(keys = node.optString("keys", node.optString("text")), modifier = modifier)
+        "empty" -> SolEmptyState(
+            title = node.optString("title", "暂无数据"),
+            description = node.optString("text", node.optString("description")).takeIf { it.isNotBlank() },
+            modifier = modifier,
+        )
+        "skeleton" -> SolSkeleton(
+            modifier = modifier.fillMaxWidth().height(node.optInt("height", 36).coerceIn(12, 240).dp),
+        )
+        "breadcrumb" -> SduiBreadcrumbNode(node, onAction, modifier)
+        "agent_branches", "checkpoints" -> SduiAgentBranchesNode(node, onAction, modifier)
+        "trace", "waterfall" -> SduiTraceWaterfallNode(node, onAction, modifier)
+        "flowchart" -> SduiFlowchartNode(node, onAction, modifier)
         "markdown" -> Box(modifier.fillMaxWidth()) { Markdown(node.optString("text"), modifier = Modifier.fillMaxWidth()) }
         "grid" -> SduiGridNode(node, formState, onAction, modifier)
         "image", "compare", "before_after" -> SduiImageOrCompareNode(node, modifier)
@@ -212,9 +252,11 @@ private fun SduiChartNode(node: JSONObject, modifier: Modifier) {
                 NativeSparkline(values = vals, color = parseSduiHexColor(node.optString("color")) ?: G.accent)
             }
             "gauge" -> {
-                val maxV = node.optDouble("max", 100.0).coerceAtLeast(1e-6)
-                val rawV = node.optDouble("value", 0.0)
-                val frac = if (rawV > 1.0 || maxV != 1.0) (rawV / maxV).toFloat() else rawV.toFloat()
+                val rawMax = safeFiniteDouble(node.optDouble("max", 100.0), 100.0).coerceAtLeast(1e-6)
+                val rawV = safeFiniteDouble(node.optDouble("value", 0.0), 0.0)
+                val frac = (if (rawV > 1.0 || rawMax != 1.0) (rawV / rawMax).toFloat() else rawV.toFloat()).let {
+                    if (it.isFinite()) it else 0f
+                }
                 val text = node.optString("valueText").ifBlank { formatChartCompactValue(rawV, unit) }
                 NativeGaugeChart(
                     value = frac,
@@ -634,7 +676,7 @@ private fun SduiSliderNode(
             Text(node.optString("label", key), style = MaterialTheme.typography.bodySmall, color = G.ink, modifier = Modifier.weight(1f))
             Text(formatChartCompactValue(current.toDouble(), unit), fontFamily = Mono, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = G.accent)
         }
-        Slider(
+        GaliaisSlider(
             value = current,
             onValueChange = { next ->
                 val snapped = if (step > 0f) (((next - minV) / step).roundToInt() * step + minV).coerceIn(minV, maxV) else next
@@ -643,11 +685,6 @@ private fun SduiSliderNode(
             onValueChangeFinished = { node.optJSONObject("action")?.let(onAction) },
             valueRange = minV..maxV,
             steps = stepsCount,
-            colors = SliderDefaults.colors(
-                thumbColor = G.accent,
-                activeTrackColor = G.accent,
-                inactiveTrackColor = G.surfaceSubtle,
-            ),
         )
     }
 }
@@ -829,42 +866,194 @@ private fun SduiDiffNode(node: JSONObject, modifier: Modifier) {
     DiffView(change = FileDiff(path = path, kind = kind, diff = diff), modifier = modifier.fillMaxWidth(), inlineCompact = true)
 }
 
+private fun parseSduiTone(raw: String): SolTone = when (raw.lowercase()) {
+    "success" -> SolTone.Success
+    "warning" -> SolTone.Warning
+    "danger", "error" -> SolTone.Danger
+    "muted", "neutral" -> SolTone.Neutral
+    "info" -> SolTone.Info
+    else -> SolTone.Accent
+}
+
+private fun parseSduiStatusKind(raw: String): SolStatusKind = when (raw.lowercase()) {
+    "running", "active" -> SolStatusKind.Running
+    "paused" -> SolStatusKind.Paused
+    "waiting", "approval", "waiting_approval" -> SolStatusKind.WaitingApproval
+    "failed", "error" -> SolStatusKind.Failed
+    "skipped" -> SolStatusKind.Skipped
+    "pending" -> SolStatusKind.Pending
+    else -> SolStatusKind.Completed
+}
+
 @Composable
 private fun SduiCalloutNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val tone = node.optString("tone", "accent").lowercase()
-    val (fg, bg) = when (tone) {
-        "success" -> G.success to G.successTint
-        "warning" -> G.warning to G.warningTint
-        "danger", "error" -> G.danger to G.dangerTint
-        "muted", "info" -> G.inkMuted to G.surfaceSubtle
-        else -> G.accent to G.accentContainer
+    val tone = parseSduiTone(node.optString("tone", "accent"))
+    val title = node.optString("title").ifBlank { node.optString("text") }
+    val body = if (node.optString("title").isNotBlank()) node.optString("text").takeIf { it.isNotBlank() } else null
+    val act = node.optJSONObject("action")
+    val actionLabel = node.optString("actionLabel", act?.optString("label") ?: "")
+    val cardMod = if (act != null && actionLabel.isBlank()) modifier.clickable { onAction(act) } else modifier
+    SolCallout(
+        title = title,
+        body = body,
+        tone = tone,
+        modifier = cardMod,
+        actions = if (act != null && actionLabel.isNotBlank()) {
+            {
+                SolButton(
+                    text = actionLabel,
+                    onClick = { onAction(act) },
+                    variant = SolButtonVariant.Solid,
+                    tone = tone,
+                    size = SolSize.Xs,
+                )
+            }
+        } else {
+            null
+        },
+    )
+}
+
+@Composable
+private fun SduiMeterNode(node: JSONObject, modifier: Modifier) {
+    val maxV = safeFiniteDouble(node.optDouble("max", 100.0), 100.0).coerceAtLeast(1e-6)
+    val rawV = safeFiniteDouble(node.optDouble("value", 0.0), 0.0)
+    val rawFrac = if (rawV > 1.0 || maxV != 1.0) (rawV / maxV).toFloat() else rawV.toFloat()
+    val frac = if (rawFrac.isFinite()) rawFrac.coerceIn(0f, 1f) else 0f
+    val style = if (node.optString("style").equals("ring", ignoreCase = true)) SolMeterStyle.Ring else SolMeterStyle.Bar
+    val tone = node.optString("tone").takeIf { it.isNotBlank() }?.let(::parseSduiTone) ?: resolveSolMeterTone(frac)
+    SolMeter(
+        fraction = frac,
+        label = node.optString("label").takeIf { it.isNotBlank() },
+        valueText = node.optString("valueText").takeIf { it.isNotBlank() } ?: "${(frac * 100f).roundToInt()}%",
+        style = style,
+        tone = tone,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun SduiContextMeterNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
+    val act = node.optJSONObject("action")
+    SolContextMeter(
+        usedTokens = node.optLong("used", 0L),
+        maxTokens = node.optLong("max", 100_000L).coerceAtLeast(1L),
+        label = node.optString("label").ifBlank { "上下文窗口" },
+        onCompactClick = act?.let { a -> { onAction(a) } },
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun SduiBannerNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
+    val act = node.optJSONObject("action")
+    SolBanner(
+        text = node.optString("text", node.optString("title")),
+        tone = parseSduiTone(node.optString("tone", "info")),
+        loading = node.optBoolean("loading", false),
+        actionLabel = node.optString("actionLabel", act?.optString("label") ?: "").takeIf { it.isNotBlank() },
+        onAction = act?.let { a -> { onAction(a) } },
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun SduiBreadcrumbNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
+    val segments = remember(node) {
+        val arr = node.optJSONArray("segments") ?: JSONArray()
+        (0 until arr.length()).map { arr.optString(it) }
     }
     val act = node.optJSONObject("action")
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = D.shape(10.dp),
-        color = bg,
-        border = BorderStroke(1.dp, fg.copy(alpha = 0.28f)),
-    ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .then(if (act != null) Modifier.clickable { onAction(act) } else Modifier)
-                .padding(horizontal = 11.dp, vertical = 9.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Top,
-        ) {
-            Box(Modifier.width(3.dp).height(20.dp).clip(CircleShape).background(fg))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                node.optString("title").takeIf { it.isNotBlank() }?.let {
-                    Text(it, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = fg)
-                }
-                node.optString("text").takeIf { it.isNotBlank() }?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = G.ink)
-                }
+    SolBreadcrumb(
+        segments = segments,
+        onSelect = { idx, seg ->
+            if (act != null) {
+                onAction(JSONObject(act.toString()).put("index", idx).put("segment", seg))
             }
+        },
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun SduiAgentBranchesNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
+    val branches = remember(node) {
+        node.arr("nodes").objects().mapIndexed { i, o ->
+            SolBranchNode(
+                id = o.optString("id").ifBlank { "n$i" },
+                label = o.optString("label", "步骤 ${i + 1}"),
+                lane = o.optInt("lane", 0),
+                parentId = o.optString("parentId").takeIf { it.isNotBlank() },
+                mergeToId = o.optString("mergeToId").takeIf { it.isNotBlank() },
+                status = parseSduiStatusKind(o.optString("status")),
+                isCheckpoint = o.optBoolean("checkpoint", false) || o.optBoolean("isCheckpoint", false),
+                meta = o.optString("meta"),
+            )
         }
     }
+    val act = node.optJSONObject("action")
+    val rewindAct = node.optJSONObject("rewindAction") ?: act
+    SolAgentBranchGraph(
+        nodes = branches,
+        modifier = modifier,
+        onSelectNode = act?.let { a -> { n -> onAction(JSONObject(a.toString()).put("nodeId", n.id)) } },
+        onRewindCheckpoint = rewindAct?.let { r -> { n -> onAction(JSONObject(r.toString()).put("checkpointId", n.id).put("nodeId", n.id)) } },
+    )
+}
+
+@Composable
+private fun SduiTraceWaterfallNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
+    val spans = remember(node) {
+        node.arr("spans").objects().mapIndexed { i, o ->
+            SolTraceSpan(
+                id = o.optString("id").ifBlank { "s$i" },
+                label = o.optString("label", "Span ${i + 1}"),
+                startMs = o.optLong("startMs", 0L),
+                durationMs = o.optLong("durationMs", 0L),
+                depth = o.optInt("depth", 0),
+                status = parseSduiStatusKind(o.optString("status")),
+                category = o.optString("category"),
+            )
+        }
+    }
+    val act = node.optJSONObject("action")
+    SolTraceWaterfall(
+        spans = spans,
+        modifier = modifier,
+        onSelectSpan = act?.let { a -> { s -> onAction(JSONObject(a.toString()).put("spanId", s.id)) } },
+    )
+}
+
+@Composable
+private fun SduiFlowchartNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
+    val flowNodes = remember(node) {
+        node.arr("nodes").objects().mapIndexed { i, o ->
+            SolFlowNode(
+                id = o.optString("id").ifBlank { "f$i" },
+                title = o.optString("title", o.optString("label", "节点 ${i + 1}")),
+                subtitle = o.optString("subtitle"),
+                x = safeFiniteDouble(o.optDouble("x", (i * 170).toDouble()), (i * 170).toDouble()).toFloat(),
+                y = safeFiniteDouble(o.optDouble("y", 40.0), 40.0).toFloat(),
+                status = parseSduiStatusKind(o.optString("status")),
+            )
+        }
+    }
+    val flowEdges = remember(node) {
+        node.arr("edges").objects().map { o ->
+            SolFlowEdge(
+                fromId = o.optString("from").ifBlank { o.optString("fromId") },
+                toId = o.optString("to").ifBlank { o.optString("toId") },
+                label = o.optString("label"),
+            )
+        }
+    }
+    val act = node.optJSONObject("action")
+    SolFlowchartCanvas(
+        nodes = flowNodes,
+        edges = flowEdges,
+        modifier = modifier,
+        onSelectNode = act?.let { a -> { n -> onAction(JSONObject(a.toString()).put("nodeId", n.id)) } },
+    )
 }
 
 @Composable

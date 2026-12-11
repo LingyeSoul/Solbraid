@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -177,43 +178,20 @@ async function resolveCodexChannelSpec() {
   return {...CHANNELS.codex, cmd: await resolveCodexBinary()};
 }
 
-async function acquireStartupLock(lockPath) {
-  const deadline = Date.now() + 8000;
+export async function acquireStartupLock(lockPath, timeoutMs = 8000) {
+  const dir = fs.statSync(path.dirname(lockPath), {bigint: true});
+  const id = createHash("sha256").update([dir.dev, dir.ino, path.basename(lockPath)].join("/")).digest("hex");
+  const address = "\0solbraid-mux-" + id;
+  const deadline = Date.now() + timeoutMs;
   while (true) {
+    const lock = net.createServer(socket => socket.destroy());
     try {
-      const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-      try { fs.writeSync(fd, `${process.pid}\n`); } finally { fs.closeSync(fd); }
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        try {
-          const cur = fs.readFileSync(lockPath, "utf8").trim();
-          if (cur === String(process.pid)) fs.unlinkSync(lockPath);
-        } catch {}
-      };
-    } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
-      let stale = false;
-      try {
-        const raw = fs.readFileSync(lockPath, "utf8").trim();
-        const ownerPid = Number(raw);
-        const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 15_000) {
-          stale = true;
-        } else if (Number.isInteger(ownerPid) && ownerPid > 1) {
-          try { process.kill(ownerPid, 0); } catch (e) { if (e?.code === "ESRCH") stale = true; }
-        }
-      } catch (e) {
-        if (e?.code === "ENOENT") continue;
-        stale = true;
-      }
-      if (stale) {
-        try { fs.unlinkSync(lockPath); } catch {}
-        continue;
-      }
+      await new Promise((resolve, reject) => lock.once("error", reject).listen(address, resolve));
+      return () => { if (lock.listening) lock.close(); };
+    } catch (err) {
+      if (err.code !== "EADDRINUSE") throw err;
       if (Date.now() >= deadline) return null;
-      await new Promise(r => setTimeout(r, 80));
+      await new Promise(resolve => setTimeout(resolve, 80));
     }
   }
 }
@@ -1011,25 +989,27 @@ async function stopAllDaemons() {
   if (failures.length) throw new Error(failures.join("；"));
 }
 
-const args = process.argv.slice(2);
-if (args[0] === "--stop-all") {
-  stopAllDaemons().catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
-} else if (args[0] === "--stop" && args[1]) {
-  const ch = args[1];
-  if (!Object.hasOwn(CHANNELS, ch)) {
-    process.stderr.write(`Unsupported mux channel: ${ch}\n`);
-    process.exitCode = 1;
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  if (args[0] === "--stop-all") {
+    stopAllDaemons().catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
+  } else if (args[0] === "--stop" && args[1]) {
+    const ch = args[1];
+    if (!Object.hasOwn(CHANNELS, ch)) {
+      process.stderr.write(`Unsupported mux channel: ${ch}\n`);
+      process.exitCode = 1;
+    } else {
+      stopChannelDaemon(ch).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
+    }
+  } else if (args[0] === "--daemon") {
+    runDaemon(args[1]).catch(err => {
+      process.stderr.write((err?.message || String(err)) + "\n");
+      process.exit(1);
+    });
   } else {
-    stopChannelDaemon(ch).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
+    runProxy(args[0]).catch(err => {
+      process.stderr.write((err?.message || String(err)) + "\n");
+      process.exit(1);
+    });
   }
-} else if (args[0] === "--daemon") {
-  runDaemon(args[1]).catch(err => {
-    process.stderr.write((err?.message || String(err)) + "\n");
-    process.exit(1);
-  });
-} else {
-  runProxy(args[0]).catch(err => {
-    process.stderr.write((err?.message || String(err)) + "\n");
-    process.exit(1);
-  });
 }

@@ -16,7 +16,66 @@ data class RestoredImageAttachments(
 /** Durable, content-addressed images. Timeline state carries file references, not base64 payloads. */
 internal class MessageImageStore(private val directory: File) {
     private fun hash(value: ByteArray) = MessageDigest.getInstance("SHA-256").digest(value).joinToString("") { "%02x".format(it) }
-    private fun manifest(key: ConversationKey, id: String) = File(directory, "messages/${hash("${key.route}\u0000$id".toByteArray())}.json")
+    private fun owned(key: ConversationKey) = File(directory, "profiles/" + hash(key.engine.id.toByteArray()))
+    private fun manifest(key: ConversationKey, id: String): File {
+        val old = legacyManifest(key, id)
+        val target = File(owned(key), "messages/" + old.name)
+        if (old.isFile) {
+            target.parentFile!!.mkdirs()
+            check(old.renameTo(target)) { "无法迁移会话图片" }
+        }
+        return target
+    }
+
+    private fun documentDirectory(key: ConversationKey, id: String) =
+        File(owned(key), "documents/" + hash((key.route + "/" + id).toByteArray()))
+
+    @Synchronized
+    fun saveDocuments(key: ConversationKey, id: String, documents: List<PendingClaudeDocument>): List<MessageDocument> {
+        val dir = documentDirectory(key, id)
+        val entries = JSONArray()
+        val result = documents.map { doc ->
+            val bytes = if (doc.isPdf) Base64.getDecoder().decode(doc.data) else doc.data.toByteArray()
+            val digest = hash(bytes)
+            atomicWrite(File(dir, digest), bytes)
+            entries.put(JSONObject().put("name", doc.name).put("mimeType", doc.mimeType).put("sha256", digest).put("pdf", doc.isPdf))
+            MessageDocument(doc.name, doc.mimeType, digest)
+        }
+        atomicWrite(File(dir, "index.json"), entries.toString().toByteArray())
+        return result
+    }
+
+    private fun documentEntries(key: ConversationKey, id: String): List<JSONObject> {
+        val index = File(documentDirectory(key, id), "index.json")
+        return if (index.exists()) JSONArray(index.readText()).objects() else emptyList()
+    }
+
+    @Synchronized
+    fun restoreDocuments(key: ConversationKey, message: TimelineItem.UserMessage): List<PendingClaudeDocument> {
+        val entries = documentEntries(key, message.id)
+        val expected = message.documents.ifEmpty { entries.map { MessageDocument(it.getString("name"), it.getString("mimeType")) } }
+        if (expected.isEmpty() && message.text.startsWith("[文档：")) {
+            error("请重新选择文档附件：" + message.text.substringAfter("[文档：").substringBefore(']'))
+        }
+        val missing = mutableListOf<String>()
+        val restored = expected.mapIndexedNotNull { i, doc ->
+            val entry = entries.getOrNull(i)
+            val digest = entry?.optString("sha256").orEmpty()
+            val file = File(documentDirectory(key, message.id), digest)
+            val bytes = if (entry?.optString("name") == doc.name && digest.matches(Regex("[a-f0-9]{64}")) &&
+                file.isFile && file.length() <= 7_000_000L) runCatching { file.readBytes() }.getOrNull() else null
+            if (bytes == null || hash(bytes) != digest || (doc.sha256 != null && digest != doc.sha256)) {
+                missing += doc.name
+                return@mapIndexedNotNull null
+            }
+            val pdf = entry!!.getBoolean("pdf")
+            PendingClaudeDocument(doc.name, entry.getString("mimeType"), if (pdf) Base64.getEncoder().encodeToString(bytes) else bytes.toString(Charsets.UTF_8), pdf)
+        }
+        check(missing.isEmpty()) { "文档附件缺失或不可读：" + missing.joinToString("、") + "，请重新选择" }
+        return restored
+    }
+
+    private fun legacyManifest(key: ConversationKey, id: String) = File(directory, "messages/${hash("${key.route}\u0000$id".toByteArray())}.json")
 
     fun file(image: MessageImage): File? {
         val id = image.source.removePrefix("attachment:")
@@ -50,7 +109,15 @@ internal class MessageImageStore(private val directory: File) {
             val json = JSONArray().apply { images.forEach { put(JSONObject().put("source", it.source).put("mimeType", it.mimeType).put("name", it.name)) } }
             atomicWrite(manifest(key, message.id), json.toString().toByteArray())
         }
-        return message.copy(images = images, imageCount = maxOf(message.imageCount, images.size))
+        val entries = documentEntries(key, message.id)
+        val refs = entries.map { MessageDocument(it.getString("name"), it.getString("mimeType"), it.str("sha256")) }
+        if (entries.isEmpty() && message.documents.isNotEmpty()) {
+            val markers = JSONArray().apply { message.documents.forEach { doc ->
+                put(JSONObject().put("name", doc.name).put("mimeType", doc.mimeType))
+            } }
+            atomicWrite(File(documentDirectory(key, message.id), "index.json"), markers.toString().toByteArray())
+        }
+        return message.copy(documents = refs.ifEmpty { message.documents }, images = images, imageCount = maxOf(message.imageCount, images.size))
     }
 
     @Synchronized
@@ -62,6 +129,8 @@ internal class MessageImageStore(private val directory: File) {
     @Synchronized
     fun copyMappedConversationImages(source: ConversationKey, target: ConversationKey, idMap: Map<String, String>) {
         for ((oldId, newId) in idMap) {
+            val docs = documentDirectory(source, oldId)
+            if (docs.isDirectory) docs.copyRecursively(documentDirectory(target, newId), overwrite = true)
             val src = manifest(source, oldId)
             if (!src.isFile) continue
             runCatching {
@@ -133,8 +202,23 @@ internal class MessageImageStore(private val directory: File) {
     @Synchronized
     fun deleteConversationImages(key: ConversationKey, messageIds: List<String>) {
         for (id in messageIds) {
-            runCatching { manifest(key, id).delete() }
+            val manifest = manifest(key, id)
+            check(!manifest.exists() || manifest.delete())
+            check(documentDirectory(key, id).deleteRecursively())
         }
+    }
+
+    @Synchronized
+    fun purgeEngine(engineId: String) {
+        check(File(directory, "profiles/" + hash(engineId.toByteArray())).deleteRecursively())
+        val live = mutableSetOf<String>()
+        for (manifest in directory.walkTopDown().filter { it.parentFile?.name == "messages" && it.extension == "json" }) {
+            for (entry in JSONArray(manifest.readText()).objects()) {
+                val source = entry.optString("source")
+                if (source.startsWith("attachment:")) live += source.removePrefix("attachment:")
+            }
+        }
+        File(directory, "blobs").listFiles().orEmpty().filterNot { it.name in live }.forEach { check(it.delete()) }
     }
 
     private fun atomicWrite(target: File, data: ByteArray) {

@@ -27,18 +27,24 @@ class AgentParityModelTest {
         assertTrue(BuiltInAgents.ANTIGRAVITY.capabilities.fork)
         assertTrue(BuiltInAgents.ANTIGRAVITY.capabilities.archive)
         assertTrue(AgentCatalog.capabilitiesOf(EngineKind.of("antigravity")).fork)
+        assertTrue(BuiltInAgents.PI.capabilities.steer)
+        assertTrue(BuiltInAgents.ALL.all { it.capabilities.steer })
     }
 
     @Test
     fun unifiedSlashCommandsCoverAllThreeEngines() {
+        val universal = setOf("usage", "context", "fork", "compact", "queue", "rewind", "clear", "artifact", "agents", "add-dir", "doctor", "tui", "archive", "review", "diff", "preview", "export")
         val codexCmds = builtInSlashCommands(EngineKind.CODEX).map { it.name }.toSet()
-        assertTrue(setOf("usage", "context", "fork", "compact", "queue", "tasks", "memory", "plan", "add-dir", "doctor", "tui", "archive").all { it in codexCmds })
+        assertTrue((universal + setOf("tasks", "memory", "plan")).all { it in codexCmds })
 
         val claudeCmds = builtInSlashCommands(EngineKind.CLAUDE).map { it.name }.toSet()
-        assertTrue(setOf("usage", "context", "fork", "compact", "tasks", "agents", "reload", "plan", "add-dir", "doctor", "tui", "archive").all { it in claudeCmds })
+        assertTrue((universal + setOf("tasks", "reload", "plan")).all { it in claudeCmds })
 
         val agyCmds = builtInSlashCommands(EngineKind.of("antigravity")).map { it.name }.toSet()
-        assertTrue(setOf("usage", "context", "fork", "compact", "plan", "add-dir", "doctor", "tui", "archive").all { it in agyCmds })
+        assertTrue((universal + setOf("plan")).all { it in agyCmds })
+
+        val piCmds = builtInSlashCommands(EngineKind.PI).map { it.name }.toSet()
+        assertTrue(universal.all { it in piCmds })
     }
 
     @Test

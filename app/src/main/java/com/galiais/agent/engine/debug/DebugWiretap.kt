@@ -3,7 +3,6 @@ package com.galiais.agent.engine.debug
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -13,7 +12,6 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object DebugWiretap {
     const val MAX_ENTRIES = 200
-    private const val MAX_PAYLOAD_CHARS = 1200
 
     private val lock = Any()
     private val seqGen = AtomicLong(0L)
@@ -51,9 +49,10 @@ object DebugWiretap {
         errorMessage: String? = null,
     ) {
         if (!enabled) return
-        val reqText = summarize(requestParams)
-        val resText = summarize(responsePayload)
-        val errText = errorMessage?.let { DebugRedactor.redact(it, maxLength = 400) }
+        val inputKind = DebugRedactor.computerInputKind(method, requestParams)
+        val reqText = DebugRedactor.rpcSummary(method, requestParams, inputKind)
+        val resText = DebugRedactor.rpcSummary(method, responsePayload, inputKind)
+        val errText = errorMessage?.let { "error(chars=${it.length})" }
         val entry = DebugWiretapEntry(
             seq = seqGen.incrementAndGet(),
             timestampMs = System.currentTimeMillis(),
@@ -72,15 +71,5 @@ object DebugWiretap {
             buffer.addLast(entry)
             _entriesFlow.value = buffer.toList()
         }
-    }
-
-    private fun summarize(payload: Any?): String {
-        if (payload == null) return ""
-        val raw = when (payload) {
-            is JSONObject -> payload.toString()
-            is String -> payload
-            else -> payload.toString()
-        }
-        return DebugRedactor.redact(raw, maxLength = MAX_PAYLOAD_CHARS)
     }
 }

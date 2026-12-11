@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,6 +48,7 @@ import com.galiais.agent.MainActivity
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.Decision
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.ui.CompactActionButton
 import com.galiais.agent.ui.D
@@ -99,6 +102,26 @@ class AgentBubbleActivity : ComponentActivity() {
     }
 }
 
+internal data class BubbleDrafts(
+    val ownerKey: ConversationKey? = null,
+    val texts: Map<ConversationKey, String> = emptyMap(),
+) {
+    fun displayedSession(suggestedKey: ConversationKey?): ConversationKey? = ownerKey ?: suggestedKey
+
+    fun edit(key: ConversationKey, text: String): BubbleDrafts =
+        copy(ownerKey = key, texts = if (text.isEmpty()) texts - key else texts + (key to text))
+
+    fun textToSend(displayedSessionKey: ConversationKey): String? =
+        if (ownerKey == displayedSessionKey) texts[displayedSessionKey]?.trim()?.takeIf { it.isNotEmpty() } else null
+}
+
+internal fun PendingRequest.supportsBubbleApproval(): Boolean = when (this) {
+    is PendingRequest.CommandApproval, is PendingRequest.FileApproval,
+    is PendingRequest.PermissionGrant, is PendingRequest.Delegation -> true
+    is PendingRequest.ToolApproval -> permissionOptions.isEmpty() || engine.isCodexFamily || engine.isClaudeFamily
+    is PendingRequest.UserInput, is PendingRequest.Elicitation -> false
+}
+
 @Composable
 private fun AgentBubbleWorkbench(
     app: GaliaisApplication,
@@ -109,20 +132,20 @@ private fun AgentBubbleWorkbench(
     val convMap by app.conversations.conversations.collectAsState()
     val requests by app.conversations.requests.collectAsState()
     val islandState by app.dynamicIsland.state.collectAsState()
-    var draft by remember { mutableStateOf("") }
+    var drafts by remember { mutableStateOf(BubbleDrafts()) }
 
-    val targetKey = remember(initialKey, islandState.conversationKey, convMap, requests) {
+    val suggestedKey = remember(initialKey, islandState.conversationKey, convMap, requests) {
         requests.firstOrNull()?.conversation
             ?: islandState.conversationKey?.takeIf { it in convMap }
             ?: initialKey?.takeIf { it in convMap }
             ?: convMap.values.firstOrNull { it.running }?.summary?.key
             ?: convMap.values.maxByOrNull { it.summary.updatedAt }?.summary?.key
     }
-    val conv = targetKey?.let { convMap[it] }
-    val pendingForConv = remember(requests, targetKey) {
-        if (targetKey == null) requests.firstOrNull()
-        else requests.firstOrNull { it.conversation == targetKey } ?: requests.firstOrNull()
-    }
+    val targetKey = drafts.displayedSession(suggestedKey)
+    val conv = convMap[targetKey]
+    val draft = drafts.texts[targetKey].orEmpty()
+    val pendingForConv = requests.firstOrNull { it.conversation == targetKey }
+    val otherRequest = requests.firstOrNull { it.conversation != targetKey }
     val latestReply = remember(conv?.items) {
         conv?.items?.lastOrNull { it is TimelineItem.AgentMessage } as? TimelineItem.AgentMessage
     }
@@ -146,7 +169,7 @@ private fun AgentBubbleWorkbench(
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    conv?.summary?.title?.ifBlank { "Solbraid Agent" } ?: islandState.conversationTitle.ifBlank { "Solbraid 气泡工作台" },
+                    conv?.summary?.title?.ifBlank { "Solbraid Agent" } ?: targetKey?.id ?: "Solbraid 气泡工作台",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = G.ink,
@@ -171,6 +194,14 @@ private fun AgentBubbleWorkbench(
         }
         Hairline()
 
+        if (otherRequest != null) {
+            val otherKey = otherRequest.conversation
+            val title = convMap[otherKey]?.summary?.title ?: otherKey?.id ?: otherRequest.engine.label
+            TagPill(text = "待处理 · $title · ${otherRequest.title}", fg = G.warning, bg = G.warningTint, onClick = {
+                if (otherKey == null) onOpenMain(null) else drafts = drafts.copy(ownerKey = otherKey)
+            })
+        }
+
         // 主内容滚动区（待审批快捷卡 + 最新回复预览）
         Column(
             modifier = Modifier
@@ -180,6 +211,11 @@ private fun AgentBubbleWorkbench(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            drafts.texts.keys.filter { it != targetKey }.forEach { key ->
+                CompactActionButton(text = "继续草稿 · ${convMap[key]?.summary?.title ?: key.id}", tonal = true, onClick = {
+                    drafts = drafts.copy(ownerKey = key)
+                })
+            }
             if (pendingForConv != null) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -201,7 +237,11 @@ private fun AgentBubbleWorkbench(
                             maxLines = 4,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!pendingForConv.supportsBubbleApproval()) {
+                            CompactActionButton(text = "打开会话回答", tonal = true, onClick = {
+                                onOpenMain(pendingForConv.conversation)
+                            })
+                        } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TagPill(
                                 text = "允许一次",
                                 fg = G.onSuccess,
@@ -234,7 +274,7 @@ private fun AgentBubbleWorkbench(
                 )
             } else {
                 Text(
-                    islandState.subtitle.ifBlank { "当前暂无进行中的回复，可在下方直接向 Agent 发送追问，或点击右上角回到主界面。" },
+                    islandState.subtitle.takeIf { islandState.conversationKey == targetKey }.orEmpty().ifBlank { "当前暂无进行中的回复，可在下方直接向 Agent 发送追问，或点击右上角回到主界面。" },
                     style = MaterialTheme.typography.bodyMedium,
                     color = G.inkMuted,
                 )
@@ -267,19 +307,23 @@ private fun AgentBubbleWorkbench(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                BasicTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    enabled = targetKey != null,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = G.ink),
-                    cursorBrush = SolidColor(G.accent),
-                    maxLines = 3,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                key(targetKey) {
+                    BasicTextField(
+                        value = draft,
+                        onValueChange = { text -> if (targetKey != null) drafts = drafts.edit(targetKey, text) },
+                        enabled = targetKey != null,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = G.ink),
+                        cursorBrush = SolidColor(G.accent),
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth().onFocusChanged { focus ->
+                            if (focus.isFocused && targetKey != null) drafts = drafts.copy(ownerKey = targetKey)
+                        },
+                    )
+                }
             }
             val isRunning = conv?.running == true
-            val canSend = targetKey != null && draft.isNotBlank()
-            if (isRunning && !canSend) {
+            val canSend = conv != null && targetKey != null && drafts.textToSend(targetKey) != null
+            if (targetKey != null && isRunning && !canSend) {
                 Box(
                     modifier = Modifier
                         .size(34.dp)
@@ -293,24 +337,23 @@ private fun AgentBubbleWorkbench(
                 ) {
                     Icon(GaliaisIcons.Stop, contentDescription = "中断", tint = G.onDanger, modifier = Modifier.size(14.dp))
                 }
-            } else if (canSend) {
+            } else if (targetKey != null && canSend) {
                 Box(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
                         .background(G.accent)
                         .clickable {
-                            val text = draft.trim()
-                            if (text.isNotEmpty()) {
-                                haptics.confirm()
-                                draft = ""
-                                val activeTurn = conv?.activeTurnId
-                                if (conv?.running == true && activeTurn != null) {
-                                    app.conversations.steer(targetKey, activeTurn, text, emptyList())
-                                } else {
-                                    app.conversations.send(targetKey, text, emptyList())
-                                }
+                            val text = drafts.textToSend(targetKey) ?: return@clickable
+                            val session = app.conversations.conversations.value[targetKey] ?: return@clickable
+                            val activeTurn = session.activeTurnId
+                            haptics.confirm()
+                            if (session.running && activeTurn != null) {
+                                app.conversations.steer(targetKey, activeTurn, text, emptyList())
+                            } else {
+                                app.conversations.send(targetKey, text, emptyList())
                             }
+                            drafts = drafts.copy(ownerKey = null, texts = drafts.texts - targetKey)
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -321,12 +364,12 @@ private fun AgentBubbleWorkbench(
     }
 }
 
-private fun com.galiais.agent.engine.PendingRequest.summaryText(): String = when (this) {
-    is com.galiais.agent.engine.PendingRequest.CommandApproval -> command.ifBlank { reason ?: title }
-    is com.galiais.agent.engine.PendingRequest.FileApproval -> reason?.takeIf { it.isNotBlank() } ?: title
-    is com.galiais.agent.engine.PendingRequest.ToolApproval -> description?.takeIf { it.isNotBlank() } ?: reason?.takeIf { it.isNotBlank() } ?: title
-    is com.galiais.agent.engine.PendingRequest.UserInput -> questions.firstOrNull()?.text ?: title
-    is com.galiais.agent.engine.PendingRequest.Delegation -> "${target.label}：${task.take(120)}"
-    is com.galiais.agent.engine.PendingRequest.Elicitation -> message.ifBlank { serverName ?: title }
-    is com.galiais.agent.engine.PendingRequest.PermissionGrant -> reason?.takeIf { it.isNotBlank() } ?: title
+private fun PendingRequest.summaryText(): String = when (this) {
+    is PendingRequest.CommandApproval -> command.ifBlank { reason ?: title }
+    is PendingRequest.FileApproval -> reason?.takeIf { it.isNotBlank() } ?: title
+    is PendingRequest.ToolApproval -> description?.takeIf { it.isNotBlank() } ?: reason?.takeIf { it.isNotBlank() } ?: title
+    is PendingRequest.UserInput -> questions.firstOrNull()?.text ?: title
+    is PendingRequest.Delegation -> "${target.label}：${task.take(120)}"
+    is PendingRequest.Elicitation -> message.ifBlank { serverName ?: title }
+    is PendingRequest.PermissionGrant -> reason?.takeIf { it.isNotBlank() } ?: title
 }

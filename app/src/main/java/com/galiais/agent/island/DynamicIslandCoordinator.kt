@@ -3,6 +3,9 @@ package com.galiais.agent.island
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import android.os.Build
+import android.view.Display
+import com.galiais.agent.MainActivity
 import com.galiais.agent.engine.AppSettings
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationRepository
@@ -17,7 +20,45 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+
+internal class IslandCapabilityRefresh {
+    private val requests = Channel<Unit>(Channel.CONFLATED)
+
+    fun request() {
+        requests.trySend(Unit)
+    }
+
+    suspend fun collect(probeAndPublish: suspend () -> Unit) {
+        for (request in requests) {
+            delay(100L)
+            requests.tryReceive() // Coalesce resumes during the delay. Requests during the probe trigger one more pass.
+            probeAndPublish()
+        }
+    }
+}
+
+internal data class IslandActivityVisibility(
+    val mainForegroundCount: Int = 0,
+    val bubbleActivityCount: Int = 0,
+    private val otherActivityCount: Int = 0,
+) {
+    val anyVisible: Boolean get() = mainForegroundCount > 0 || bubbleActivityCount > 0 || otherActivityCount > 0
+
+    fun changed(activityClass: Class<out Activity>, started: Boolean): IslandActivityVisibility {
+        val delta = if (started) 1 else -1
+        return when (activityClass) {
+            MainActivity::class.java -> copy(mainForegroundCount = (mainForegroundCount + delta).coerceAtLeast(0))
+            AgentBubbleActivity::class.java -> copy(bubbleActivityCount = (bubbleActivityCount + delta).coerceAtLeast(0))
+            else -> copy(otherActivityCount = (otherActivityCount + delta).coerceAtLeast(0))
+        }
+    }
+
+    fun shouldShowBubble(config: DynamicIslandConfig, state: DynamicIslandState): Boolean =
+        mainForegroundCount == 0 && config.enabled && config.bubblesEnabled && (state.isOngoing || state.isUrgent)
+}
 
 /**
  * Solbraid 灵动岛统一协调器：
@@ -32,7 +73,11 @@ class DynamicIslandCoordinator(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private val capabilitiesFlow = MutableStateFlow(DynamicIslandRomSupport.probe(app))
+    private val capabilitiesFlow = MutableStateFlow(
+        DynamicIslandCapabilities(Build.VERSION.SDK_INT, IslandRomFlavor.ANDROID_NATIVE, notificationsEnabled = false),
+    )
+    private val capabilityRefresh = IslandCapabilityRefresh()
+    private var targetDisplayId = Display.DEFAULT_DISPLAY
     val capabilities: StateFlow<DynamicIslandCapabilities> = capabilitiesFlow.asStateFlow()
 
     private val stateFlow = MutableStateFlow(DynamicIslandState())
@@ -44,9 +89,9 @@ class DynamicIslandCoordinator(
     private val completionFlow = MutableStateFlow<IslandCompletionBanner?>(null)
     private val activeConvFlow = MutableStateFlow<ConversationKey?>(null)
 
-    private var startedActivityCount = 0
+    private val visibilityFlow = MutableStateFlow(IslandActivityVisibility())
     private val previouslyRunning = LinkedHashMap<ConversationKey, Long>()
-    private val sessionObservedKeys = LinkedHashSet<ConversationKey>()
+    private val observedQuestions = IslandObservedQuestions()
     private var suppressedOverlayTurnTag: String? = null
 
     private var previewTimeoutJob: Job? = null
@@ -86,6 +131,13 @@ class DynamicIslandCoordinator(
     )
 
     init {
+        scope.launch {
+            capabilityRefresh.collect {
+                capabilitiesFlow.value = withContext(Dispatchers.IO) { DynamicIslandRomSupport.probe(app) }
+                renderCurrent(forceImmediateNotification = true)
+            }
+        }
+        refreshCapabilities()
         registerActivityLifecycle()
         observeStateSources()
         conversations.attachDynamicIslandHooks(
@@ -103,13 +155,9 @@ class DynamicIslandCoordinator(
 
     fun setActiveConversation(key: ConversationKey?) {
         activeConvFlow.value = key
-        if (key != null) sessionObservedKeys.add(key)
     }
 
-    fun refreshCapabilities() {
-        capabilitiesFlow.value = DynamicIslandRomSupport.probe(app)
-        renderCurrent(forceImmediateNotification = true)
-    }
+    fun refreshCapabilities() = capabilityRefresh.request()
 
     fun startPreview(approvalPreview: Boolean) {
         previewTimeoutJob?.cancel()
@@ -209,20 +257,29 @@ class DynamicIslandCoordinator(
     }
 
     private fun registerActivityLifecycle() {
+        fun updateVisibility(activity: Activity, started: Boolean) {
+            val next = visibilityFlow.value.changed(activity.javaClass, started)
+            visibilityFlow.value = next
+            foregroundFlow.value = next.anyVisible
+        }
         app.registerActivityLifecycleCallbacks(
             object : Application.ActivityLifecycleCallbacks {
                 override fun onActivityStarted(activity: Activity) {
-                    startedActivityCount++
-                    foregroundFlow.value = startedActivityCount > 0
+                    updateVisibility(activity, started = true)
                 }
 
                 override fun onActivityResumed(activity: Activity) {
-                    capabilitiesFlow.value = DynamicIslandRomSupport.probe(app)
+                    @Suppress("DEPRECATION")
+                    val displayId = activity.windowManager.defaultDisplay.displayId
+                    if (targetDisplayId != displayId) {
+                        targetDisplayId = displayId
+                        if (overlayShown) overlay.update(stateFlow.value, settings.state.value.dynamicIsland.overlayOffsetYDp, displayId)
+                    }
+                    refreshCapabilities()
                 }
 
                 override fun onActivityStopped(activity: Activity) {
-                    startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
-                    foregroundFlow.value = startedActivityCount > 0
+                    updateVisibility(activity, started = false)
                 }
 
                 override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -266,7 +323,7 @@ class DynamicIslandCoordinator(
                 conversations.requests,
                 settings.state,
                 capabilitiesFlow,
-                foregroundFlow,
+                visibilityFlow,
                 previewFlow,
                 completionFlow,
                 activeConvFlow,
@@ -277,22 +334,24 @@ class DynamicIslandCoordinator(
                 val reqs = values[1] as List<PendingRequest>
                 val stSettings = values[2] as com.galiais.agent.engine.SettingsState
                 val caps = values[3] as DynamicIslandCapabilities
-                val fg = values[4] as Boolean
+                val visibility = values[4] as IslandActivityVisibility
                 val preview = values[5] as DynamicIslandState?
                 val completion = values[6] as IslandCompletionBanner?
                 val activeKey = values[7] as ConversationKey?
-                SnapshotInputs(convs, reqs, stSettings.dynamicIsland, caps, fg, preview, completion, activeKey)
+                SnapshotInputs(convs, reqs, stSettings.dynamicIsland, caps, visibility, preview, completion, activeKey)
             }.collect { input ->
+                val pendingKeys = observedQuestions.update(input.conversations, input.activeKey)
                 val nextState = input.preview ?: DynamicIslandStateProjector.project(
                     conversations = input.conversations,
                     requests = input.requests,
                     config = input.config,
                     activeConversationKey = input.activeKey,
-                    sessionObservedKeys = sessionObservedKeys.toSet(),
+                    sessionObservedKeys = pendingKeys,
+                    pendingQuestion = observedQuestions::pendingText,
                     completionBanner = input.completion,
                 )
                 stateFlow.value = nextState
-                applyDelivery(nextState, input.config, input.capabilities, input.inForeground, forceImmediate = false)
+                applyDelivery(nextState, input.config, input.capabilities, input.visibility, forceImmediate = false)
             }
         }
     }
@@ -301,7 +360,7 @@ class DynamicIslandCoordinator(
         val now = System.currentTimeMillis()
         val currentlyRunning = convMap.values.filter { it.running }
         for (c in currentlyRunning) {
-            sessionObservedKeys.add(c.summary.key)
+            observedQuestions.observe(c.summary.key)
             if (c.summary.key !in previouslyRunning) {
                 previouslyRunning[c.summary.key] = c.turnStartedAt ?: now
                 // 新任务开始时清掉上一轮完成横幅
@@ -347,7 +406,7 @@ class DynamicIslandCoordinator(
         val cfg = settings.state.value.dynamicIsland
         val caps = capabilitiesFlow.value
         val cur = stateFlow.value
-        applyDelivery(cur, cfg, caps, foregroundFlow.value, forceImmediate = forceImmediateNotification)
+        applyDelivery(cur, cfg, caps, visibilityFlow.value, forceImmediate = forceImmediateNotification)
     }
 
     private fun buildDeliverySignature(state: DynamicIslandState): String =
@@ -388,7 +447,7 @@ class DynamicIslandCoordinator(
         state: DynamicIslandState,
         config: DynamicIslandConfig,
         caps: DynamicIslandCapabilities,
-        appInForeground: Boolean,
+        visibility: IslandActivityVisibility,
         forceImmediate: Boolean,
     ) {
         if (!config.enabled || !state.isActive) {
@@ -409,7 +468,7 @@ class DynamicIslandCoordinator(
         val now = System.currentTimeMillis()
 
         // 0. Android 11+ 系统悬浮气泡：先校验已显示状态与内容签名，再 1500ms 流式节流（阶段/审批/完成 0ms 直通），禁用态零 Binder cancel 抖动
-        val shouldShowBubble = config.bubblesEnabled && !appInForeground && (state.isOngoing || state.isUrgent)
+        val shouldShowBubble = visibility.shouldShowBubble(config, state)
         if (shouldShowBubble) {
             val bubbleSig = "$sig|${state.conversationKey?.route}|${state.conversationTitle}"
             if (forceImmediate || !bubbleActive || alertNow || bubbleSig != lastBubbleSignature) {
@@ -430,7 +489,7 @@ class DynamicIslandCoordinator(
                         delay(waitMs)
                         val latest = stateFlow.value
                         val latestCfg = settings.state.value.dynamicIsland
-                        if (latest.isActive && latestCfg.enabled && latestCfg.bubblesEnabled && !foregroundFlow.value && (latest.isOngoing || latest.isUrgent)) {
+                        if (visibilityFlow.value.shouldShowBubble(latestCfg, latest)) {
                             val latestSig = "${buildDeliverySignature(latest)}|${latest.conversationKey?.route}|${latest.conversationTitle}"
                             if (AgentBubbleManager.postOrUpdate(app, latest, autoExpand = false)) {
                                 bubbleActive = true
@@ -448,7 +507,7 @@ class DynamicIslandCoordinator(
         // 1. 悬浮灵动岛：同样先签名去重 + 1500ms 流式节流（阶段切换/审批 0ms 直通），降低主线程重绑与系统合成器唤醒
         val turnTag = "${state.conversationKey?.route}:${state.startedAtMs}"
         val suppressed = !state.isUrgent && !state.isPreview && suppressedOverlayTurnTag == turnTag
-        val shouldShowOverlay = !suppressed && caps.shouldShowOverlay(config, appInForeground, state.isPreview)
+        val shouldShowOverlay = !suppressed && caps.shouldShowOverlay(config, visibility.anyVisible, state.isPreview)
         if (shouldShowOverlay) {
             val overlaySig = "$sig|${config.overlayOffsetYDp}|${state.stepSummary}|${state.activeTaskCount}"
             if (forceImmediate || !overlayShown || alertNow || overlaySig != lastOverlaySignature) {
@@ -457,7 +516,7 @@ class DynamicIslandCoordinator(
                 if (immediateOverlay) {
                     throttledOverlayJob?.cancel()
                     throttledOverlayJob = null
-                    overlay.update(state, config.overlayOffsetYDp)
+                    overlay.update(state, config.overlayOffsetYDp, targetDisplayId)
                     overlayShown = true
                     lastOverlaySignature = overlaySig
                     lastOverlayAtMs = now
@@ -472,7 +531,7 @@ class DynamicIslandCoordinator(
                         val latestTurnTag = "${latest.conversationKey?.route}:${latest.startedAtMs}"
                         val latestSuppressed = !latest.isUrgent && !latest.isPreview && suppressedOverlayTurnTag == latestTurnTag
                         if (latest.isActive && latestCfg.enabled && !latestSuppressed && latestCaps.shouldShowOverlay(latestCfg, foregroundFlow.value, latest.isPreview)) {
-                            overlay.update(latest, latestCfg.overlayOffsetYDp)
+                            overlay.update(latest, latestCfg.overlayOffsetYDp, targetDisplayId)
                             overlayShown = true
                             lastOverlaySignature = "${buildDeliverySignature(latest)}|${latestCfg.overlayOffsetYDp}|${latest.stepSummary}|${latest.activeTaskCount}"
                             lastOverlayAtMs = System.currentTimeMillis()
@@ -529,7 +588,7 @@ class DynamicIslandCoordinator(
         val requests: List<PendingRequest>,
         val config: DynamicIslandConfig,
         val capabilities: DynamicIslandCapabilities,
-        val inForeground: Boolean,
+        val visibility: IslandActivityVisibility,
         val preview: DynamicIslandState?,
         val completion: IslandCompletionBanner?,
         val activeKey: ConversationKey?,

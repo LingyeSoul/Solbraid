@@ -493,6 +493,7 @@ fun QrScannerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
     ) {
+        SyncFullscreenDialogWindow(DarkOverlayTokens.backdrop)
         Box(
             modifier = Modifier
                 .fillMaxSize()

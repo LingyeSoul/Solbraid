@@ -22,7 +22,7 @@ function dimensions(cols, rows) {
 }
 
 /** 轻量真 PTY 宿主脚本：通过 Linux 内核 pty.openpty() + TIOCSWINSZ 原生派发 SIGWINCH 给前台进程组，退出即发 SIGHUP 杜绝孤儿进程。 */
-const PYTHON_PTY_HELPER = `
+export const PYTHON_PTY_HELPER = `
 import fcntl, os, pty, select, signal, struct, sys, termios, time
 
 cols = int(sys.argv[1])
@@ -454,6 +454,7 @@ export function createTerminalHub({home, baseEnv, notify, prepareSshPtyLaunch, p
       const profileFile = path.join(home, ".galiais", "env", "profile.sh");
       let argv = ["/bin/bash", "-i"];
       let commandStr = "/bin/bash -i";
+      let envBridge = false;
       let sshRemoteCwd = "";
       if (sshHostId || sshAlias) {
         if (!prepareSshPtyLaunch) throw new Error("SSH 终端未配置");
@@ -465,26 +466,49 @@ export function createTerminalHub({home, baseEnv, notify, prepareSshPtyLaunch, p
         cleanup = launch.cleanup;
       } else if (linuxBridgePort > 0 && linuxBridgeToken) {
         const clientFile = path.join(tempDir, "env-bridge-client.mjs");
+        envBridge = true;
         const clientCode = `import net from "node:net";
+import fs from "node:fs";
+import {createInterface} from "node:readline";
+const frame = ${encodeFrame.toString()};
 const s = net.connect(${Number(linuxBridgePort)}, "127.0.0.1");
-let authed = false, buf = Buffer.alloc(0);
-s.on("connect", () => s.write("AUTH " + process.env.SOLBRAID_ENV_BRIDGE_TOKEN + "\\n"));
+let authed = false, framed = false, buf = Buffer.alloc(0);
+let cols = ${cols}, rows = ${rows};
+function sendResize() {
+  if (!framed) return;
+  const payload = Buffer.alloc(4);
+  payload.writeUInt16BE(cols);
+  payload.writeUInt16BE(rows, 2);
+  s.write(frame(2, payload));
+}
+createInterface({input: fs.createReadStream(null, {fd: 3})}).on("line", line => {
+  const [, c, r] = line.split(" ");
+  cols = Number(c);
+  rows = Number(r);
+  sendResize();
+});
+// The trailing tab requests frames. Older bridges trim AUTH and respond with plain OK.
+s.on("connect", () => s.write("AUTH " + process.env.SOLBRAID_ENV_BRIDGE_TOKEN + "\\t\\n"));
 s.on("data", c => {
   if (!authed) {
     buf = Buffer.concat([buf, c]);
     const nl = buf.indexOf(10);
     if (nl < 0) return;
-    const line = buf.subarray(0, nl).toString("utf8").trim();
-    const rest = buf.subarray(nl + 1);
-    buf = Buffer.alloc(0);
-    if (line !== "OK") { process.stderr.write("Env bridge auth failed\\n"); process.exit(1); }
+    const line = buf.subarray(0, nl).toString("utf8");
+    if (line !== "OK" && line !== "OK FRAME1") process.exit(1);
     authed = true;
-    if (rest.length) process.stdout.write(rest);
-    return;
+    framed = line === "OK FRAME1";
+    sendResize();
+    process.stdin.on("data", data => {
+      if (!s.write(framed ? frame(1, data) : data)) process.stdin.pause();
+    });
+    s.on("drain", () => process.stdin.resume());
+    c = buf.subarray(nl + 1);
+    buf = Buffer.alloc(0);
   }
-  process.stdout.write(c);
+  if (c.length && !process.stdout.write(c)) s.pause();
 });
-process.stdin.on("data", c => { if (!s.destroyed) s.write(c); });
+process.stdout.on("drain", () => s.resume());
 process.stdin.on("end", () => s.end());
 s.on("close", () => process.exit(0));
 s.on("error", e => { process.stderr.write(e.message + "\\n"); process.exit(1); });
@@ -510,10 +534,16 @@ s.on("error", e => { process.stderr.write(e.message + "\\n"); process.exit(1); }
         commandStr = `/bin/bash --rcfile ${quote(rcFile)} -i`;
       }
 
-      const usePythonPty = await detectPython3();
+      const usePythonPty = !envBridge && await detectPython3();
       const ttyFile = path.join(tempDir, "tty");
       let child, ctrlStream = null;
-      if (usePythonPty) {
+      if (envBridge) {
+        child = spawn(argv[0], argv.slice(1), {
+          cwd: target, env, detached: true, stdio: ["pipe", "pipe", "pipe", "pipe"],
+        });
+        ctrlStream = child.stdio[3];
+        ctrlStream.on("error", () => {});
+      } else if (usePythonPty) {
         const helperFile = path.join(tempDir, "pty-helper.py");
         await fs.writeFile(helperFile, PYTHON_PTY_HELPER + "\n", {mode: 0o600});
         child = spawn("/usr/bin/python3", [helperFile, String(cols), String(rows), ...argv], {
@@ -657,7 +687,7 @@ s.on("error", e => { process.stderr.write(e.message + "\\n"); process.exit(1); }
     entry.rows = rows;
     entry.resizeSeq = (entry.resizeSeq || 0) + 1;
     const seq = entry.resizeSeq;
-    if (entry.usePythonPty && entry.ctrlStream && entry.ctrlStream.writable) {
+    if (entry.ctrlStream && entry.ctrlStream.writable) {
       entry.ctrlStream.write(`R ${cols} ${rows}\n`);
     } else {
       if (!entry.ttyPath) {

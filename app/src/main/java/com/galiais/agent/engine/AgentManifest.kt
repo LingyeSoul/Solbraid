@@ -10,7 +10,7 @@ enum class AgentProtocol(val wireId: String, val badge: String, val description:
     CODEX_NATIVE("codex-native", "Codex Native", "官方 Codex app-server v2 原生协议"),
     CLAUDE_NATIVE("claude-native", "Claude SDK", "官方 Claude Agent SDK 原生协议"),
     ACP("acp", "ACP", "开放标准 Agent Client Protocol（JSON-RPC 2.0 over stdio）"),
-    PI_RPC("pi-rpc", "Pi RPC", "Pi 原生 JSONL RPC（stdin/stdout 双向长驻）"),
+    PI_RPC("pi-rpc", "Pi RPC", "Pi 原生 JSONL RPC 双向流式协议（支持原生引导与排队）"),
     NDJSON("ndjson", "NDJSON", "通用 stream-json / JSONL 流式命令行桥接"),
     EXEC_STREAM("exec-stream", "CLI Exec", "通用命令行标准输出流式桥接");
 
@@ -73,17 +73,24 @@ data class AgentCapabilities(
         )
         val CLAUDE = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
-            images = true, modes = true, models = true, effort = true, steer = false,
+            images = true, modes = true, models = true, effort = true, steer = true,
+            revert = true, fork = true, archive = true, slashCommands = true, mcp = true,
+            skills = true, delegation = true, customProvider = true,
+        )
+        val PI = AgentCapabilities(
+            streaming = true, approval = true, reasoning = true, plan = true, diff = true,
+            images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true, mcp = true,
             skills = true, delegation = true, customProvider = true,
         )
         val ACP_DEFAULT = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
-            images = true, modes = true, models = true, effort = false, revert = true, slashCommands = true,
-            mcp = true, customProvider = true,
+            images = true, modes = true, models = true, effort = false, steer = true, revert = true,
+            fork = true, archive = true, slashCommands = true, mcp = true, customProvider = true,
         )
         val BRIDGE_DEFAULT = AgentCapabilities(
-            streaming = true, approval = false, reasoning = false, models = true, revert = true, customProvider = true,
+            streaming = true, approval = false, reasoning = false, models = true, steer = true,
+            revert = true, fork = true, archive = true, customProvider = true,
         )
 
         fun fromJson(obj: JSONObject?, fallback: AgentCapabilities = BRIDGE_DEFAULT): AgentCapabilities {
@@ -303,7 +310,8 @@ data class AgentManifest(
             val capFallback = when (protocol) {
                 AgentProtocol.CODEX_NATIVE -> AgentCapabilities.CODEX
                 AgentProtocol.CLAUDE_NATIVE -> AgentCapabilities.CLAUDE
-                AgentProtocol.ACP, AgentProtocol.PI_RPC -> AgentCapabilities.ACP_DEFAULT
+                AgentProtocol.PI_RPC -> AgentCapabilities.PI
+                AgentProtocol.ACP -> AgentCapabilities.ACP_DEFAULT
                 else -> AgentCapabilities.BRIDGE_DEFAULT
             }
             return AgentManifest(
@@ -449,12 +457,40 @@ object BuiltInAgents {
         ),
         capabilities = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
-            images = true, modes = true, models = true, effort = true, steer = false,
+            images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
             mcp = true, skills = true, delegation = true, customProvider = true,
         ),
     )
 
+    val PI = AgentManifest(
+        id = "pi",
+        name = "Pi",
+        vendor = "Earendil / Mario Zechner",
+        description = "轻量可扩展多模型编码 Agent，原生支持实时引导（steer）、排队、会话分支、技能、扩展包与多服务商接入。",
+        accentHex = 0xFF4F8EB3,
+        protocol = AgentProtocol.PI_RPC,
+        builtIn = true,
+        preinstalled = false,
+        homepage = "https://pi.dev",
+        install = AgentInstallSpec(
+            strategy = "npm",
+            packageName = "@earendil-works/pi-coding-agent",
+            versionArgs = listOf("--version"),
+            requiredCommands = listOf("node", "npm"),
+        ),
+        launch = AgentLaunchSpec(
+            command = "pi",
+            args = listOf("--mode", "rpc"),
+            authLoginCommand = "pi",
+        ),
+        providerBridge = AgentProviderBridge(
+            gatewayRoute = "openai-chat",
+            baseUrlEnv = "OPENAI_BASE_URL",
+            apiKeyEnv = "OPENAI_API_KEY",
+        ),
+        capabilities = AgentCapabilities.PI,
+    )
 
     val OPENCODE2 = AgentManifest(
         id = "opencode2",
@@ -479,39 +515,8 @@ object BuiltInAgents {
         providerBridge = UNIFIED_GATEWAY,
         capabilities = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
-            images = true, modes = true, models = true, effort = true, steer = false,
+            images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
-            mcp = true, skills = false, delegation = true, customProvider = true,
-        ),
-    )
-
-    val PI = AgentManifest(
-        id = "pi",
-        name = "Pi",
-        vendor = "Earendil Works",
-        description = "轻量可扩展的编码 Agent，支持技能、提示模板与会话恢复。",
-        accentHex = 0xFF6366F1,
-        protocol = AgentProtocol.PI_RPC,
-        builtIn = true,
-        preinstalled = false,
-        homepage = "https://pi.dev",
-        install = AgentInstallSpec(
-            strategy = "npm",
-            packages = listOf("@earendil-works/pi-coding-agent@1.9.0"),
-            binaryPath = "pi",
-            versionArgs = listOf("--version"),
-            requiredCommands = listOf("node", "npm"),
-        ),
-        launch = AgentLaunchSpec(
-            command = "pi",
-            args = listOf("--mode", "rpc", "--approve"),
-            authLoginCommand = "pi",
-        ),
-        providerBridge = UNIFIED_GATEWAY,
-        capabilities = AgentCapabilities(
-            streaming = true, approval = true, reasoning = true, plan = false, diff = true,
-            images = true, modes = false, models = true, effort = true, steer = false,
-            revert = true, fork = false, archive = false, slashCommands = true,
             mcp = true, skills = false, delegation = true, customProvider = true,
         ),
     )
@@ -541,7 +546,7 @@ object BuiltInAgents {
         providerBridge = UNIFIED_GATEWAY,
         capabilities = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
-            images = true, modes = true, models = true, effort = true, steer = false,
+            images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
             mcp = true, skills = false, delegation = true, customProvider = true,
         ),
@@ -589,13 +594,14 @@ object AgentCatalog {
     fun profileOf(id: String): AgentProfile? = clonedProfiles.firstOrNull { it.id == id }
 
     fun isClonedProfile(id: String): Boolean =
-        id !in setOf("codex", "claude", "antigravity") &&
-            (profileOf(id) != null || id.startsWith("cx_") || id.startsWith("cc_") || id.startsWith("ag_"))
+        id !in setOf("codex", "claude", "antigravity", "pi") &&
+            (profileOf(id) != null || id.startsWith("cx_") || id.startsWith("cc_") || id.startsWith("ag_") || id.startsWith("pi_"))
 
     fun baseEngineOf(id: String): String = profileOf(id)?.baseEngineId ?: when {
         id.startsWith("cx_") -> "codex"
         id.startsWith("cc_") -> "claude"
         id.startsWith("ag_") -> "antigravity"
+        id.startsWith("pi_") -> "pi"
         else -> id
     }
 

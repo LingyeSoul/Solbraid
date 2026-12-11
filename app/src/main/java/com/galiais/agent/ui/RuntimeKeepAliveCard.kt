@@ -718,58 +718,68 @@ private fun KeepAliveStatusPills(
             TagPill("系统服务已绑定", fg = G.success, bg = G.successTint)
         }
         if (!isProot) {
-            TagPill(
-                text = when {
-                    !diag.systemHardeningEnabled -> "守护已关"
-                    diag.appProcessHardened -> "宿主 OOM ${diag.appOomScoreAdj}"
-                    else -> "守护待生效"
-                },
-                fg = if (!diag.systemHardeningEnabled) G.inkMuted else if (diag.appProcessHardened) G.success else G.warning,
-                bg = if (!diag.systemHardeningEnabled) G.surfaceSubtle else if (diag.appProcessHardened) G.successTint else G.warningTint,
-            )
-            if (diag.bootCircuitTripped) {
+            val statusFailed = !diag.error.isNullOrBlank()
+            if (statusFailed) {
+                TagPill("Root 状态异常", fg = G.warning, bg = G.warningTint)
                 TagPill(
-                    text = "开机脚本已暂停",
-                    fg = G.warning,
-                    bg = G.warningTint,
+                    text = if (diag.dozeWhitelisted || diag.ignoringBatteryOptimizations) "Doze 已豁免" else "Doze 未豁免",
+                    fg = if (diag.dozeWhitelisted || diag.ignoringBatteryOptimizations) G.success else G.warning,
+                    bg = if (diag.dozeWhitelisted || diag.ignoringBatteryOptimizations) G.successTint else G.warningTint,
                 )
-            }
-            val cgOk = diag.cgroupEscaped
-            TagPill(
-                text = if (diag.liveCount == 0) "Cgroup 就绪" else if (cgOk) "Cgroup 已隔离" else "Cgroup 默认",
-                fg = if (cgOk) G.success else if (diag.liveCount == 0) G.inkMuted else G.warning,
-                bg = if (cgOk) G.successTint else if (diag.liveCount == 0) G.surfaceSubtle else G.warningTint,
-            )
-            val oomOk = diag.oomProtected
-            TagPill(
-                text = if (diag.liveCount == 0) "OOM 待启动" else if (oomOk) "子进程 OOM 保护" else "子进程默认 OOM",
-                fg = if (oomOk) G.success else if (diag.liveCount == 0) G.inkMuted else G.warning,
-                bg = if (oomOk) G.successTint else if (diag.liveCount == 0) G.surfaceSubtle else G.warningTint,
-            )
-            TagPill(
-                text = when {
-                    diag.kernelWakelockHeld -> "持锁运行"
-                    diag.guardRunning -> "守卫待命"
-                    rootAvailable -> "守卫未启动"
-                    else -> "需 Root 权限"
-                },
-                fg = if (diag.kernelWakelockHeld) G.accent else if (diag.guardRunning) G.success else G.inkMuted,
-                bg = if (diag.kernelWakelockHeld) G.accentContainer else if (diag.guardRunning) G.successTint else G.surfaceSubtle,
-            )
-            TagPill(
-                text = if (diag.dozeWhitelisted || diag.ignoringBatteryOptimizations) "Doze 已豁免" else "Doze 未豁免",
-                fg = if (diag.dozeWhitelisted || diag.ignoringBatteryOptimizations) G.success else G.warning,
-                bg = if (diag.dozeWhitelisted || diag.ignoringBatteryOptimizations) G.successTint else G.warningTint,
-            )
-            if (diag.phantomKillerExempt != null) {
+            } else {
                 TagPill(
-                    text = if (diag.phantomKillerExempt) "幻影进程已解除" else "幻影进程受限",
-                    fg = if (diag.phantomKillerExempt) G.success else G.inkMuted,
-                    bg = if (diag.phantomKillerExempt) G.successTint else G.surfaceSubtle,
+                    text = when {
+                        !diag.systemHardeningEnabled -> "守护已关"
+                        diag.appProcessHardened -> "宿主 OOM ${diag.appOomScoreAdj}"
+                        else -> "守护待生效"
+                    },
+                    fg = if (!diag.systemHardeningEnabled) G.inkMuted else if (diag.appProcessHardened) G.success else G.warning,
+                    bg = if (!diag.systemHardeningEnabled) G.surfaceSubtle else if (diag.appProcessHardened) G.successTint else G.warningTint,
                 )
-            }
-            if (diag.bootScriptInstalled) {
-                TagPill("service.d 已安装", fg = G.accent, bg = G.accentContainer)
+                if (diag.bootCircuitTripped) {
+                    TagPill(
+                        text = "开机脚本已暂停",
+                        fg = G.warning,
+                        bg = G.warningTint,
+                    )
+                }
+                val cgOk = diag.cgroupEscaped
+                TagPill(
+                    text = if (diag.liveCount == 0) "Cgroup 就绪" else if (cgOk) "Cgroup 已隔离" else "Cgroup 默认",
+                    fg = if (cgOk) G.success else if (diag.liveCount == 0) G.inkMuted else G.warning,
+                    bg = if (cgOk) G.successTint else if (diag.liveCount == 0) G.surfaceSubtle else G.warningTint,
+                )
+                val oomOk = diag.oomProtected
+                TagPill(
+                    text = if (diag.liveCount == 0) "OOM 待启动" else if (oomOk) "子进程 OOM 保护" else "子进程默认 OOM",
+                    fg = if (oomOk) G.success else if (diag.liveCount == 0) G.inkMuted else G.warning,
+                    bg = if (oomOk) G.successTint else if (diag.liveCount == 0) G.surfaceSubtle else G.warningTint,
+                )
+                TagPill(
+                    text = when {
+                        diag.kernelWakelockHeld -> "持锁运行"
+                        diag.guardRunning -> "守卫待命"
+                        rootAvailable -> "守卫未启动"
+                        else -> "需 Root 权限"
+                    },
+                    fg = if (diag.kernelWakelockHeld) G.accent else if (diag.guardRunning) G.success else G.inkMuted,
+                    bg = if (diag.kernelWakelockHeld) G.accentContainer else if (diag.guardRunning) G.successTint else G.surfaceSubtle,
+                )
+                TagPill(
+                    text = if (diag.dozeWhitelisted || diag.ignoringBatteryOptimizations) "Doze 已豁免" else "Doze 未豁免",
+                    fg = if (diag.dozeWhitelisted || diag.ignoringBatteryOptimizations) G.success else G.warning,
+                    bg = if (diag.dozeWhitelisted || diag.ignoringBatteryOptimizations) G.successTint else G.warningTint,
+                )
+                if (diag.phantomKillerExempt != null) {
+                    TagPill(
+                        text = if (diag.phantomKillerExempt) "幻影进程已解除" else "幻影进程受限",
+                        fg = if (diag.phantomKillerExempt) G.success else G.inkMuted,
+                        bg = if (diag.phantomKillerExempt) G.successTint else G.surfaceSubtle,
+                    )
+                }
+                if (diag.bootScriptInstalled) {
+                    TagPill("service.d 已安装", fg = G.accent, bg = G.accentContainer)
+                }
             }
         } else {
             TagPill(

@@ -13,3 +13,6 @@
 self-build-signing.properties
 *.keystore
 *.jks
+pc-agent/*.exe
+pc-agent/solbraid-desktop
+pc-agent/solbraid-desktop-*

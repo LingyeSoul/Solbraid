@@ -14,8 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -307,7 +305,7 @@ fun PcSystemProcessesSheet(
                         }
                     })
                 }
-                Slider(
+                GaliaisSlider(
                     value = volume,
                     onValueChange = { volume = it },
                     onValueChangeFinished = {
@@ -317,7 +315,6 @@ fun PcSystemProcessesSheet(
                         }
                     },
                     valueRange = 0f..100f,
-                    colors = SliderDefaults.colors(thumbColor = G.accent, activeTrackColor = G.accent),
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("lock" to "锁屏", "sleep" to "休眠", "restart" to "重启", "shutdown" to "关机").forEach { (act, label) ->

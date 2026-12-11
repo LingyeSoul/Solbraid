@@ -157,8 +157,22 @@ async function testHubLifecycle(fixtureHome) {
   const prompt = (sessionId, text, extra = {}) => hub.rpc("sessions/prompt", {agentId, sessionId, text, async: true, ...extra});
   const event = (method, turnId) => waitFor(
     () => hub.frames.find(f => f.method === method && f.params?.turnId === turnId)?.params, `${method}: ${turnId}`);
+  const loadSession = async sessionId => {
+    let res = await hub.rpc("sessions/load", {agentId, sessionId});
+    if (res && typeof res.transfer === "string" && typeof res.chunk === "string") {
+      let json = res.chunk;
+      let offset = res.chunk.length;
+      while (!res.done) {
+        res = await hub.rpc("sessions/load", {agentId, sessionId, transfer: res.transfer, offset});
+        json += res.chunk;
+        offset += res.chunk.length;
+      }
+      return JSON.parse(json);
+    }
+    return res;
+  };
   const idle = sessionId => waitFor(async () => {
-    const loaded = await hub.rpc("sessions/load", {agentId, sessionId});
+    const loaded = await loadSession(sessionId);
     return !loaded.session.running && loaded.session;
   }, `released turn: ${sessionId}`);
   const sessionFile = sessionId => path.join(fixtureHome, ".galiais", "agent-sessions", agentId, `${sessionId}.json`);

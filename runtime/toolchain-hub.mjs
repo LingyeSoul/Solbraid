@@ -147,6 +147,7 @@ function killProcessTree(child, signal) {
 export function cancelActiveOperations() {
   let cancelled = 0;
   for (const [, op] of activeOps) {
+    if (op.committing) continue;
     cancelled++;
     try { op.abortController?.abort(); } catch {}
     if (op.child && op.child.exitCode === null) {
@@ -388,8 +389,10 @@ export async function writeToolchainProfile(home, baseEnv = process.env) {
   const target = toolchainProfilePath(home);
   await fs.mkdir(path.dirname(target), {recursive: true, mode: 0o700});
   const tmp = `${target}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, lines.join("\n") + "\n", {mode: 0o600});
-  await fs.rename(tmp, target);
+  try {
+    await fs.writeFile(tmp, lines.join("\n") + "\n", {mode: 0o600});
+    await fs.rename(tmp, target);
+  } finally { await fs.rm(tmp, {force: true}); }
   return {profilePath: target, binCount: extraBins.length};
 }
 
@@ -507,7 +510,8 @@ async function listInstalledVersionsFor(home, id, env) {
   const versions = fss.existsSync(vDir)
     ? (await fs.readdir(vDir, {withFileTypes: true}).catch(() => [])).filter(d => {
       const spec = TOOLCHAIN_CATALOG.find(t => t.id === id);
-      return d.isDirectory() && VALID_VERSION(d.name) && fss.existsSync(path.join(vDir, d.name, spec.binSubdir || "", spec.probe.cmd));
+      const executable = id === "go" && process.platform === "win32" ? "go.exe" : spec.probe.cmd;
+      return d.isDirectory() && VALID_VERSION(d.name) && fss.existsSync(path.join(vDir, d.name, spec.binSubdir || "", executable));
     }).map(d => d.name).sort((a, b) => b.localeCompare(a, undefined, {numeric: true}))
     : [];
   let activeVersion = "";
@@ -516,6 +520,26 @@ async function listInstalledVersionsFor(home, id, env) {
     try { activeVersion = path.basename(await fs.readlink(curLink)); } catch {}
   }
   return {versions, activeVersion};
+}
+
+export async function installedGoBinaries(home) {
+  const {versions} = await listInstalledVersionsFor(home, "go", process.env);
+  const exe = process.platform === "win32" ? "go.exe" : "go";
+  return versions.map(version => path.join(toolchainsRoot(home), "go", "versions", version, "bin", exe));
+}
+
+// The computer builder also runs on macOS. Use the same staged installer with the Darwin archive.
+async function resolveDarwinGoArchive(version, network) {
+  const base = "https://go.dev/dl";
+  const releases = JSON.parse(await downloadText(base + "/?mode=json&include=all", network));
+  const release = releases.find(r => version ? r.version === "go" + version.replace(/^go/, "") : r.stable);
+  const arch = process.arch === "x64" ? "amd64" : process.arch;
+  const archive = release?.files?.find(f => f.os === "darwin" && f.arch === arch && f.kind === "archive");
+  if (!archive || !/^[a-zA-Z0-9.-]+\.tar\.gz$/.test(archive.filename) || !/^[a-f0-9]{64}$/.test(archive.sha256)) {
+    throw new Error("未找到可验证的 macOS Go 安装包");
+  }
+  return {version: release.version.slice(2), filename: archive.filename, url: base + "/" + archive.filename,
+    sizeBytes: archive.size, sha256: archive.sha256};
 }
 
 export async function isAptDirectlyWritable() {
@@ -753,8 +777,8 @@ async function downloadFileWithProgress(url, file, {
   throw lastError || new Error(`${label}失败`);
 }
 
-async function fetchChecksumFromUrl(checksumUrl, network, filename = "", fallbackUrls = []) {
-  const text = (await downloadText(checksumUrl, {...network, fallbackUrls})).trim();
+async function fetchChecksumFromUrl(checksumUrl, network, filename = "") {
+  const text = (await downloadText(checksumUrl, {...network, config: {...network?.config, githubMirrorPrefix: ""}})).trim();
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -763,21 +787,29 @@ async function fetchChecksumFromUrl(checksumUrl, network, filename = "", fallbac
       return {algo: bsd[3].length === 128 ? "sha512" : "sha256", hash: bsd[3].toLowerCase()};
     }
     const m = /^([a-f0-9]{128}|[a-f0-9]{64})(?:\s+\*?(.+))?$/i.exec(trimmed);
-    if (m && (!filename || !m[2] || path.basename(m[2].trim()) === filename))
+    if (m && (!filename || (m[2] && path.basename(m[2].trim()) === filename)))
       return {algo: m[1].length === 128 ? "sha512" : "sha256", hash: m[1].toLowerCase()};
   }
   throw new Error("上游校验清单不包含所选安装包");
 }
 
-async function verifyArchive(file, dl, network) {
-  let algo = dl.sha512 ? "sha512" : dl.sha256 ? "sha256" : dl.sha1 ? "sha1" : "";
+async function verifyArchive(file, dl, network, {androidRepository = false} = {}) {
+  let algo = dl.sha512 ? "sha512" : dl.sha256 ? "sha256" : "";
+  // Google publishes some Android packages only with SHA-1 in its official repository XML.
+  if (!algo && androidRepository && dl.sha1) algo = "sha1";
   let expected = dl[algo] || "";
   if (!expected && (dl.shasumsUrl || dl.checksumUrl)) {
-    const fbs = dl.shasumsUrl ? (dl.fallbackShasumsUrls || []) : (dl.fallbackChecksumUrls || []);
-    const result = await fetchChecksumFromUrl(dl.shasumsUrl || dl.checksumUrl, network, dl.shasumsUrl ? dl.filename : "", fbs);
+    if (dl.shasumsUrl && !dl.filename) throw new Error("发布元数据缺少校验清单所需的文件名");
+    const result = await fetchChecksumFromUrl(dl.shasumsUrl || dl.checksumUrl, network, dl.shasumsUrl ? dl.filename : "");
     algo = result.algo; expected = result.hash;
   }
-  if (!expected) return; // Older upstream releases may only offer HTTPS plus an execution check.
+  if (!expected && dl.digestApiUrl) {
+    const release = JSON.parse(await downloadText(dl.digestApiUrl, network));
+    const asset = release.assets?.find(a => a.name === dl.filename && a.browser_download_url === dl.url);
+    expected = /^sha256:([a-f0-9]{64})$/i.exec(asset?.digest)?.[1];
+    algo = "sha256";
+  }
+  if (!expected) throw new Error("发布元数据不完整：缺少官方 SHA-256 摘要或校验清单");
   if (!/^[a-f0-9]+$/i.test(expected) || (await shaFile(file, algo)).toLowerCase() !== expected.toLowerCase())
     throw new Error(`${algo.toUpperCase()} 校验失败，已丢弃安装包`);
 }
@@ -964,18 +996,54 @@ async function extractZip(archivePath, destDir, env, opKey) {
   throw new Error("解压该安装包 (.zip) 需要 unzip 或 python3。请先在「系统包」安装 unzip，或先安装 Python 工具链。");
 }
 
-async function setActiveSymlink(home, id, version, env = {...process.env, ...buildManagedToolchainEnv(home).env}) {
+async function setActiveSymlink(home, id, version, env = {...process.env, ...buildManagedToolchainEnv(home).env}, beginCommit) {
   const base = path.join(toolchainsRoot(home), id);
   const targetRel = path.join("versions", version);
   const absTarget = path.join(base, targetRel);
   if (!fss.existsSync(absTarget)) throw new Error(`未找到已安装的 ${id} 版本：${version}`);
   if (id === "pnpm") await ensurePnpmBinaries(absTarget);
   await validateToolchainRoot(TOOLCHAIN_CATALOG.find(t => t.id === id), absTarget, env);
-  activeOps.get(id)?.abortController.signal.throwIfAborted();
   const linkPath = path.join(base, "current");
   const tmpLink = `${linkPath}.${randomUUID()}.tmp`;
   await fs.symlink(targetRel, tmpLink);
-  await fs.rename(tmpLink, linkPath);
+  try {
+    activeOps.get(id)?.abortController.signal.throwIfAborted();
+    beginCommit?.();
+    await fs.rename(tmpLink, linkPath);
+  } catch (error) {
+    await fs.rm(tmpLink, {force: true});
+    throw error;
+  }
+}
+
+async function activateVersion(home, id, version, env, finish) {
+  const link = path.join(toolchainsRoot(home), id, "current");
+  const profile = toolchainProfilePath(home);
+  const missing = err => { if (err.code !== "ENOENT") throw err; return null; };
+  const oldTarget = await fs.readlink(link).catch(missing);
+  const oldProfile = await fs.readFile(profile).catch(missing);
+  const op = activeOps.get(id);
+  await setActiveSymlink(home, id, version, env, () => { if (op) op.committing = true; });
+  try {
+    return await finish();
+  } catch (error) {
+    async function restore(file, value, writer) {
+      if (value === null) return fs.rm(file, {force: true});
+      const temp = file + "." + randomUUID() + ".tmp";
+      try {
+        await writer(temp, value);
+        await fs.rename(temp, file);
+      } finally { await fs.rm(temp, {force: true}); }
+    }
+    const results = await Promise.allSettled([
+      restore(link, oldTarget, (tmp, target) => fs.symlink(target, tmp)),
+      restore(profile, oldProfile, (tmp, bytes) => fs.writeFile(tmp, bytes, {mode: 0o600})),
+    ]);
+    invalidateToolchainCache(home);
+    const failures = results.filter(r => r.status === "rejected");
+    if (failures.length) throw new AggregateError([error, ...failures.map(r => r.reason)], "工具链回滚失败");
+    throw error;
+  }
 }
 
 /** 严谨安装指定编译器与指定版本（支持历史版本、SHA-256 校验、切换前冒烟自检、并发锁与中止清理）。 */
@@ -1059,7 +1127,10 @@ export async function installToolchain({
     }
 
     emit(5, `正在解析 ${spec.name} 版本信息…`);
-    const dl = await resolveVersionDownload({home, id, version, dlNet, env, signal: abortController.signal});
+    const dl = id === "go" && process.platform === "darwin"
+      ? await resolveDarwinGoArchive(version, network)
+      : await resolveVersionDownload({home, id, version, dlNet, env, signal: abortController.signal});
+    let activationEnv;
     const resolvedVer = assertSafeVersion(dl.version);
     const verDir = path.join(root, id, "versions", resolvedVer);
     const stageDir = path.join(root, id, `.stage-${resolvedVer}-${randomUUID().slice(0, 6)}`);
@@ -1111,7 +1182,7 @@ export async function installToolchain({
             label: `下载 Android ${pkg.id}`,
           });
           emit(pDlEnd + 1, `正在校验 Android ${pkg.id}…`, {phase: "verify"});
-          await verifyArchive(archive, pkg, network);
+          await verifyArchive(archive, pkg, network, {androidRepository: true});
           emit(pDlEnd + 2, `正在解压 Android ${pkg.id}…`, {phase: "extract"});
           await fs.mkdir(stage, {recursive: true});
           await extractZip(archive, stage, env, opKey);
@@ -1201,14 +1272,14 @@ export async function installToolchain({
         const fallbackUrls = primaryUrl !== officialUrl ? [officialUrl] : [];
         emit(10, "正在初始化 rustup 管理器…", {phase: "download"});
         try {
-          const got = await download(primaryUrl, init, {
+          await download(primaryUrl, init, {
             expectedBytes: 14 * 1024 * 1024,
             fallbackUrls,
             progressStart: 10,
             progressEnd: 28,
             label: "下载 rustup-init",
           });
-          await verifyArchive(init, {checksumUrl: got.url + ".sha256", fallbackChecksumUrls: [officialUrl + ".sha256"]}, network);
+          await verifyArchive(init, {checksumUrl: officialUrl + ".sha256"}, network);
           await fs.chmod(init, 0o755);
           await runCommandStream(init, ["-y", "--no-modify-path", "--profile", "minimal", "--default-toolchain", "none"], {env: rustEnv, opKey});
         } finally { await fs.rm(initDir, {recursive: true, force: true}); }
@@ -1311,7 +1382,7 @@ export async function installToolchain({
         await validateToolchainRoot(spec, stageDir, pnpmEnv);
         await fs.mkdir(path.dirname(verDir), {recursive: true});
         await replaceDirectory(stageDir, verDir);
-        if (setDefault) await setActiveSymlink(home, id, resolvedVer, pnpmEnv);
+        if (setDefault) activationEnv = pnpmEnv;
       } finally { await fs.rm(stageDir, {recursive: true, force: true}).catch(() => {}); }
     } else {
       // go / zig / node / java / bun / gradle / kotlin / maven / dotnet / dart / wasi-sdk 统一版本化归档安装流水线
@@ -1386,24 +1457,28 @@ export async function installToolchain({
           assertNotAborted();
           await replaceDirectory(extractedRoot, verDir);
         }
-        if (setDefault) await setActiveSymlink(home, id, resolvedVer, env);
+        if (setDefault) activationEnv = env;
       } finally {
         await fs.rm(tmpArchive, {force: true}).catch(() => {});
         await fs.rm(stageDir, {recursive: true, force: true}).catch(() => {});
       }
     }
 
-    assertNotAborted();
-    emit(95, "正在更新全局工具链环境投影…");
-    await writeToolchainProfile(home, baseEnv);
-    invalidateToolchainCache(home);
-    const status = await listToolchains(home, {hasHostAptBridge: typeof onAptExec === "function", baseEnv, refresh: true});
-    if (setDefault && !status.toolchains.find(t => t.id === id)?.installed) {
-      throw new Error(`${spec.name} 已解包，但启用后运行验证失败，请检查 Java 或运行库依赖`);
-    }
-    assertNotAborted();
-    emit(100, `${spec.name} ${resolvedVer} 安装完成`);
-    return {ok: true, id, version: resolvedVer, status};
+    const finish = async () => {
+      assertNotAborted();
+      emit(95, "正在更新全局工具链环境投影…");
+      await writeToolchainProfile(home, baseEnv);
+      invalidateToolchainCache(home);
+      const status = await listToolchains(home, {hasHostAptBridge: typeof onAptExec === "function", baseEnv, refresh: true});
+      const active = status.toolchains.find(t => t.id === id);
+      if (setDefault && (!active?.installed || (activationEnv && active.activeVersion !== resolvedVer))) {
+        throw new Error(`${spec.name} 已解包，但启用后运行验证失败，请检查 Java 或运行库依赖`);
+      }
+      assertNotAborted();
+      emit(100, `${spec.name} ${resolvedVer} 安装完成`);
+      return {ok: true, id, version: resolvedVer, status};
+    };
+    return activationEnv ? await activateVersion(home, id, resolvedVer, activationEnv, finish) : await finish();
   } catch (error) {
     onProgress({id, stage: "error", percent: 0, message: redactNetworkText(error.message || error)});
     throw error;
@@ -1467,11 +1542,18 @@ async function useVersion({home, id, version, hasHostAptBridge = false, baseEnv 
   } else if (id === "python") {
     await switchPythonActive(home, ver, env);
   } else {
-    await setActiveSymlink(home, id, ver, env);
+    return activateVersion(home, id, ver, env, finish);
   }
-  await writeToolchainProfile(home, baseEnv);
-  invalidateToolchainCache(home);
-  return {ok: true, id, version: ver, activeVersion: ver, status: await listToolchains(home, {hasHostAptBridge, baseEnv, refresh: true})};
+  return finish();
+
+  async function finish() {
+    await writeToolchainProfile(home, baseEnv);
+    invalidateToolchainCache(home);
+    const status = await listToolchains(home, {hasHostAptBridge, baseEnv, refresh: true});
+    const active = status.toolchains.find(item => item.id === id);
+    if (!["android-sdk", "rust", "python"].includes(id) && (!active?.installed || active.activeVersion !== ver)) throw new Error("启用后工具链验证失败");
+    return {ok: true, id, version: ver, activeVersion: ver, status};
+  }
 }
 
 /** 卸载单个指定版本，或卸载该工具链全部托管版本。 */

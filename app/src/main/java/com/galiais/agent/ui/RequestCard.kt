@@ -27,9 +27,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -76,6 +73,11 @@ import com.galiais.agent.engine.Decision
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ElicitationField
 import com.galiais.agent.engine.PendingRequest
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolButton
+import com.galiais.agent.ui.ds.SolButtonVariant
+import com.galiais.agent.ui.ds.SolSize
+import com.galiais.agent.ui.ds.SolTone
 import com.galiais.agent.engine.extractPlanTitle
 import com.galiais.agent.engine.parseRecommendedLabel
 import com.galiais.agent.engine.pretty
@@ -708,24 +710,29 @@ private fun DecisionButtonsRow(
                         onClick = { onDecision(Decision.Allow) },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        SecondaryPillButton(
+                    SolActionStrip(spacing = 7.dp) {
+                        SolButton(
                             text = "本会话允许",
                             onClick = { onDecision(Decision.AllowForSession) },
-                            modifier = Modifier.weight(1f),
+                            variant = SolButtonVariant.Tonal,
+                            tone = SolTone.Neutral,
+                            size = SolSize.Sm,
                         )
                         if (onConfigureDelegation != null) {
-                            SecondaryPillButton(
+                            SolButton(
                                 text = "调整模型",
                                 onClick = { onConfigureDelegation(request) },
-                                modifier = Modifier.weight(1f),
+                                variant = SolButtonVariant.Tonal,
+                                tone = SolTone.Accent,
+                                size = SolSize.Sm,
                             )
                         }
-                        SecondaryPillButton(
+                        SolButton(
                             text = "拒绝",
                             onClick = onOpenDeny,
-                            danger = true,
-                            modifier = Modifier.weight(0.8f),
+                            variant = SolButtonVariant.Tonal,
+                            tone = SolTone.Danger,
+                            size = SolSize.Sm,
                         )
                     }
                 }
@@ -1054,11 +1061,11 @@ fun JsonSchemaForm(
                             .background(G.surfaceSubtle)
                             .border(0.75.dp, G.border, D.shape(10.dp))
                             .clickable { boolValues[field.name] = !checked }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(Modifier.weight(1f)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(field.title, style = MaterialTheme.typography.labelLarge, color = G.ink)
                             if (field.description.isNotBlank()) {
                                 Text(field.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
@@ -1386,7 +1393,7 @@ fun JsonSchemaForm(
                         if (field.description.isNotBlank()) {
                             Text(field.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                         }
-                        Slider(
+                        GaliaisSlider(
                             value = curV,
                             onValueChange = { v ->
                                 val snapped = if (stepV > 0f) (((v - minV) / stepV).toInt() * stepV + minV).coerceIn(minV, maxV) else v
@@ -1394,7 +1401,6 @@ fun JsonSchemaForm(
                             },
                             valueRange = minV..maxV,
                             steps = stepsCount,
-                            colors = SliderDefaults.colors(thumbColor = G.accent, activeTrackColor = G.accent, inactiveTrackColor = G.surfaceSubtle),
                         )
                     } else {
                         if (isColor) {

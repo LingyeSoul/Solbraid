@@ -64,7 +64,7 @@ function encodeAdbPacket(cmd) {
   return Buffer.concat([Buffer.from(len, "ascii"), buf]);
 }
 
-function adbExchange(host, port, commands, {readBody = false, timeoutMs = 4000} = {}) {
+function adbExchange(host, port, commands, {readBody = false, timeoutMs = 4000, active = () => true} = {}) {
   return new Promise((resolve, reject) => {
     const sock = net.createConnection({host, port});
     let settled = false;
@@ -88,6 +88,7 @@ function adbExchange(host, port, commands, {readBody = false, timeoutMs = 4000} 
 
     sock.on("error", err => finish(err));
     sock.on("connect", () => {
+      if (!active()) return finish(new Error("USB watcher stopped"));
       sock.write(encodeAdbPacket(commands[0]));
     });
     sock.on("data", chunk => {
@@ -113,6 +114,7 @@ function adbExchange(host, port, commands, {readBody = false, timeoutMs = 4000} 
         buf = buf.subarray(4);
         step += 1;
         if (step < commands.length) {
+          if (!active()) return finish(new Error("USB watcher stopped"));
           sock.write(encodeAdbPacket(commands[step]));
         } else if (readBody) {
           readingBody = true;
@@ -144,6 +146,11 @@ function execFileQuiet(bin, args, timeoutMs = 6000) {
 export function createUsbPhoneWatcher({port, adbHost = "127.0.0.1", adbPort = 5037, onDetected = () => {}} = {}) {
   const devices = new Map();
   let stopped = false;
+  let generation = 0;
+  let stopping;
+  const pending = new Map();
+  const owned = new Map();
+  const spec = "tcp:" + port;
   let activeSock = null;
   let retryTimer = null;
   let backoffMs = 4000;
@@ -160,61 +167,69 @@ export function createUsbPhoneWatcher({port, adbHost = "127.0.0.1", adbPort = 50
       .map(d => ({...d}));
   }
 
-  async function runShell(serial, shellCmd) {
+  async function runShell(serial, shellCmd, active) {
     try {
-      return (await adbExchange(adbHost, adbPort, [`host:transport:${serial}`, `shell:${shellCmd}`], {readBody: true, timeoutMs: 4000})).trim();
+      return (await adbExchange(adbHost, adbPort, [`host:transport:${serial}`, `shell:${shellCmd}`], {readBody: true, timeoutMs: 4000, active})).trim();
     } catch {
       return "";
     }
   }
 
-  async function setupReverse(serial) {
-    try {
-      await adbExchange(adbHost, adbPort, [`host:transport:${serial}`, `reverse:forward:tcp:${port};tcp:${port}`], {timeoutMs: 4000});
-      return true;
-    } catch {
-      const adbBin = resolveAdb();
-      if (!adbBin) return false;
-      try {
-        await execFileQuiet(adbBin, ["-s", serial, "reverse", `tcp:${port}`, `tcp:${port}`], 5000);
-        return true;
-      } catch {
-        return false;
+  async function reverse(serial, command, active = () => true) {
+    const body = await adbExchange(adbHost, adbPort, ["host:transport:" + serial, "reverse:" + command],
+      {readBody: true, active});
+    if (command === "list-forward") {
+      if (!/^[0-9a-f]{4}/i.test(body) || parseInt(body.slice(0, 4), 16) !== Buffer.byteLength(body.slice(4))) {
+        throw new Error("invalid adb mapping list");
       }
+      return body.slice(4).trim().split(/\r?\n/).map(line => line.trim().split(/\s+/));
     }
+    if (!body.startsWith("OKAY")) throw new Error("adb reverse failed: " + body);
   }
 
-  async function provisionDevice(serial) {
-    if (stopped || !port) return;
-    const model = await runShell(serial, "getprop ro.product.model");
-    const pmOut = await runShell(serial, `pm path ${SOLBRAID_PKG}`);
+  async function provisionDevice(serial, gen, dev) {
+    const active = () => !stopped && generation === gen && devices.get(serial) === dev && dev.state === "device";
+    if (!active() || !port) return;
+    const model = await runShell(serial, "getprop ro.product.model", active);
+    if (!active()) return;
+    const pmOut = await runShell(serial, "pm path " + SOLBRAID_PKG, active);
+    if (!active()) return;
     const installed = pmOut.includes("package:");
     let running = false;
     if (installed) {
-      const pidOut = await runShell(serial, `pidof ${SOLBRAID_PKG} 2>/dev/null || ps -A 2>/dev/null | grep -F ${SOLBRAID_PKG}`);
-      running = pidOut.trim().length > 0;
+      const pid = await runShell(serial, "pidof " + SOLBRAID_PKG, active);
+      if (!active()) return;
+      running = Boolean(pid);
     }
-    const reversed = await setupReverse(serial);
-    if (reversed && running) {
-      await runShell(serial, `am broadcast -a ${SOLBRAID_USB_ACTION} -n ${SOLBRAID_USB_RECEIVER} >/dev/null 2>&1`);
+    const list = await reverse(serial, "list-forward", active);
+    if (!active()) return;
+    const existing = list.find(row => row.at(-2) === spec);
+    if (existing && existing.at(-1) !== spec) return;
+    if (!existing) {
+      await reverse(serial, "forward:norebind:" + spec + ";" + spec, active);
+      owned.set(serial, {serial, remoteSpec: spec, localSpec: spec, generation: gen});
+      if (!active()) return;
     }
-    const prev = devices.get(serial);
-    if (!prev || prev.state !== "device") return;
-    const wasReady = prev.reversed && (prev.solbraidInstalled || prev.solbraidRunning);
-    prev.model = model;
-    prev.solbraidInstalled = installed;
-    prev.solbraidRunning = running;
-    prev.reversed = reversed;
-    prev.lastSyncedAt = Date.now();
-    if (reversed && (installed || running) && !wasReady) {
-      try { onDetected({...prev}); } catch {}
+    if (running) {
+      await runShell(serial, "am broadcast -a " + SOLBRAID_USB_ACTION + " -n " + SOLBRAID_USB_RECEIVER + " >/dev/null 2>&1", active);
+      if (!active()) return;
     }
+    const notify = !dev.reversed && (installed || running);
+    Object.assign(dev, {model, solbraidInstalled: installed, solbraidRunning: running, reversed: true, lastSyncedAt: Date.now()});
+    if (notify) onDetected({...dev});
+  }
+
+  function scheduleProbe(serial) {
+    if (stopped || pending.has(serial)) return;
+    const task = provisionDevice(serial, generation, devices.get(serial)).catch(() => {}).finally(() => pending.delete(serial));
+    pending.set(serial, task);
   }
 
   function applyTrackPayload(payload) {
+    if (stopped) return;
     const current = parseAdbTrackPayload(payload);
     for (const serial of [...devices.keys()]) {
-      if (!current.has(serial)) devices.delete(serial);
+      if (!current.has(serial)) { devices.delete(serial); owned.delete(serial); }
     }
     const now = Date.now();
     for (const [serial, state] of current.entries()) {
@@ -230,11 +245,11 @@ export function createUsbPhoneWatcher({port, adbHost = "127.0.0.1", adbPort = 50
           connectedAt: now,
           lastSyncedAt: 0,
         });
-        if (state === "device") void provisionDevice(serial);
+        if (state === "device") scheduleProbe(serial);
       } else if (existing.state !== state || (state === "device" && !existing.reversed)) {
         existing.state = state;
         if (state !== "device") existing.reversed = false;
-        else void provisionDevice(serial);
+        else scheduleProbe(serial);
       }
     }
   }
@@ -310,9 +325,26 @@ export function createUsbPhoneWatcher({port, adbHost = "127.0.0.1", adbPort = 50
       connect();
     },
     stop() {
+      if (stopping) return stopping;
       stopped = true;
+      generation++;
       if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
       if (activeSock) { try { activeSock.destroy(); } catch {} activeSock = null; }
+      stopping = (async () => {
+        await Promise.all(pending.values());
+        const removals = await Promise.allSettled([...owned.values()].map(async mapping => {
+          const {serial, remoteSpec, localSpec} = mapping;
+          const list = await reverse(serial, "list-forward");
+          if (list.some(row => row.at(-2) === remoteSpec && row.at(-1) === localSpec)) {
+            await reverse(serial, "killforward:" + remoteSpec);
+          }
+        }));
+        owned.clear();
+        devices.clear();
+        const failures = removals.filter(r => r.status === "rejected");
+        if (failures.length) throw new AggregateError(failures.map(r => r.reason), "USB 映射清理失败");
+      })();
+      return stopping;
     },
     snapshot,
   };

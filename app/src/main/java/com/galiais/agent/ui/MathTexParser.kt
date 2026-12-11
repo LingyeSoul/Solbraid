@@ -32,6 +32,46 @@ internal object MathTexParser {
     private const val MAX_LEN = 4096
     private const val MAX_DEPTH = 14
 
+    private const val MAX_NODES = 512
+    private class BudgetExceeded : RuntimeException()
+
+    fun isSafe(root: MathNode): Boolean {
+        val pending = ArrayDeque<Pair<MathNode, Int>>()
+        var count = 0
+        pending.add(root to 1)
+        while (pending.isNotEmpty()) {
+            val (node, depth) = pending.removeLast()
+            if (++count > MAX_NODES || depth > MAX_DEPTH) return false
+            fun add(child: MathNode?) {
+                if (child != null) pending.add(child to depth + 1)
+            }
+            when (node) {
+                is MathNode.Row -> {
+                    if (node.items.size > MAX_NODES - count - pending.size) return false
+                    node.items.forEach(::add)
+                }
+                is MathNode.Matrix -> {
+                    if (node.rows.size > MAX_NODES) return false
+                    for (row in node.rows) {
+                        if (row.size > MAX_NODES / node.rows.size) return false // UI pads every row to the widest cell count.
+                        if (row.size > MAX_NODES - count - pending.size) return false
+                        row.forEach(::add)
+                    }
+                }
+                is MathNode.Fraction -> { add(node.numerator); add(node.denominator) }
+                is MathNode.Sqrt -> { add(node.radicand); add(node.index) }
+                is MathNode.Script -> { add(node.base); add(node.sup); add(node.sub) }
+                is MathNode.BigOp -> { add(node.upper); add(node.lower) }
+                is MathNode.Stacked -> { add(node.base); add(node.over); add(node.under) }
+                is MathNode.Delimited -> add(node.body)
+                is MathNode.Accent -> add(node.base)
+                is MathNode.Boxed -> add(node.body)
+                is MathNode.TextAtom, is MathNode.Space -> Unit
+            }
+        }
+        return true
+    }
+
     private val SYMBOL_MAP = mapOf(
         "alpha" to "α", "beta" to "β", "gamma" to "γ", "delta" to "δ", "epsilon" to "ϵ",
         "varepsilon" to "ε", "zeta" to "ζ", "eta" to "η", "theta" to "θ", "vartheta" to "ϑ",
@@ -85,10 +125,19 @@ internal object MathTexParser {
             .trim()
             .take(MAX_LEN)
         if (clean.isEmpty()) return MathNode.TextAtom("")
-        return Cursor(clean).parseSequence(stopTokens = emptySet(), depth = 0)
+        return try {
+            Cursor(clean).parseSequence(emptySet(), 1).takeIf(::isSafe) ?: MathNode.TextAtom(clean)
+        } catch (_: BudgetExceeded) {
+            MathNode.TextAtom(clean)
+        }
     }
 
     private class Cursor(private val s: String) {
+        private var remaining = MAX_NODES
+        private fun reserve(depth: Int, nodes: Int = 0) {
+            remaining -= nodes
+            if (depth > MAX_DEPTH || remaining < 0) throw BudgetExceeded()
+        }
         var pos = 0
 
         fun eof(): Boolean = pos >= s.length
@@ -138,7 +187,8 @@ internal object MathTexParser {
 
         fun parseGroupOrAtom(depth: Int): MathNode {
             skipSpaces()
-            if (eof() || depth > MAX_DEPTH) return MathNode.TextAtom("")
+            reserve(depth)
+            if (eof()) return MathNode.TextAtom("")
             if (s[pos] == '{') {
                 pos++
                 val inner = parseSequence(stopTokens = setOf("}"), depth = depth + 1)
@@ -149,6 +199,7 @@ internal object MathTexParser {
         }
 
         fun parseOptionalBracket(depth: Int): MathNode? {
+            reserve(depth)
             skipSpaces()
             if (eof() || s[pos] != '[') return null
             pos++
@@ -158,7 +209,7 @@ internal object MathTexParser {
         }
 
         fun parseSequence(stopTokens: Set<String>, depth: Int): MathNode {
-            if (depth > MAX_DEPTH) return MathNode.TextAtom(s.substring(pos).take(64))
+            reserve(depth, 1)
             val items = ArrayList<MathNode>()
             while (!eof()) {
                 skipSpaces()
@@ -187,13 +238,20 @@ internal object MathTexParser {
                             sub = parseGroupOrAtom(depth + 1)
                         }
                         s[pos] == '\'' -> {
-                            pos++
-                            val prime = MathNode.TextAtom("′")
+                            reserve(depth, 2)
+                            var primes = 0
+                            do {
+                                pos++
+                                primes++
+                                skipSpaces()
+                            } while (!eof() && s[pos] == '\'')
+                            val prime = MathNode.TextAtom("′".repeat(primes))
                             sup = if (sup == null) prime else MathNode.Row(listOf(sup, prime))
                         }
                         else -> break
                     }
                 }
+                if (sup != null || sub != null) reserve(depth, 1)
                 if (base is MathNode.BigOp && (sup != null || sub != null)) {
                     items.add(base.copy(upper = sup ?: base.upper, lower = sub ?: base.lower))
                 } else if (sup != null || sub != null) {
@@ -231,6 +289,7 @@ internal object MathTexParser {
         }
 
         private fun parseSingleAtom(depth: Int): MathNode {
+            reserve(depth, 2) // Includes secondary nodes for binom and negation.
             skipSpaces()
             if (eof()) return MathNode.TextAtom("")
             val ch = s[pos]
@@ -335,6 +394,7 @@ internal object MathTexParser {
         }
 
         private fun parseSubstack(depth: Int): MathNode {
+            reserve(depth)
             skipSpaces()
             if (eof() || s[pos] != '{') return parseGroupOrAtom(depth)
             pos++ // '{'
@@ -354,6 +414,7 @@ internal object MathTexParser {
         }
 
         private fun parseNegatedRelation(depth: Int): MathNode {
+            reserve(depth)
             skipSpaces()
             if (eof()) return MathNode.TextAtom("¬", isOperator = true)
             if (s[pos] == '=') {
@@ -395,6 +456,7 @@ internal object MathTexParser {
         }
 
         private fun parseEnvironment(envName: String, depth: Int): MathNode {
+            reserve(depth)
             if (envName == "array") {
                 // Skip optional column alignment spec like {ccc}
                 skipSpaces()

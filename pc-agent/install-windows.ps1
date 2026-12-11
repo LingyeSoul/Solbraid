@@ -87,14 +87,22 @@ if (-not (Test-Path $agentScript)) {
 $cfgPath = Join-Path $installRoot "config.json"
 $cfgObj = @{}
 if (Test-Path $cfgPath) {
-    try { $cfgObj = Get-Content $cfgPath -Raw | ConvertFrom-Json -AsHashtable } catch { $cfgObj = @{} }
+    $raw = [IO.File]::ReadAllText($cfgPath)
+    if (-not $raw.TrimStart().StartsWith('{')) { throw "config.json 必须是 JSON 对象" }
+    $saved = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+    foreach ($property in $saved.PSObject.Properties) { $cfgObj[$property.Name] = $property.Value }
 }
 $cfgObj["host"] = $BindHost
 $cfgObj["port"] = $Port
 $cfgObj["permissionLevel"] = $Permission
 if ($Relay) { $cfgObj["relayUrl"] = $Relay }
 if ($RelaySecret) { $cfgObj["relaySecret"] = $RelaySecret }
-($cfgObj | ConvertTo-Json -Depth 5) | Set-Content -Path $cfgPath -Encoding UTF8
+$tmp = "$cfgPath.$([guid]::NewGuid()).tmp"
+try {
+    [IO.File]::WriteAllText($tmp, ($cfgObj | ConvertTo-Json -Depth 100), (New-Object System.Text.UTF8Encoding($false)))
+    if ([IO.File]::Exists($cfgPath)) { [IO.File]::Replace($tmp, $cfgPath, [System.Management.Automation.Language.NullString]::Value) }
+    else { [IO.File]::Move($tmp, $cfgPath) }
+} finally { [IO.File]::Delete($tmp) }
 
 $trayHostCode = @'
 param([string]$NodeExe, [string]$AgentPath, [string]$BindHost, [int]$Port, [string]$Permission, [string]$Relay = "")

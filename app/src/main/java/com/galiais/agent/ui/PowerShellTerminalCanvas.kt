@@ -257,9 +257,6 @@ internal fun PowerShellTerminalCanvas(
             imageCache.evictAll()
         }
     }
-    val secretRowCache = remember {
-        object : LruCache<Long, List<TerminalSecretSpan>>(128) {}
-    }
     val semanticRowCache = remember {
         object : LruCache<Long, List<TerminalSemanticSpan>>(256) {}
     }
@@ -279,12 +276,13 @@ internal fun PowerShellTerminalCanvas(
     var prevHudKey by remember(engine) { mutableStateOf<Pair<TerminalLayoutMode, Float>?>(null) }
 
     val currentOffset by rememberUpdatedState(scrollOffsetLines)
-    var frame by remember(engine) { mutableStateOf<TerminalRenderSnapshot?>(null) }
-    LaunchedEffect(engine) {
+    val maskSecrets = secretRedactionMode != SecretRedactionMode.OFF
+    var frame by remember(engine, maskSecrets) { mutableStateOf<TerminalRenderSnapshot?>(null) }
+    LaunchedEffect(engine, maskSecrets) {
         combine(engine.frameVersion, snapshotFlow { currentOffset }) { _, _ -> Unit }.conflate().collect {
             val offset = withFrameNanos { currentOffset }
             val (nextFrame, images) = withContext(Dispatchers.Default) {
-                val captured = engine.captureViewport(offset)
+                val captured = engine.captureViewport(offset, maskSecrets)
                 val decoded = LinkedHashMap<Long, DecodedTerminalImage>()
                 val maxSide = minOf(1536, kotlin.math.sqrt(8_000_000.0 / captured.inlineImages.size.coerceAtLeast(1)).toInt())
                 for (img in captured.inlineImages) {
@@ -312,42 +310,7 @@ internal fun PowerShellTerminalCanvas(
     val matchesByRow = remember(searchMatches) {
         if (searchMatches.isEmpty()) emptyMap() else searchMatches.groupBy { it.absRow }
     }
-    val secretsByRow = remember(snapshot, secretRedactionMode) {
-        if (secretRedactionMode == SecretRedactionMode.OFF) {
-            emptyMap<Int, List<TerminalSecretSpan>>()
-        } else {
-            val map = HashMap<Int, List<TerminalSecretSpan>>()
-            fun scanRow(absRow: Int, row: TerminalRow) {
-                var h = row.cols.toLong() * 31L
-                val ch = row.chars
-                val limit = row.cols.coerceAtMost(ch.size)
-                var hasNonSpace = false
-                for (i in 0 until limit) {
-                    val cp = ch[i]
-                    if (cp > 32) hasNonSpace = true
-                    h = h * 31L + cp
-                }
-                if (!hasNonSpace) return
-                val cached = secretRowCache.get(h)
-                val spans = if (cached != null) {
-                    val prefix = "$absRow:"
-                    if (cached.isEmpty() || cached[0].key.startsWith(prefix)) {
-                        cached
-                    } else {
-                        cached.map { it.copy(key = "$absRow:${it.startCol}:${it.endCol}") }
-                    }
-                } else {
-                    TerminalSecretRedactor.findInRow(absRow, row).also { secretRowCache.put(h, it) }
-                }
-                if (spans.isNotEmpty()) map[absRow] = spans
-            }
-            snapshot.preTopRow?.let { scanRow(snapshot.firstAbsRow - 1, it) }
-            for (r in 0 until snapshot.rows) {
-                scanRow(snapshot.firstAbsRow + r, snapshot.visibleRows[r])
-            }
-            map
-        }
-    }
+    val secretsByRow = snapshot.secretSpans.orEmpty()
 
     val semanticByRow = remember(snapshot, semanticHighlightEnabled) {
         if (!semanticHighlightEnabled || snapshot.useAltScreen) {
@@ -1339,11 +1302,16 @@ internal fun PowerShellTerminalCanvas(
                     color = scheme.accentColor,
                     modifier = Modifier.clickable {
                         val norm = sel.normalized()
-                        val text = engine.extractText(norm[0], norm[1], norm[2], norm[3])
+                        val text = engine.extractText(norm[0], norm[1], norm[2], norm[3], maskSecrets)
                         selection = null
                         if (text.isNotEmpty()) onCopyText(text)
                     },
                 )
+                if (maskSecrets) Text("复制原文", fontSize = 12.sp, modifier = Modifier.clickable {
+                    val norm = sel.normalized()
+                    onCopyText(engine.extractText(norm[0], norm[1], norm[2], norm[3]))
+                    selection = null
+                })
                 Text(
                     "取消",
                     fontSize = 12.sp,

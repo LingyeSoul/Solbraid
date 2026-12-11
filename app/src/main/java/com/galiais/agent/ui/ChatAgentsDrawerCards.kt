@@ -164,7 +164,7 @@ internal fun RunningDelegationDrawerCard(
 internal fun NativeSubagentDrawerCard(
     entry: NativeSubagentEntry,
     canOpenClaudeInspector: Boolean,
-    onInspectClaude: (String?) -> Unit,
+    onInspectClaude: (com.galiais.agent.engine.SubagentInspectTarget?) -> Unit,
 ) {
     var expanded by remember(entry.id) { mutableStateOf(false) }
     val running = entry.status == ItemStatus.RUNNING
@@ -238,8 +238,8 @@ internal fun NativeSubagentDrawerCard(
                     }
                 }
             }
-            if (canOpenClaudeInspector && entry.source in setOf(NativeSubagentSource.CLAUDE, NativeSubagentSource.ANTIGRAVITY, NativeSubagentSource.CODEX)) {
-                SecondaryPillButton("查看子代理日志", onClick = { onInspectClaude(entry.agentHintId) })
+            if (canOpenClaudeInspector) {
+                SecondaryPillButton("查看子代理日志", onClick = { onInspectClaude(entry.inspectTarget) })
             }
         }
     }

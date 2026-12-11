@@ -20,6 +20,9 @@ data class TerminalInlineImage(
     val revision: Long = 1L,
     val name: String = "image",
 ) {
+    internal var lastUsed = 0L
+    internal val sourceBytes get() = data.size + 4L * (argbPixels?.size ?: 0)
+
     /** 检测是否为动态 GIF 或动态 WebP（供画布启用 Android 原生帧动画渲染）。 */
     fun isAnimatedEncoded(): Boolean {
         if (data.size >= 6 &&
@@ -45,8 +48,11 @@ data class TerminalInlineImage(
 class TerminalImageStore(
     private val maxImages: Int = 24,
     private val maxBytesPerImage: Int = 4 * 1024 * 1024,
+    private val maxSourceBytes: Long = 32L * 1024 * 1024,
 ) {
+    private var visibleRows = IntRange.EMPTY
     private var nextId = 1
+    private var accessClock = 0L
     private var frameRev = 1L
     private val images = ArrayDeque<TerminalInlineImage>(16)
 
@@ -84,12 +90,13 @@ class TerminalImageStore(
     }
 
     fun snapshotVisible(firstAbsRow: Int, rows: Int): List<TerminalInlineImage> {
+        visibleRows = firstAbsRow until firstAbsRow + rows
         if (images.isEmpty()) return emptyList()
         val lastAbs = firstAbsRow + rows - 1
         return images.filter { img ->
             val endRow = img.absRow + img.rowsSpan - 1
             endRow >= firstAbsRow && img.absRow <= lastAbs
-        }
+        }.onEach { it.lastUsed = ++accessClock }
     }
 
     fun count(): Int = images.size
@@ -199,7 +206,7 @@ class TerminalImageStore(
 
     /** 处理 DEC Sixel (`DCS ... q`) 图形与实时视频帧，原地更新相同锚点以支持 60fps 视频播放。 */
     fun handleSixel(dcsPayload: String, absRow: Int, col: Int, maxCols: Int, maxRows: Int): Int {
-        val frame = TerminalSixelDecoder.decode(dcsPayload) ?: return 0
+        val frame = TerminalSixelDecoder.decode(dcsPayload, maxSourceBytes) ?: return 0
         return placeRawPixels(frame.argb, frame.width, frame.height, "sixel", absRow, col, null, null, maxCols, maxRows)
     }
 
@@ -235,13 +242,7 @@ class TerminalImageStore(
             revision = ++frameRev,
             name = name,
         )
-        if (existingIdx >= 0) {
-            images[existingIdx] = item
-        } else {
-            images.addLast(item)
-            while (images.size > maxImages) images.removeFirst()
-        }
-        return rowsSpan
+        return retain(item, existingIdx)
     }
 
     private fun placeImage(
@@ -275,13 +276,23 @@ class TerminalImageStore(
             revision = ++frameRev,
             name = name,
         )
-        if (existingIdx >= 0) {
-            images[existingIdx] = item
-        } else {
-            images.addLast(item)
-            while (images.size > maxImages) images.removeFirst()
+        return retain(item, existingIdx)
+    }
+
+    private fun retain(item: TerminalInlineImage, existingIdx: Int): Int {
+        if (item.sourceBytes > maxSourceBytes || maxImages < 1) return 0
+        if (existingIdx >= 0) images.removeAt(existingIdx)
+        var bytes = images.sumOf { it.sourceBytes } + item.sourceBytes
+        while (images.size >= maxImages || bytes > maxSourceBytes) {
+            val victim = images.minWith(compareBy<TerminalInlineImage> {
+                !visibleRows.isEmpty() && it.absRow <= visibleRows.last && it.absRow + it.rowsSpan > visibleRows.first
+            }.thenBy { it.lastUsed })
+            images.remove(victim)
+            bytes -= victim.sourceBytes
         }
-        return rowsSpan
+        item.lastUsed = ++accessClock
+        images.addLast(item)
+        return item.rowsSpan
     }
 
     private fun convertRawRgbToArgb(raw: ByteArray, w: Int, h: Int, hasAlpha: Boolean): IntArray? {

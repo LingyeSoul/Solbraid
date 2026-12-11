@@ -1,6 +1,70 @@
 #!/system/bin/sh
 # 全离线 Root 环境极速装配脚本：直接关联内置原生二进制，零网络下载、零 apt-get。
 set -eu
+# Shared by Root and PRoot. The guest sees a relative link to one complete generation.
+prepare_npm_payload() (
+    action=$1 root=$2 archive=$3 prepared=${4:-}
+    [ ! -L "$root" ]
+    cd "$root"
+    for part in opt galiais-codex usr lib chatgpt resources lib node_modules; do
+        [ ! -L "$part" ]
+        mkdir -p "$part"
+        cd "$part"
+    done
+    {
+        flock -x 9 9<&9
+        if [ ! -e npm ] && [ ! -L npm ] && [ -d .npm-legacy ]; then
+            mv .npm-legacy npm
+        fi
+        digest=$(sha256sum < "$archive")
+        digest=${digest%% *}
+        npm_marker() {
+            manifest_digest=$(sha256sum < "$1/.npm-files.sha256") || return 1
+            printf '%s %s\n' "$digest" "${manifest_digest%% *}"
+        }
+        if [ -f npm/.npm-payload.sha256 ] && [ -s npm/.npm-files.sha256 ] &&
+            [ "$(cat npm/.npm-payload.sha256)" = "$(npm_marker npm)" ] &&
+            [ -s npm/bin/npm-cli.js ] &&
+            (cd npm && sha256sum -c .npm-files.sha256 >/dev/null 2>&1); then
+            exit 0
+        fi
+        [ "$action" != --check-npm ] || exit 3
+
+        generation=$(mktemp -d .npm-generation.XXXXXXXX)
+        trap 'if [ "$(readlink npm 2>/dev/null)" != "$generation/tree" ]; then rm -rf "$generation"; fi' EXIT
+        if [ -n "$prepared" ]; then
+            mv "$prepared" "$generation/tree"
+        else
+            tar -xzf "$archive" -C "$generation"
+            mv "$generation/lib/node_modules/npm" "$generation/tree"
+        fi
+        (
+            cd "$generation/tree"
+            test -s bin/npm-cli.js && test -s package.json || exit 1
+            find . \( -type f -o -type l \) -exec sha256sum {} + > ../files.sha256
+            test -s ../files.sha256
+            mv ../files.sha256 .npm-files.sha256
+            npm_marker . > .npm-payload.sha256
+        )
+        chmod 755 "$generation" "$generation/tree"
+        ln -s "$generation/tree" "$generation/npm"
+
+        # Migrate the legacy real directory once. Keep it recoverable through publication.
+        if [ -d npm ] && [ ! -L npm ]; then mv npm .npm-legacy; fi
+        if ! mv -f "$generation/npm" ./; then
+            if [ ! -e npm ] && [ -d .npm-legacy ]; then mv .npm-legacy npm; fi
+            exit 1
+        fi
+        for obsolete in .npm-generation.???????? .npm-legacy; do
+            [ "$obsolete" = "$generation" ] || rm -rf "$obsolete"
+        done
+    } 9<.
+)
+
+case "${1:-}" in
+    --prepare-npm|--check-npm) prepare_npm_payload "$@"; exit ;;
+esac
+
 script_dir=$(cd "$(dirname "$0")" && pwd)
 base=$(dirname "$script_dir")
 case "$base" in
@@ -33,9 +97,8 @@ resources="$root/opt/galiais-codex/usr/lib/chatgpt/resources"
 mkdir -p "$resources"
 ln -sf /opt/galiais-native/libbin_node.so "$resources/node"
 ln -sf /opt/galiais-native/libbin_rg.so "$resources/rg"
-if ! test -f "$resources/lib/node_modules/npm/bin/npm-cli.js"; then
-    tar -xzf "$nlib/libpayload_npm.so" -C "$resources"
-fi
+ln -sf /opt/galiais-native/libbin_antigravity.so "$resources/agy"
+prepare_npm_payload --prepare-npm "$root" "$nlib/libpayload_npm.so"
 cat > "$resources/npm" << 'EOF'
 #!/bin/sh
 exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/usr/lib/chatgpt/resources/lib/node_modules/npm/bin/npm-cli.js "$@"

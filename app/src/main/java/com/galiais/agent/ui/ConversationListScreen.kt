@@ -28,24 +28,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.BottomSheetDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -59,8 +54,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -79,6 +81,7 @@ import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.R
 import com.galiais.agent.engine.AgentCatalog
+import com.galiais.agent.ui.ds.solLazyListEdgeFade
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationParentKind
 import com.galiais.agent.engine.ConversationSummary
@@ -124,6 +127,10 @@ fun ConversationListScreen(
     var superAgentBoardCwd by remember { mutableStateOf<String?>(null) }
     var openingPluginSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
     var openingPluginPanel by remember { mutableStateOf<Pair<String, com.galiais.agent.engine.ChatArtifact>?>(null) }
+    var renamingTarget by remember { mutableStateOf<ConversationSummary?>(null) }
+    var taggingTarget by remember { mutableStateOf<ConversationSummary?>(null) }
+    var deletingTarget by remember { mutableStateOf<ConversationSummary?>(null) }
+    var copyingTarget by remember { mutableStateOf<ConversationSummary?>(null) }
     val homeBannerSlots = remember(hostPlugins) { app.extensions.activePluginUiSlots("home.banner") }
     val homeFooterSlots = remember(hostPlugins) { app.extensions.activePluginUiSlots("home.footer") }
     var homeBannerRefreshSeq by remember { mutableStateOf(0) }
@@ -407,8 +414,47 @@ fun ConversationListScreen(
             }
             WorkspaceScopeSelectorBar(settings = settings, appSettings = app.settings)
             if (shouldShowConversationFilterBar(filterChips.first().count, filterChips, selectedFilter)) {
+                val chipRowState = rememberLazyListState()
                 LazyRow(
-                    modifier = Modifier.fillMaxWidth().selectableGroup(),
+                    state = chipRowState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectableGroup()
+                        .graphicsLayer {
+                            val needFade = chipRowState.canScrollBackward || chipRowState.canScrollForward
+                            compositingStrategy = if (needFade) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+                        }
+                        .drawWithContent {
+                            drawContent()
+                            val fadePx = 18.dp.toPx().coerceAtMost(size.width * 0.14f)
+                            if (chipRowState.canScrollBackward && fadePx > 1f) {
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        0f to Color.Black.copy(alpha = 0.15f),
+                                        1f to Color.Black,
+                                        startX = 0f,
+                                        endX = fadePx,
+                                    ),
+                                    topLeft = Offset.Zero,
+                                    size = Size(fadePx, size.height),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                            if (chipRowState.canScrollForward && fadePx > 1f) {
+                                val startX = (size.width - fadePx).coerceAtLeast(0f)
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        0f to Color.Black,
+                                        1f to Color.Black.copy(alpha = 0.15f),
+                                        startX = startX,
+                                        endX = size.width,
+                                    ),
+                                    topLeft = Offset(startX, 0f),
+                                    size = Size(fadePx, size.height),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        },
                     contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = if (searching) 2.dp else D.space(4.dp), bottom = D.space(6.dp)),
                     horizontalArrangement = Arrangement.spacedBy(D.space(6.dp)),
                 ) {
@@ -436,8 +482,10 @@ fun ConversationListScreen(
             val runtimeCardState = remember(runtime, settings.effectiveRuntimeMode) {
                 if (runtime.idle && runtime.mode != settings.effectiveRuntimeMode) runtime.copy(mode = settings.effectiveRuntimeMode) else runtime
             }
+            val listState = rememberLazyListState()
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
+                state = listState,
+                modifier = Modifier.fillMaxSize().solLazyListEdgeFade(listState),
                 contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 96.dp + floatingNavBottom),
                 verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
             ) {
@@ -534,6 +582,11 @@ fun ConversationListScreen(
                             app = app,
                             summary = hitSummary,
                             hasPendingRequest = hitSummary.key in pendingKeys,
+                            linuxEnvs = settings.linuxEnvs,
+                            onRename = { renamingTarget = hitSummary },
+                            onTag = { taggingTarget = hitSummary },
+                            onDelete = { deletingTarget = hitSummary },
+                            onCopyCrossEnv = { copyingTarget = hitSummary },
                             open = { targetKey ->
                                 if (rawHit != null && rawHit.engine == "antigravity" && !rawHit.localMatched) {
                                     scope.launch {
@@ -707,21 +760,22 @@ fun ConversationListScreen(
                             ) { idx ->
                                 val summary = sessions[idx]
                                 val layoutMode = D.listLayout
-                                val guideColor = G.borderStrong.copy(alpha = 0.7f)
+                                val guideColor = G.borderStrong.copy(alpha = 0.52f)
                                 val rowPadMod = if (layoutMode == "tree_guide") {
                                     Modifier
                                         .fillMaxWidth()
-                                        .padding(start = 10.dp)
+                                        .padding(start = 14.dp)
                                         .drawBehind {
-                                            val x = 3.dp.toPx()
+                                            val x = 2.dp.toPx()
                                             drawLine(
                                                 color = guideColor,
-                                                start = Offset(x, 0f),
-                                                end = Offset(x, size.height),
-                                                strokeWidth = 1.5.dp.toPx(),
+                                                start = Offset(x, 2.dp.toPx()),
+                                                end = Offset(x, size.height - 2.dp.toPx()),
+                                                strokeWidth = 1.25.dp.toPx(),
+                                                cap = StrokeCap.Round,
                                             )
                                         }
-                                        .padding(start = 12.dp)
+                                        .padding(start = 11.dp)
                                 } else {
                                     Modifier.fillMaxWidth().padding(start = if (layoutMode == "grouped") 4.dp else 10.dp)
                                 }
@@ -737,7 +791,12 @@ fun ConversationListScreen(
                                         app = app,
                                         summary = summary,
                                         hasPendingRequest = summary.key in pendingKeys,
+                                        linuxEnvs = settings.linuxEnvs,
                                         open = open,
+                                        onRename = { renamingTarget = summary },
+                                        onTag = { taggingTarget = summary },
+                                        onDelete = { deletingTarget = summary },
+                                        onCopyCrossEnv = { copyingTarget = summary },
                                         showCwd = false,
                                         searchQuery = query,
                                         groupPosition = groupPos,
@@ -844,6 +903,66 @@ fun ConversationListScreen(
             cwd = settings.defaultCwd,
             pluginId = pid,
             onDismiss = { openingPluginPanel = null },
+        )
+    }
+    copyingTarget?.let { target ->
+        SessionCopyDialog(
+            app = app,
+            source = target,
+            onDismiss = { copyingTarget = null },
+            onCopied = { copiedKey ->
+                copyingTarget = null
+                open(copiedKey)
+            },
+        )
+    }
+    renamingTarget?.let { target ->
+        TextInputDialog("重命名会话", target.title, onDismiss = { renamingTarget = null }) {
+            app.conversations.rename(target.key, it)
+            renamingTarget = null
+        }
+    }
+    taggingTarget?.let { target ->
+        var tagDraft by remember(target.key, target.tag) { mutableStateOf(target.tag.orEmpty()) }
+        GaliaisAlertDialog(
+            title = "设置 Claude 会话标签",
+            onDismissRequest = { taggingTarget = null },
+            confirmText = "保存",
+            onConfirm = {
+                val clean = tagDraft.trim().takeIf { it.isNotEmpty() }
+                taggingTarget = null
+                scope.launch {
+                    runCatching { app.conversations.claude.tag(target.key, clean) }
+                        .onSuccess {
+                            app.conversations.refresh()
+                            app.conversations.notify(if (clean != null) "已设置标签 #$clean" else "已清除会话标签")
+                        }
+                        .onFailure { app.conversations.notify("设置标签失败：${it.message}") }
+                }
+            },
+        ) {
+            GaliaisTextField(
+                value = tagDraft,
+                onValueChange = { tagDraft = it.take(40) },
+                placeholder = { Text("留空则清除标签，如 bugfix / release", color = G.inkSubtle) },
+                singleLine = true,
+                shape = D.fieldShape,
+                colors = galiaisTextFieldColors(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+    deletingTarget?.let { target ->
+        GaliaisConfirmDialog(
+            title = "删除会话？",
+            message = "将删除「${target.title}」的 ${target.key.engine.label} 会话记录，不会删除工作区文件。此操作不能撤销。",
+            confirmText = "删除",
+            danger = true,
+            onConfirm = {
+                deletingTarget = null
+                app.conversations.delete(target.key)
+            },
+            onDismiss = { deletingTarget = null },
         )
     }
 }
@@ -1081,11 +1200,11 @@ internal fun ConversationOverflowMenu(
     content: @Composable () -> Unit,
 ) {
     Box {
-        IconButton(onClick = { onExpandedChange(true) }, modifier = Modifier.size(48.dp)) {
-            Icon(GaliaisIcons.MoreHoriz, contentDescription = label, tint = G.inkMuted, modifier = Modifier.size(18.dp))
+        IconButton(onClick = { onExpandedChange(true) }, modifier = Modifier.size(36.dp)) {
+            Icon(GaliaisIcons.MoreHoriz, contentDescription = label, tint = G.inkMuted, modifier = Modifier.size(17.dp))
         }
         GaliaisDropdownMenu(expanded = expanded, onDismissRequest = { onExpandedChange(false) }) {
-            Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(Modifier.padding(horizontal = 5.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 content()
             }
         }
@@ -1100,18 +1219,18 @@ private fun ConversationRow(
     app: GaliaisApplication,
     summary: ConversationSummary,
     hasPendingRequest: Boolean,
+    linuxEnvs: List<com.galiais.agent.engine.LinuxEnvConfig>,
     open: (ConversationKey) -> Unit,
+    onRename: () -> Unit,
+    onTag: () -> Unit,
+    onDelete: () -> Unit,
+    onCopyCrossEnv: () -> Unit,
     modifier: Modifier = Modifier,
     showCwd: Boolean = true,
     searchQuery: String,
     groupPosition: CardGroupPos = CardGroupPos.SINGLE,
 ) {
     var menu by remember { mutableStateOf(false) }
-    var renaming by remember { mutableStateOf(false) }
-    var tagging by remember { mutableStateOf(false) }
-    var deleting by remember { mutableStateOf(false) }
-    var copyingCrossEnv by remember { mutableStateOf(false) }
-    val rowSettings by app.settings.state.collectAsState()
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
 
@@ -1139,7 +1258,7 @@ private fun ConversationRow(
                         }
                     }
                 }
-                .padding(start = D.space(14.dp), end = D.space(4.dp)),
+                .padding(start = D.space(13.dp), end = D.space(4.dp)),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             AgentAppIcon(
@@ -1148,8 +1267,8 @@ private fun ConversationRow(
                 modifier = Modifier.clearAndSetSemantics { contentDescription = summary.key.engine.label },
             )
             Column(
-                modifier = Modifier.weight(1f).padding(start = D.space(8.dp), top = D.space(6.dp), bottom = D.space(6.dp)),
-                verticalArrangement = Arrangement.spacedBy(D.space(2.dp)),
+                modifier = Modifier.weight(1f).padding(start = D.space(9.dp), top = D.space(8.dp), bottom = D.space(8.dp)),
+                verticalArrangement = Arrangement.spacedBy(D.space(3.dp)),
             ) {
                 Text(
                     summary.title,
@@ -1186,9 +1305,9 @@ private fun ConversationRow(
                 }
                 val isClonedAgent = remember(summary.key.engine.id) { AgentCatalog.isClonedProfile(summary.key.engine.id) }
                 val convLinuxEnvId = remember(summary.key.route) { app.settings.conversationLinuxEnvId(summary.key.route) }
-                val nonDefaultEnvName = remember(convLinuxEnvId, rowSettings.linuxEnvs) {
+                val nonDefaultEnvName = remember(convLinuxEnvId, linuxEnvs) {
                     if (convLinuxEnvId == com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID) null
-                    else rowSettings.linuxEnvs.firstOrNull { it.id == convLinuxEnvId }?.name ?: convLinuxEnvId
+                    else linuxEnvs.firstOrNull { it.id == convLinuxEnvId }?.name ?: convLinuxEnvId
                 }
                 if (summary.parent != null || !summary.tag.isNullOrBlank() || !summary.gitBranch.isNullOrBlank() || hasPendingRequest || isClonedAgent || nonDefaultEnvName != null) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(D.space(6.dp)), verticalArrangement = Arrangement.spacedBy(D.space(2.dp))) {
@@ -1220,13 +1339,19 @@ private fun ConversationRow(
                 PulsingDot(G.warning, size = 7.dp)
                 Spacer(Modifier.width(D.space(4.dp)))
             }
-            Text(relativeTime(summary.updatedAt), style = MaterialTheme.typography.labelSmall, color = G.inkSubtle, maxLines = 1)
+            Text(
+                relativeTime(summary.updatedAt),
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = G.inkSubtle,
+                maxLines = 1,
+                softWrap = false,
+            )
             ConversationOverflowMenu("「${summary.title}」的会话操作", menu, { menu = it }) {
-                GaliaisMenuRow(title = "重命名", icon = GaliaisIcons.Edit, onClick = { menu = false; renaming = true })
+                GaliaisMenuRow(title = "重命名", icon = GaliaisIcons.Edit, onClick = { menu = false; onRename() })
                 GaliaisMenuRow(
                     title = "复制会话到其他环境",
                     icon = GaliaisIcons.Copy,
-                    onClick = { menu = false; copyingCrossEnv = true },
+                    onClick = { menu = false; onCopyCrossEnv() },
                 )
                 GaliaisMenuRow(
                     title = "复制会话链接",
@@ -1243,7 +1368,7 @@ private fun ConversationRow(
                     GaliaisMenuRow(
                         title = if (summary.tag.isNullOrBlank()) "设置标签" else "编辑标签 (#${summary.tag})",
                         icon = GaliaisIcons.Sparkles,
-                        onClick = { menu = false; tagging = true },
+                        onClick = { menu = false; onTag() },
                     )
                 }
                 if (AgentCatalog.capabilitiesOf(summary.key.engine).fork) {
@@ -1273,68 +1398,10 @@ private fun ConversationRow(
                         onClick = { menu = false; app.conversations.archive(summary.key) },
                     )
                 }
-                Hairline(Modifier.padding(vertical = 2.dp))
-                GaliaisMenuRow(title = "删除", icon = GaliaisIcons.Trash, danger = true, onClick = { menu = false; deleting = true })
+                MenuDivider()
+                GaliaisMenuRow(title = "删除", icon = GaliaisIcons.Trash, danger = true, onClick = { menu = false; onDelete() })
             }
         }
-    }
-
-    if (copyingCrossEnv) {
-        SessionCopyDialog(
-            app = app,
-            source = summary,
-            onDismiss = { copyingCrossEnv = false },
-            onCopied = { copiedKey ->
-                copyingCrossEnv = false
-                open(copiedKey)
-            },
-        )
-    }
-    if (renaming) {
-        TextInputDialog("重命名会话", summary.title, onDismiss = { renaming = false }) {
-            app.conversations.rename(summary.key, it)
-            renaming = false
-        }
-    }
-    if (tagging) {
-        var tagDraft by remember(summary.tag) { mutableStateOf(summary.tag.orEmpty()) }
-        GaliaisAlertDialog(
-            title = "设置 Claude 会话标签",
-            onDismissRequest = { tagging = false },
-            confirmText = "保存",
-            onConfirm = {
-                val clean = tagDraft.trim().takeIf { it.isNotEmpty() }
-                tagging = false
-                scope.launch {
-                    runCatching { app.conversations.claude.tag(summary.key, clean) }
-                        .onSuccess {
-                            app.conversations.refresh()
-                            app.conversations.notify(if (clean != null) "已设置标签 #$clean" else "已清除会话标签")
-                        }
-                        .onFailure { app.conversations.notify("设置标签失败：${it.message}") }
-                }
-            },
-        ) {
-            GaliaisTextField(
-                value = tagDraft,
-                onValueChange = { tagDraft = it.take(40) },
-                placeholder = { Text("留空则清除标签，如 bugfix / release", color = G.inkSubtle) },
-                singleLine = true,
-                shape = D.fieldShape,
-                colors = galiaisTextFieldColors(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
-    if (deleting) {
-        GaliaisConfirmDialog(
-            title = "删除会话？",
-            message = "将删除「${summary.title}」的 ${summary.key.engine.label} 会话记录，不会删除工作区文件。此操作不能撤销。",
-            confirmText = "删除",
-            danger = true,
-            onConfirm = { app.conversations.delete(summary.key); deleting = false },
-            onDismiss = { deleting = false },
-        )
     }
 }
 
@@ -1519,7 +1586,7 @@ private fun NewConversationSheet(
                             Icon(GaliaisIcons.ChevronDown, contentDescription = "选择服务商", tint = G.inkMuted, modifier = Modifier.size(18.dp))
                         }
                     }
-                    GaliaisDropdownMenu(expanded = providerMenu, onDismissRequest = { providerMenu = false }) {
+                    GaliaisDropdownMenu(expanded = providerMenu, onDismissRequest = { providerMenu = false }, matchAnchorWidth = true) {
                         Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             GaliaisMenuRow(
                                 title = officialLabel,
@@ -1625,7 +1692,7 @@ private fun NewConversationSheet(
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                 ) {
                     GaliaisCheckbox(trust)
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(10.dp))
                     Text("我信任此项目，允许 Claude Code 加载其中的配置与钩子", style = MaterialTheme.typography.bodySmall, color = G.ink)
                 }
             }

@@ -1,16 +1,28 @@
-<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="560"
-    android:viewportHeight="560">
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <!-- Official Pi brand background (#141414) + 4x4 geometric Pi glyph (favicon.svg / icon-512.png) -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M420,280 H280 V140 H0 V0 H420 Z" />
+        android:fillColor="#141414"
+        android:pathData="M0,0h64v64h-64z" />
+    <!-- Coral top bar (0,0 3x1) and upper-right block (2,1 1x1) -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M560,560 H420 V280 H560 Z" />
+        android:fillColor="#E48A7A"
+        android:pathData="M16,16h24v8h-24z" />
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M140,560 H0 V140 H140 V280 H280 V420 H140 Z" />
+        android:fillColor="#E48A7A"
+        android:pathData="M32,24h8v8h-8z" />
+    <!-- Steel blue left stem (0,1 1x3) and inner arm (1,2 1x1) -->
+    <path
+        android:fillColor="#4F8EB3"
+        android:pathData="M16,24h8v24h-8z" />
+    <path
+        android:fillColor="#4F8EB3"
+        android:pathData="M24,32h8v8h-8z" />
+    <!-- Warm gold right pillar (3,2 1x2) -->
+    <path
+        android:fillColor="#EAB65D"
+        android:pathData="M40,32h8v16h-8z" />
 </vector>

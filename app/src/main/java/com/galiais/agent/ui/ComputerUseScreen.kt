@@ -11,6 +11,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import com.galiais.agent.ui.ds.solVerticalScrollFade
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -245,44 +246,56 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
         )
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
-        ) {
-            if (emergencyStop) {
-                CrispCard(background = G.dangerTint, borderColor = G.danger.copy(alpha = 0.55f)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("所有电脑操控已暂停", style = MaterialTheme.typography.titleSmall, color = G.danger, fontWeight = FontWeight.SemiBold)
-                        Text("已拦截全部电脑操控请求，可随时解除。", style = MaterialTheme.typography.bodySmall, color = G.ink)
-                        PrimaryPillButton("解除急停并恢复", onClick = {
-                            scope.launch { runCatching { app.computerUse.setEmergencyStop(false) } }
-                        })
+        if (emergencyStop || !runtime.ready) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(D.space(8.dp)),
+            ) {
+                if (emergencyStop) {
+                    CrispCard(background = G.dangerTint, borderColor = G.danger.copy(alpha = 0.55f)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("所有电脑操控已暂停", style = MaterialTheme.typography.titleSmall, color = G.danger, fontWeight = FontWeight.SemiBold)
+                            Text("已拦截全部电脑操控请求，可随时解除。", style = MaterialTheme.typography.bodySmall, color = G.ink)
+                            PrimaryPillButton("解除急停并恢复", onClick = {
+                                scope.launch { runCatching { app.computerUse.setEmergencyStop(false) } }
+                            })
+                        }
                     }
                 }
-            }
 
-            if (!runtime.ready) {
-                CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            "运行环境未启动，启动后可操控远程电脑。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = G.inkMuted,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (!runtime.busy && runtime.bound) {
-                            TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
+                if (!runtime.ready) {
+                    CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                "运行环境未启动，启动后可操控远程电脑。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = G.inkMuted,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (!runtime.busy && runtime.bound) {
+                                TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
+                            }
                         }
                     }
                 }
             }
+        }
 
-        KeepAliveTabHost(activeTab = section, modifier = Modifier.fillMaxWidth()) { activeSection ->
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
+        KeepAliveTabHost(
+            activeTab = section,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) { activeSection ->
+            val tabScrollState = rememberScrollState()
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .solVerticalScrollFade(tabScrollState)
+                    .verticalScroll(tabScrollState)
+                    .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
+            ) {
         when (activeSection) {
             "hosts" -> {
                 if (usbDetectedHosts.isNotEmpty()) {
@@ -866,8 +879,6 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             }
         }
             }
-        }
-        Spacer(Modifier.height(24.dp))
         }
     }
 

@@ -63,7 +63,7 @@ internal fun DebugNetworkPanel(
         item(key = "net-form") {
             CrispCard {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("网络与协议实验室（发起视角：${target.title}）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
+                    Text("网络与协议实验室（所选目标：${target.title}）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("http" to "HTTP 探针", "dns" to "DNS 解析", "tcp" to "TCP 拨测", "tls" to "TLS 证书").forEach { (id, label) ->
                             DebugSubTabChip(text = label, active = tool == id, onClick = { tool = id })
@@ -87,7 +87,7 @@ internal fun DebugNetworkPanel(
                                     busy = true
                                     val res = runCatching { app.debugToolbox.runNetworkTool(tool, input, target) }
                                         .getOrElse { err ->
-                                            DebugNetworkResult(tool.uppercase(Locale.US), input, target.title, false, 0L, summary = "异常：${err.message}")
+                                            DebugNetworkResult(tool.uppercase(Locale.US), input, "未执行", false, 0L, summary = "异常：${err.message}")
                                         }
                                     cache.networkResults = listOf(res) + cache.networkResults.take(11)
                                     busy = false
@@ -126,6 +126,7 @@ internal fun DebugNetworkPanel(
                             Text("${r.tool} · ${r.summary}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = G.ink, modifier = Modifier.weight(1f))
                         }
                         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TagPill(r.originLabel)
                             r.dnsMs?.let { TagPill("DNS ${it}ms") }
                             r.tcpMs?.let { TagPill("TCP ${it}ms") }
                             r.tlsMs?.let { TagPill("TLS ${it}ms") }

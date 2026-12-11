@@ -33,6 +33,8 @@ import com.galiais.agent.engine.SettingsState
 import com.galiais.agent.engine.TicketStage
 import com.galiais.agent.engine.WorkTicket
 import com.galiais.agent.engine.WorkspaceGitProbe
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolSingleLineText
 import com.galiais.agent.engine.reviewStatusLabel
 import com.galiais.agent.engine.roleDisplayName
 
@@ -232,12 +234,20 @@ internal fun SuperAgentPlanTabContent(
             borderColor = if (cwdMismatch || missingDepTitles.isNotEmpty()) G.warning.copy(alpha = 0.55f) else G.accent.copy(alpha = 0.35f),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("规划方案 · ${editableTasks.count { it.enabled }}/${editableTasks.size} 项已选", style = MaterialTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    plan.plannerConversation?.let { conv ->
-                        CompactActionButton(text = "规划会话", onClick = { onOpenConversation(conv) })
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SolSingleLineText(
+                        text = "规划方案 · ${editableTasks.count { it.enabled }}/${editableTasks.size} 项已选",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = G.ink,
+                        fontWeight = FontWeight.SemiBold,
+                        tabularNumbers = true,
+                    )
+                    SolActionStrip(spacing = 6.dp) {
+                        plan.plannerConversation?.let { conv ->
+                            CompactActionButton(text = "规划会话", onClick = { onOpenConversation(conv) })
+                        }
+                        CompactActionButton(text = "清空", ghost = true, onClick = onClearPlan)
                     }
-                    CompactActionButton(text = "清空", ghost = true, onClick = onClearPlan)
                 }
                 if (plan.summary.isNotBlank()) {
                     Text(plan.summary, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)

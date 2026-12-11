@@ -233,7 +233,14 @@ internal object DynamicIslandNotificationAdapter {
             .setAutoCancel(!state.isOngoing)
             .setOnlyAlertOnce(!alertNow)
             .setCategory(if (state.isUrgent) Notification.CATEGORY_STATUS else Notification.CATEGORY_PROGRESS)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                Notification.Builder(context, channelId)
+                    .setSmallIcon(R.drawable.ic_notif_runtime)
+                    .setContentTitle("Solbraid")
+                    .setContentText(DynamicIslandStateProjector.publicStatus(state.phase))
+                    .build(),
+            )
 
         // 严格保持 2 行清爽结构：不设 setSubText（避免 ColorOS 16 堆出第 3 行），不设 Chronometer（避免覆盖正文）
         builder.setShowWhen(true)
@@ -335,6 +342,11 @@ internal object DynamicIslandNotificationAdapter {
         return builder.build()
     }
 
+    private fun approvalAction(label: String, intent: PendingIntent): Notification.Action =
+        Notification.Action.Builder(null, label, intent).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setAuthenticationRequired(true)
+        }.build()
+
     private fun attachActions(
         context: Context,
         builder: Notification.Builder,
@@ -351,31 +363,38 @@ internal object DynamicIslandNotificationAdapter {
                         Intent(context, VmRuntimeActionReceiver::class.java).setAction(ACTION_DISMISS_ISLAND),
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                     )
-                    builder.addAction(Notification.Action.Builder(null, "允许本次", dismissPi).build())
-                    builder.addAction(Notification.Action.Builder(null, "拒绝", dismissPi).build())
+                    builder.addAction(approvalAction("允许本次", dismissPi))
+                    builder.addAction(approvalAction("拒绝", dismissPi))
                 } else if (action != null) {
+                    val conversation = state.conversationKey
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || conversation == null) {
+                        builder.addAction(Notification.Action.Builder(null, "打开会话审批", openPi).build())
+                        return
+                    }
+                    fun decisionIntent(decision: String): Intent =
+                        Intent(context, VmRuntimeActionReceiver::class.java)
+                            .setAction(decision)
+                            .setData(android.net.Uri.Builder().scheme("solbraid-approval")
+                                .appendPath(action.engineId).appendPath(conversation.id).appendPath(action.requestId).build())
+                            .putExtra(VmRuntimeService.EXTRA_ENGINE, action.engineId)
+                            .putExtra(VmRuntimeService.EXTRA_CONVERSATION_ID, conversation.id)
+                            .putExtra(VmRuntimeService.EXTRA_REQ_ID, action.requestId)
                     if (action.allowOnceSupported) {
                         val approvePi = PendingIntent.getBroadcast(
                             context,
                             421,
-                            Intent(context, VmRuntimeActionReceiver::class.java)
-                                .setAction(VmRuntimeService.APPROVE_REQ)
-                                .putExtra(VmRuntimeService.EXTRA_ENGINE, action.engineId)
-                                .putExtra(VmRuntimeService.EXTRA_REQ_ID, action.requestId),
+                            decisionIntent(VmRuntimeService.APPROVE_REQ),
                             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                         )
-                        builder.addAction(Notification.Action.Builder(null, "允许本次", approvePi).build())
+                        builder.addAction(approvalAction("允许本次", approvePi))
                     }
                     val denyPi = PendingIntent.getBroadcast(
                         context,
                         422,
-                        Intent(context, VmRuntimeActionReceiver::class.java)
-                            .setAction(VmRuntimeService.DENY_REQ)
-                            .putExtra(VmRuntimeService.EXTRA_ENGINE, action.engineId)
-                            .putExtra(VmRuntimeService.EXTRA_REQ_ID, action.requestId),
+                        decisionIntent(VmRuntimeService.DENY_REQ),
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                     )
-                    builder.addAction(Notification.Action.Builder(null, "拒绝", denyPi).build())
+                    builder.addAction(approvalAction("拒绝", denyPi))
                 }
             }
             IslandPhase.QUESTION -> {

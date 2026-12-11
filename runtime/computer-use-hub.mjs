@@ -75,8 +75,10 @@ function redactParamsForAudit(params) {
   if (!params || typeof params !== "object") return {};
   const out = {};
   for (const [k, v] of Object.entries(params)) {
-    if (/token|password|secret|key|base64|content/i.test(k)) {
-      out[k] = typeof v === "string" ? `[redacted:${v.length}B]` : "[redacted]";
+    if (/text|clipboard|token|password|secret|key|base64|content/i.test(k)) {
+      out[k] = typeof v === "string" ? {type: "string", chars: v.length, bytes: Buffer.byteLength(v)} : "[redacted]";
+    } else if (v && typeof v === "object") {
+      out[k] = Array.isArray(v) ? {type: "array", length: v.length} : {type: "object"};
     } else if (typeof v === "string" && v.length > 240) {
       out[k] = v.slice(0, 240) + "…";
     } else {
@@ -523,6 +525,12 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
   async function appendAudit(entry) {
     try {
       await fs.mkdir(rootDir, {recursive: true, mode: 0o700});
+      // Guardian rationales and remote errors may echo keyboard or clipboard contents.
+      if (entry.action === "keyboard" || entry.action === "clipboard") {
+        for (const key of ["summary", "reason", "error"]) {
+          if (typeof entry[key] === "string") entry[key] = {chars: entry[key].length};
+        }
+      }
       await fs.appendFile(auditFile, JSON.stringify({ts: Date.now(), ...entry}) + "\n", {mode: 0o600});
     } catch {}
   }
@@ -667,9 +675,9 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     return found;
   }
 
-  async function callPcRpcDirect(host, ep, method, params = {}, timeoutMs = 35_000, beforeSend = () => {}, overrideTlsFp = "") {
-    const requestId = randomUUID();
-    const bodyStr = JSON.stringify({id: requestId, method, params, responseAuth: 1});
+  async function callPcRpcDirect(host, ep, method, params = {}, timeoutMs = 35_000, beforeSend = () => {}, overrideTlsFp = "", operation = {}) {
+    const requestId = operation.opId || randomUUID();
+    const bodyStr = JSON.stringify({id: requestId, method, params, ...operation, responseAuth: 1});
     const authHeaders = signPcRequest(host.token, bodyStr);
     if (ep.via === "relay" && host.relaySecret) {
       const rts = String(Date.now());
@@ -706,10 +714,10 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     catch { throw Object.assign(new Error("电脑代理响应格式无效"), {rpcPolicyError: true}); }
     if (res.json?.id !== requestId) throw Object.assign(new Error("电脑代理响应与请求不匹配"), {rpcPolicyError: true});
     if (res.status === 401 || res.status === 403) {
-      throw Object.assign(new Error(`电脑代理鉴权被拒绝 (HTTP ${res.status})：${res.json?.error || "请检查配对令牌或电脑端权限档位"}`), {rpcPolicyError: true});
+      throw Object.assign(new Error(`电脑代理鉴权被拒绝 (HTTP ${res.status})：${res.json?.error || "请检查配对令牌或电脑端权限档位"}`), {rpcPolicyError: true, cachedOperationError: res.json?.cachedOperationError === true});
     }
     if (res.status < 200 || res.status >= 300 || !res.json) {
-      throw Object.assign(new Error(`电脑代理返回异常 (HTTP ${res.status})：${res.json?.error || res.raw.slice(0, 300)}`), {rpcPolicyError: true});
+      throw Object.assign(new Error(`电脑代理返回异常 (HTTP ${res.status})：${res.json?.error || res.raw.slice(0, 300)}`), {rpcPolicyError: true, cachedOperationError: res.json?.cachedOperationError === true});
     }
     if (res.json.ok !== true) {
       throw Object.assign(new Error(res.json.error || "电脑端执行失败"), {rpcPolicyError: true});
@@ -720,7 +728,14 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
   async function callPcRpc(host, method, params = {}, timeoutMs = 35_000, beforeSend = () => {}) {
     // 若非 USB 配置的已配对电脑当前已通过 USB 插线建立可信直连隧道，则优先走零延迟 USB 通道并在拔线后自动回退。
     const usbLink = host.transport !== "usb" ? usbFastPath.get(host.id) : null;
+    let operation = {};
+    let recoverResult = false;
     if (usbLink) {
+      let sent = false;
+      const readOnly = ["agent/ping", "agent/capabilities"].includes(method) ||
+        classifyPcActionPolicy(method.replace(/^pc\//, ""), params).tier === "observe" ||
+        (method === "pc/files" && ["read_base64", "read_chunk"].includes(params.action));
+      if (!readOnly) operation = {opId: randomUUID(), instanceId: usbLink.opIdInstance};
       const scheme = usbLink.tls ? "https" : "http";
       const usbEp = {
         rpcUrl: `${scheme}://127.0.0.1:${usbLink.port}/rpc`,
@@ -728,14 +743,26 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         via: "usb(auto)",
       };
       try {
-        return await callPcRpcDirect(host, usbEp, method, params, timeoutMs, beforeSend, usbLink.tls ? (host.tlsFingerprint || usbLink.tlsFingerprint) : "");
+        return await callPcRpcDirect(host, usbEp, method, params, timeoutMs, () => { beforeSend(); sent = true; }, usbLink.tls ? (host.tlsFingerprint || usbLink.tlsFingerprint) : "", operation);
       } catch (err) {
         if (err?.rpcPolicyError) throw err;
         usbFastPath.delete(host.id);
+        if (!sent) delete operation.instanceId;
+        recoverResult = sent && !readOnly;
+        if (recoverResult && !usbLink.opIdInstance) throw new Error("执行结果未知（连接中断）", {cause: err});
+      }
+    }
+    if (recoverResult) {
+      try {
+        const ep = await resolveEndpoint(host);
+        return await callPcRpcDirect(host, ep, "agent/operationResult", {}, timeoutMs, beforeSend, "", operation);
+      } catch (cause) {
+        if (cause.cachedOperationError) throw cause;
+        throw new Error("执行结果未知（连接中断）", {cause});
       }
     }
     const ep = await resolveEndpoint(host);
-    return await callPcRpcDirect(host, ep, method, params, timeoutMs, beforeSend);
+    return await callPcRpcDirect(host, ep, method, params, timeoutMs, beforeSend, "", operation);
   }
 
   async function resolveSafeTransferPath(rawLocalPath, {allowMissing}) {
@@ -915,16 +942,19 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
 
     if (act === "discover_usb") {
       const timeoutMs = Math.max(400, Math.min(5000, Number(params.timeoutMs) || 1200));
-      const portSet = new Set([29840]);
+      const portSet = new Set();
       if (Array.isArray(params.ports)) {
         for (const p of params.ports) {
           const n = Number(p);
           if (Number.isInteger(n) && n >= 1 && n <= 65535) portSet.add(n);
         }
       }
-      for (const h of st.hosts) {
-        const n = Number(h.port);
-        if (Number.isInteger(n) && n >= 1 && n <= 65535) portSet.add(n);
+      if (!portSet.size) {
+        portSet.add(29840);
+        for (const h of st.hosts) {
+          const n = Number(h.port);
+          if (Number.isInteger(n) && n >= 1 && n <= 65535) portSet.add(n);
+        }
       }
       const probes = await Promise.all([...portSet].map(p => probeUsbLocalPort(p, timeoutMs)));
       const found = probes.filter(Boolean);
@@ -944,7 +974,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
             via: "usb(auto)",
           };
           try {
-            await callPcRpcDirect(
+            const ping = await callPcRpcDirect(
               matched,
               usbEp,
               "agent/ping",
@@ -960,6 +990,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
               port: item.port,
               tls: item.tls,
               tlsFingerprint: item.tlsFingerprint || matched.tlsFingerprint || "",
+              opIdInstance: ping.data?.opIdInstance,
               verifiedAt: Date.now(),
             });
           } catch {}
@@ -973,7 +1004,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         });
       }
       for (const hid of [...usbFastPath.keys()]) {
-        if (!activeMatchedIds.has(hid)) usbFastPath.delete(hid);
+        if (portSet.has(usbFastPath.get(hid).port) && !activeMatchedIds.has(hid)) usbFastPath.delete(hid);
       }
       if (results.length > 0) {
         onNotify("computerUse/usbDetected", {hosts: results, matchedHostIds: [...activeMatchedIds]});
@@ -1186,7 +1217,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       if (stat.size > MAX_STREAM_TRANSFER_BYTES) throw new Error("单次流式推送文件上限 256MB");
       let via = "";
       let remotePath = effectiveParams.path || "";
-      let usedChunked = false;
+      const transferId = randomUUID();
       const fh = await fs.open(localPath, "r");
       try {
         const buf = Buffer.allocUnsafe(Math.min(FILE_CHUNK_BYTES, Math.max(1, stat.size)));
@@ -1196,39 +1227,28 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
           assertControlActive();
           const toRead = stat.size === 0 ? 0 : Math.min(buf.length, stat.size - offset);
           const {bytesRead} = toRead > 0 ? await fh.read(buf, 0, toRead, offset) : {bytesRead: 0};
+          if (toRead && !bytesRead) throw new Error("上传期间本地文件长度发生变化");
           const sliceB64 = bytesRead > 0 ? buf.subarray(0, bytesRead).toString("base64") : "";
-          try {
-            const res = await callPcRpc(host, "pc/files", {
-              ...effectiveParams,
-              action: "write_chunk",
-              offset,
-              truncate: chunkIndex === 0,
-              eof: offset + bytesRead >= stat.size,
-              base64: sliceB64,
-            }, 60_000, assertControlActive);
-            usedChunked = true;
-            via = res.via;
-            remotePath = res.data.path || remotePath;
-          } catch (chunkErr) {
-            const msg = String(chunkErr?.message || "");
-            if (usedChunked || chunkIndex > 0 || !/未知|unsupported|unknown/i.test(msg)) throw chunkErr;
-            // 兼容旧版电脑代理回退（<=15MB）
-            if (stat.size > 15 * 1024 * 1024) throw new Error("目标电脑代理为旧版本，单次推送上限 15MB（请更新电脑代理支持 256MB 流式分片）");
-            const fullB64 = (await fs.readFile(localPath)).toString("base64");
-            const fallback = await callPcRpc(host, "pc/files", {...effectiveParams, action: "write_base64", base64: fullB64}, 60_000, assertControlActive);
-            via = fallback.via;
-            remotePath = fallback.data.path || remotePath;
-            break;
-          }
+          const res = await callPcRpc(host, "pc/files", {
+            ...effectiveParams,
+            action: "write_chunk_atomic", transferId, totalSize: stat.size,
+            offset, truncate: chunkIndex === 0, eof: offset + bytesRead >= stat.size, base64: sliceB64,
+          }, 60_000, assertControlActive);
+          if (res.data.bytes !== bytesRead || res.data.offset !== offset) throw new Error("电脑端分片确认长度不匹配");
+          via = res.via;
+          remotePath = res.data.path || remotePath;
           offset += bytesRead;
           chunkIndex++;
           if (stat.size === 0) break;
         }
+      } catch (error) {
+        await callPcRpc(host, "pc/files", {path: effectiveParams.path, action: "write_chunk_atomic", transferId, cancel: true}, 3000, assertControlActive).catch(() => {});
+        throw error;
       } finally {
         await fh.close();
       }
-      await appendAudit({action: "files.push", hostId: host.id, via, bytes: stat.size, chunked: usedChunked, ms: Date.now() - started, ok: true});
-      return {ok: true, hostId: host.id, via, localPath, remotePath, bytes: stat.size, chunked: usedChunked};
+      await appendAudit({action: "files.push", hostId: host.id, via, bytes: stat.size, chunked: true, ms: Date.now() - started, ok: true});
+      return {ok: true, hostId: host.id, via, localPath, remotePath, bytes: stat.size, chunked: true};
     }
 
     const rpcTimeout = toolAction === "shell"

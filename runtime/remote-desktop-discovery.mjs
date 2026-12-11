@@ -459,6 +459,19 @@ export async function discoverDesktopTargets(opts = {}) {
  * 5) SSH URI: ssh://user@host:port/remoteCwd?engine=codex|claude|antigravity
  * 6) Solbraid JSON 远端端点或 PC Agent 识别
  */
+export function officialWebService(raw) {
+  if (!/^https:\/\//i.test(raw) || /[\s\\]/.test(raw)) return null;
+  let url;
+  try { url = new URL(raw); } catch { return null; }
+  const [, authority, pathname] = /^https:\/\/([^/?#]+)([^?#]*)/i.exec(raw) || [];
+  if (!authority || ![url.hostname, url.hostname + ":443"].includes(authority.toLowerCase())) return null;
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  if (!/^(?:\/[A-Za-z0-9._~-]*)*$/.test(pathname) || pathname.split("/").some(p => p === "." || p === "..")) return null;
+  if (url.hostname === "claude.ai" && /^\/code(?:\/|$)/.test(pathname)) return "claude";
+  if (["chatgpt.com", "www.chatgpt.com"].includes(url.hostname) && /^\/codex(?:\/|$)/.test(pathname)) return "codex";
+  return url.hostname === "antigravity.google.com" && ["", "/", "/pair", "/pair/"].includes(pathname) ? "antigravity" : null;
+}
+
 export function parseRemoteQrPayload(rawInput) {
   const raw = String(rawInput || "").trim();
   if (!raw) throw new Error("二维码内容为空");
@@ -532,11 +545,15 @@ export function parseRemoteQrPayload(rawInput) {
   }
 
   // 3. Claude Code Remote Control URL (https://claude.ai/code/cse_... | session_...)
-  const claudeSessionMatch = raw.match(/claude\.ai\/code\/((?:cse|session)_[A-Za-z0-9_-]+)/i) ||
-    raw.match(/[?&](?:session|session_id)=((?:cse|session)_[A-Za-z0-9_-]+)/i) ||
-    raw.match(/^((?:cse|session)_[A-Za-z0-9_-]{8,})$/);
-  if (claudeSessionMatch) {
-    const sessionId = claudeSessionMatch[1];
+  const service = officialWebService(raw);
+  let sessionId = raw.match(/^(?:cse|session)_[A-Za-z0-9_-]{8,}$/)?.[0];
+  if (service === "claude") {
+    const url = new URL(raw);
+    const candidate = url.pathname.match(/^\/code\/((?:cse|session)_[A-Za-z0-9_-]+)\/?$/)?.[1]
+      || url.searchParams.get("session") || url.searchParams.get("session_id");
+    sessionId = candidate && /^(?:cse|session)_[A-Za-z0-9_-]+$/.test(candidate) ? candidate : null;
+  }
+  if (sessionId) {
     return {
       ok: true,
       action: "upsert_endpoint",
@@ -615,7 +632,7 @@ export function parseRemoteQrPayload(rawInput) {
   }
 
   // 6. Antigravity Remote Control URL / antigravity://pair
-  if (/^https?:\/\/antigravity\.google(?:\.com)?/i.test(raw) || /^antigravity:\/\//i.test(raw)) {
+  if (service === "antigravity" || raw.split("?")[0].toLowerCase() === "antigravity://pair") {
     let pubKey = "";
     let name = "Antigravity 桌面端";
     try {
@@ -637,7 +654,7 @@ export function parseRemoteQrPayload(rawInput) {
           name,
           desktopHostPubKey: pubKey,
           desktopHostFingerprint: fp,
-          webUrl: raw.startsWith("http") ? raw : "https://antigravity.google.com",
+          webUrl: service === "antigravity" ? raw : "https://antigravity.google.com",
           localOnlyGuard: true,
         },
       };
@@ -647,13 +664,13 @@ export function parseRemoteQrPayload(rawInput) {
       action: "open_web",
       engine: "antigravity",
       label: name,
-      webUrl: raw.startsWith("http") ? raw : "https://antigravity.google.com",
+      webUrl: service === "antigravity" ? raw : "https://antigravity.google.com",
       detail: "已识别 Antigravity 远控链接，将在浏览器中打开官方远控界面（支持同 Google 账号直连）。",
     };
   }
 
   // 7. Codex ChatGPT 远控链接或手动配对码
-  if (/^https?:\/\/(?:www\.)?chatgpt\.com\/codex/i.test(raw)) {
+  if (service === "codex") {
     return {
       ok: true,
       action: "open_web",
@@ -665,7 +682,7 @@ export function parseRemoteQrPayload(rawInput) {
   }
 
   // 8. 通用 claude.ai/code 链接
-  if (/^https?:\/\/claude\.ai\/code/i.test(raw)) {
+  if (service === "claude") {
     return {
       ok: true,
       action: "open_web",

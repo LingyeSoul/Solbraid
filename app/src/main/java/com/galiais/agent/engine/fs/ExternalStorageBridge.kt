@@ -337,19 +337,30 @@ object ExternalStorageBridge {
     }
 
     private fun ensureInViewerCache(context: Context, src: File, displayName: String): File {
-        val viewerDir = File(context.cacheDir, "file-viewer").apply { mkdirs() }
-        if (src.parentFile?.canonicalFile == viewerDir.canonicalFile) {
-            com.galiais.agent.LinuxRuntime.pruneViewerCacheDir(context, keepFile = src)
-            return src
+        return createShareSnapshot(File(context.cacheDir, "file-viewer/share-snapshots"), src, displayName)
+    }
+
+    @Synchronized
+    internal fun createShareSnapshot(cache: File, src: File, displayName: String): File {
+        check(cache.isDirectory || cache.mkdirs()) { "无法创建分享缓存目录" }
+        val directory = java.nio.file.Files.createTempDirectory(cache.toPath(), "share-").toFile()
+        val snapshot = File(directory, sanitizeFilename(displayName).takeUnless { it == "." } ?: "file")
+        try {
+            src.inputStream().use { input -> snapshot.outputStream().use { input.copyTo(it) } }
+            check(snapshot.setReadOnly()) { "无法保护分享快照" }
+        } catch (e: Exception) {
+            snapshot.delete()
+            directory.delete()
+            throw e
         }
-        val safeName = sanitizeFilename(displayName)
-        val dst = File(viewerDir, safeName)
-        // 若同名目标已存在且大小与修改时间一致则直接复用，并修剪其他过期暂存避免数百 MB 无限堆积
-        if (!dst.isFile || dst.length() != src.length() || dst.lastModified() < src.lastModified()) {
-            src.inputStream().use { input -> dst.outputStream().use { input.copyTo(it) } }
+        val cutoff = System.currentTimeMillis() - 24L * 3600_000L
+        cache.listFiles().orEmpty().filter {
+            it != directory && it.name.startsWith("share-") && it.lastModified() < cutoff
+        }.forEach { old ->
+            old.listFiles().orEmpty().forEach { it.delete() }
+            old.delete()
         }
-        com.galiais.agent.LinuxRuntime.pruneViewerCacheDir(context, keepFile = dst)
-        return dst
+        return snapshot
     }
 
     fun sanitizeFilename(raw: String): String =
@@ -357,11 +368,11 @@ object ExternalStorageBridge {
 
     fun uniqueFile(dir: File, name: String): File {
         var candidate = File(dir, name)
-        if (!candidate.exists()) return candidate
+        if (!java.nio.file.Files.exists(candidate.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return candidate
         val stem = name.substringBeforeLast('.', name)
         val ext = name.substringAfterLast('.', "").let { if (it == name || it.isEmpty()) "" else ".$it" }
         var idx = 1
-        while (candidate.exists()) {
+        while (java.nio.file.Files.exists(candidate.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             candidate = File(dir, "$stem ($idx)$ext")
             idx++
         }

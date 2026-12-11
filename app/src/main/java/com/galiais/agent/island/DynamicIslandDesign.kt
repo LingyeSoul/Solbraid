@@ -123,7 +123,7 @@ internal object DynamicIslandDesign {
         }
 
         val topOffset = if (userOffsetYDp <= 0) autoTop else userOffsetYDp.toFloat().coerceIn(0f, 96f)
-        val expandedWidth = minOf(316f, (screenWidthDp - 24f).coerceAtLeast(264f))
+        val expandedWidth = minOf(316f, (screenWidthDp - 24f).coerceAtLeast(1f))
         return IslandLayoutMetrics(
             collapsedHeightDp = collapsedHeight,
             topOffsetDp = topOffset,

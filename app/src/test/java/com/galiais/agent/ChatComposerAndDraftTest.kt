@@ -133,12 +133,12 @@ class ChatComposerAndDraftTest {
         assertFalse(interrupt.canSendPrimary)
     }
 
-    @Test fun queueRequiresAnAvailableTextOnlySteer() {
+    @Test fun queueSupportsAnyRunningTextDraftAndRejectsBlockedStates() {
         assertTrue(computeComposerState(running = true, canSteerMode = true, hasText = true).canQueue)
+        assertTrue(computeComposerState(running = true, canSteerMode = false, hasText = true).canQueue)
         val blocked = listOf(
             computeComposerState(hasText = true),
             computeComposerState(canSteerMode = true, hasText = true),
-            computeComposerState(running = true, hasText = true),
             computeComposerState(running = true, canSteerMode = true),
             computeComposerState(running = true, canSteerMode = true, hasImages = true),
             computeComposerState(running = true, canSteerMode = true, hasText = true, hasImages = true),
@@ -146,6 +146,7 @@ class ChatComposerAndDraftTest {
             computeComposerState(running = true, canSteerMode = true, hasText = true, awaitingApproval = true),
             computeComposerState(running = true, canSteerMode = true, hasText = true, runtimeReady = false),
             computeComposerState(running = true, canSteerMode = true, hasText = true, submitting = true),
+            computeComposerState(running = true, editingPreviousMessage = true, hasText = true),
         )
         blocked.forEach { assertFalse(it.canQueue) }
     }

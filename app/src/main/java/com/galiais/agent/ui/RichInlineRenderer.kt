@@ -8,7 +8,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import com.galiais.agent.ui.ds.SolMotionTokens
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboard
@@ -68,6 +68,26 @@ import com.galiais.agent.engine.ChatArtifact
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+
+internal val LocalArtifactDraft = androidx.compose.runtime.compositionLocalOf<((String) -> Unit)?> { null }
+
+internal fun validArtifactAction(type: String?, payload: String?): Boolean =
+    type in setOf("prompt", "copy", "notify") && payload != null && payload.length in 1..8000 && payload.isNotBlank()
+
+// This opaque-origin subframe gets its own CSP. srcdoc would inherit the trusted viewer's script policy.
+internal fun artifactSandboxResponse() = WebResourceResponse(
+    "text/html", "utf-8", 200, "OK",
+    mapOf("Content-Security-Policy" to "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"),
+    """<!doctype html><meta charset="utf-8"><script>
+        addEventListener("message", function init(event) {
+            if (event.source !== parent || event.data?.type !== "solbraid:init") return;
+            removeEventListener("message", init);
+            document.open();
+            document.write(event.data.html);
+            document.close();
+        });
+    </script>""".byteInputStream(),
+)
 
 private const val INLINE_ARTIFACT_HOST = "artifact.solbraid.local"
 
@@ -279,10 +299,13 @@ fun InlineVisualArtifactCard(
     val dark = G.dark
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    val promptSender = LocalChatPromptSender.current
+    var draftSuggestion by remember(artifact.id) { mutableStateOf<String?>(null) }
+    val promptSender = LocalArtifactDraft.current
     val notifier = LocalChatNotifier.current
     val latestPromptSender by rememberUpdatedState(promptSender)
     val latestNotifier by rememberUpdatedState(notifier)
+    val recovery = remember(artifact.id, artifact.content) { PreviewRecovery() }
+    val latestRecovery by rememberUpdatedState(recovery)
     var showSource by remember(artifact.id) { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(1300); copied = false } }
@@ -370,6 +393,9 @@ fun InlineVisualArtifactCard(
             }
             Hairline()
 
+            draftSuggestion?.let { text ->
+                Text("草稿建议\n$text", modifier = Modifier.padding(12.dp), maxLines = 4, overflow = TextOverflow.Ellipsis)
+            }
             if (artifact.streaming) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 14.dp),
@@ -379,22 +405,37 @@ fun InlineVisualArtifactCard(
                     TypingWaveDots(accent, dotSize = 4.5.dp)
                     Text("正在生成${artifact.kind.label}，完成后自动离线渲染…", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                 }
+            } else if (recovery.failed && !showSource) {
+                PreviewRecoveryCard(recovery)
+                if (recovery.sourceOnly) CodeBlock(artifact.content, artifact.language)
             } else if (showSource) {
                 CodeBlock(artifact.content, artifact.language.ifBlank { artifact.kind.extension }, modifier = Modifier.padding(8.dp))
             } else {
-                val nativeSvg = remember(artifact.kind, artifact.content) {
-                    if (artifact.kind == ArtifactKind.SVG) NativeSvgSupport.parseSvg(artifact.content) else null
+                val svgContent = artifact.content.takeIf { artifact.kind == ArtifactKind.SVG }
+                var nativeSvg by remember(svgContent) { mutableStateOf<ParsedNativeSvg?>(null) }
+                var loadingSvg by remember(svgContent) { mutableStateOf(svgContent != null) }
+                LaunchedEffect(svgContent) {
+                    if (svgContent != null) {
+                        nativeSvg = NativeSvgSupport.load(svgContent)
+                        loadingSvg = false
+                    }
                 }
-                if (nativeSvg != null) {
-                    NativeSvgCanvasCard(parsed = nativeSvg)
+                val parsed = nativeSvg
+                if (loadingSvg) {
+                    Spacer(Modifier.height(120.dp))
+                } else if (parsed != null) {
+                    NativeSvgCanvasCard(parsed = parsed)
                 } else {
-                val payloadJson = remember(artifact.kind, artifact.content, dark) {
+                val token = remember(artifact.id, artifact.kind, artifact.content, dark) { java.util.UUID.randomUUID().toString() }
+                val latestToken by rememberUpdatedState(token)
+                val payloadJson = remember(token) {
                     escapeJsPayloadLiteral(
                         JSONObject()
                             .put("kind", artifact.kind.wire)
                             .put("content", artifact.content)
                             .put("dark", dark)
                             .put("inline", true)
+                            .put("documentToken", token)
                             .toString(),
                     )
                 }
@@ -407,7 +448,7 @@ fun InlineVisualArtifactCard(
                 }
                 val contentAlpha by animateFloatAsState(
                     targetValue = if (pageLoaded) 1f else 0f,
-                    animationSpec = tween(160, easing = GaliaisMotion.SnappyEaseOut),
+                    animationSpec = tween(SolMotionTokens.resolveDuration(160, LocalReducedMotion.current), easing = GaliaisMotion.SnappyEaseOut),
                     label = "inlineArtifactAlpha",
                 )
                 val webViewHolder = remember(artifact.id, showSource) { object { var view: ArtifactWebViewPool.PooledArtifactWebView? = null } }
@@ -425,9 +466,6 @@ fun InlineVisualArtifactCard(
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose {
                         lifecycleOwner.lifecycle.removeObserver(observer)
-                        webViewHolder.view?.let { wv -> ArtifactWebViewPool.recycle(wv) }
-                        webViewHolder.view = null
-                        pageLoaded = false
                     }
                 }
                 Box(Modifier.fillMaxWidth().height(contentHeightDp.coerceIn(minH, maxH).dp), contentAlignment = Alignment.Center) {
@@ -448,18 +486,21 @@ fun InlineVisualArtifactCard(
                                                 @JavascriptInterface
                                                 fun onHeight(px: Int) {
                                                     post {
+                                                        if (webViewHolder.view !== this@apply) return@post
                                                         val target = px.coerceIn(minH, maxH)
                                                         if (kotlin.math.abs(target - contentHeightDp) > 8) contentHeightDp = target
                                                     }
                                                 }
 
                                                 @JavascriptInterface
-                                                fun onWidgetAction(type: String, payload: String) {
+                                                fun onWidgetAction(documentToken: String?, type: String?, payload: String?) {
+                                                    if (!validArtifactAction(type, payload)) return
                                                     post {
-                                                        val text = payload.take(8_000).trim()
-                                                        when (type.lowercase()) {
+                                                        if (webViewHolder.view !== this@apply || documentToken != latestToken) return@post
+                                                        val text = payload.orEmpty().trim()
+                                                        when (type) {
                                                             "prompt" -> if (text.isNotEmpty()) {
-                                                                latestPromptSender?.invoke(text) ?: latestNotifier?.invoke("已生成指令")
+                                                                latestPromptSender?.invoke(text) ?: run { draftSuggestion = text }
                                                             }
                                                             "copy" -> if (text.isNotEmpty()) {
                                                                 scope.launch {
@@ -474,12 +515,19 @@ fun InlineVisualArtifactCard(
                                             },
                                             "SolbraidInlineBridge",
                                         )
-                                        webViewClient = object : WebViewClient() {
+                                        webViewClient = object : ArtifactWebViewClient({ dead ->
+                                            if (webViewHolder.view === dead) {
+                                                webViewHolder.view = null
+                                                pageLoaded = false
+                                                latestRecovery.crashed()
+                                            }
+                                        }) {
                                             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                                                 val uri = request?.url ?: return null
                                                 val scheme = uri.scheme?.lowercase()
                                                 if (scheme in setOf("about", "data", "blob")) return null
                                                 if (uri.host != INLINE_ARTIFACT_HOST) return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), "".byteInputStream())
+                                                if (!request.isForMainFrame && uri.path == "/artifact-sandbox.html") return artifactSandboxResponse()
                                                 val name = uri.lastPathSegment?.takeIf { it in setOf("artifact-viewer.html", "artifact-latex.js", "artifact-mermaid.js", "artifact-renderer.js") }
                                                     ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
                                                 val mime = if (name.endsWith(".html")) "text/html" else "application/javascript"
@@ -488,13 +536,14 @@ fun InlineVisualArtifactCard(
                                             }
 
                                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
-                                                request?.url?.toString()?.equals("about:srcdoc", ignoreCase = true) != true
+                                                request == null || request.isForMainFrame || request.url.toString() != "https://$INLINE_ARTIFACT_HOST/artifact-sandbox.html"
 
                                             override fun onPageFinished(view: WebView?, url: String?) {
+                                                if (view == null || view !== webViewHolder.view || url?.substringBefore('?') != "https://$INLINE_ARTIFACT_HOST/artifact-viewer.html") return
                                                 val currentPayload = latestPayloadJson
-                                                view?.tag = currentPayload
-                                                view?.evaluateJavascript("window.SolbraidStudio && window.SolbraidStudio.render($currentPayload);") {
-                                                    pageLoaded = true
+                                                view.tag = currentPayload
+                                                view.evaluateJavascript("window.SolbraidStudio && window.SolbraidStudio.render($currentPayload);") {
+                                                    if (webViewHolder.view === view) pageLoaded = true
                                                 }
                                             }
                                         }
@@ -505,8 +554,13 @@ fun InlineVisualArtifactCard(
                                         loadUrl("https://$INLINE_ARTIFACT_HOST/artifact-viewer.html?dark=${if (dark) 1 else 0}")
                                     }
                                 },
+                                onReset = null,
+                                onRelease = { wv ->
+                                    if (webViewHolder.view === wv) webViewHolder.view = null
+                                    ArtifactWebViewPool.recycle(wv)
+                                },
                                 update = { wv ->
-                                    webViewHolder.view = wv
+                                    if (webViewHolder.view !== wv) return@AndroidView
                                     // 去重：仅当内容/主题变化时重渲染 WebView，彻底杜绝父重组触发的重复渲染与高度抖动风暴
                                     if (pageLoaded && wv.tag != payloadJson) {
                                         wv.tag = payloadJson
@@ -526,6 +580,57 @@ fun InlineVisualArtifactCard(
     }
 }
 
+internal data class CsvPreview(
+    val headers: List<String>,
+    val rows: List<List<String>>,
+    val totalRows: Int,
+    val totalColumns: Int,
+) {
+    val rowsTruncated get() = totalRows > rows.size
+    val columnsTruncated get() = totalColumns > headers.size
+}
+
+internal fun parseCsvPreview(text: String): CsvPreview {
+    val lines = text.lineSequence().filter { it.isNotBlank() }.iterator()
+    if (!lines.hasNext()) return CsvPreview(emptyList(), emptyList(), 0, 0)
+    val header = lines.next()
+    val sep = if ('\t' in header && ',' !in header) '\t' else ','
+    var totalColumns = 0
+    fun scan(line: String, limit: Int): List<String> {
+        val cells = mutableListOf<String>()
+        val cell = StringBuilder()
+        var column = 0
+        var quoted = false
+        var i = 0
+        while (i < line.length) {
+            val c = line[i++]
+            if (c == '"') {
+                if (quoted && i < line.length && line[i] == '"') {
+                    i++
+                    if (column < limit) cell.append('"')
+                } else quoted = !quoted
+            } else if (!quoted && c == sep) {
+                if (column < limit) cells.add(cell.toString().trim())
+                cell.clear()
+                column++
+            } else if (column < limit) cell.append(c)
+        }
+        if (column < limit) cells.add(cell.toString().trim())
+        totalColumns = maxOf(totalColumns, column + 1)
+        return cells
+    }
+    val headers = scan(header, 24)
+    val maxRows = minOf(30, 400 / headers.size - 1)
+    val rows = mutableListOf<List<String>>()
+    var totalRows = 0
+    while (lines.hasNext()) {
+        val keep = totalRows++ < maxRows
+        val cells = scan(lines.next(), if (keep) headers.size else 0)
+        if (keep) rows.add(cells)
+    }
+    return CsvPreview(headers, rows, totalRows, totalColumns)
+}
+
 /** 原生 Compose 可排序 CSV/TSV 数据表格（零 WebView 开销，支持点击列头排序 + 内联迷你数值条 + 全屏图表）。 */
 @Composable
 fun InlineCsvTableCard(
@@ -533,43 +638,16 @@ fun InlineCsvTableCard(
     onOpenStudio: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val parsed by rememberBackgroundValue<Pair<List<String>, List<List<String>>>?>(null, csvText) {
-        val lines = csvText.trim().lines().filter { it.isNotBlank() }
-        if (lines.size < 2) null else {
-            val sep = if (lines[0].contains('\t') && !lines[0].contains(',')) '\t' else ','
-            fun splitLine(line: String): List<String> {
-                val out = mutableListOf<String>()
-                val cur = StringBuilder()
-                var inQ = false
-                var i = 0
-                while (i < line.length) {
-                    val ch = line[i]
-                    if (inQ) {
-                        if (ch == '"' && i + 1 < line.length && line[i + 1] == '"') { cur.append('"'); i += 2; continue }
-                        if (ch == '"') { inQ = false; i++; continue }
-                        cur.append(ch)
-                    } else if (ch == '"') {
-                        inQ = true
-                    } else if (ch == sep) {
-                        out += cur.toString().trim(); cur.clear()
-                    } else {
-                        cur.append(ch)
-                    }
-                    i++
-                }
-                out += cur.toString().trim()
-                return out
-            }
-            val headers = splitLine(lines[0])
-            val rows = lines.drop(1).map(::splitLine)
-            headers to rows
-        }
+    val parsed by rememberBackgroundValue<CsvPreview?>(null, csvText) { parseCsvPreview(csvText) }
+    val preview = parsed ?: run {
+        Text("正在读取表格…", modifier = modifier)
+        return
     }
-    if (parsed == null) {
+    if (preview.rows.isEmpty()) {
         CodeBlock(csvText, "csv", modifier = modifier)
         return
     }
-    val (headers, rawRows) = parsed!!
+    val (headers, rawRows) = preview
     var sortCol by remember(csvText) { mutableIntStateOf(-1) }
     var sortAsc by remember(csvText) { mutableStateOf(true) }
     var showRaw by remember(csvText) { mutableStateOf(false) }
@@ -629,7 +707,7 @@ fun InlineCsvTableCard(
                         }
                     }
                     Hairline()
-                    sortedRows.take(30).forEachIndexed { rIdx, row ->
+                    sortedRows.forEachIndexed { rIdx, row ->
                         Row(Modifier.background(if (rIdx % 2 == 1) G.surfaceSubtle.copy(alpha = 0.45f) else Color.Transparent)) {
                             headers.indices.forEach { cIdx ->
                                 Text(
@@ -642,10 +720,10 @@ fun InlineCsvTableCard(
                                 )
                             }
                         }
-                        if (rIdx < minOf(29, sortedRows.lastIndex)) Hairline()
+                        if (rIdx < sortedRows.lastIndex) Hairline()
                     }
-                    if (sortedRows.size > 30) {
-                        Text("仅展示前 30 行（共 ${sortedRows.size} 行），点右上角「图表视图」查看全部。", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle, modifier = Modifier.padding(10.dp))
+                    if (preview.rowsTruncated || preview.columnsTruncated) {
+                        Text("仅预览前 ${rawRows.size} 行 × ${headers.size} 列，共 ${preview.totalRows} 行 × ${preview.totalColumns} 列。", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle, modifier = Modifier.padding(10.dp))
                     }
                 }
             }

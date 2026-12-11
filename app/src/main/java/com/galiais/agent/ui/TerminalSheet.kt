@@ -130,6 +130,8 @@ fun TerminalSheet(
     onDismiss: () -> Unit,
 ) {
     val manager = app.envSsh.nativeTerminals
+    // 终端会话的弹窗/输入标志集中到状态持有者，避免把数十个局部量压进组合 lambda 的寄存器栈
+    val ui = remember { TerminalSheetUiState() }
     val terminalScope = rememberCoroutineScope()
     val sessions by manager.sessions.collectAsState()
     val snippets by manager.snippets.collectAsState()
@@ -168,39 +170,10 @@ fun TerminalSheet(
     var zoomedPaneIndex by rememberSaveable { mutableIntStateOf(-1) }
     var broadcastInput by rememberSaveable { mutableStateOf(false) }
     var deckExpanded by rememberSaveable { mutableStateOf(termPrefs.getBoolean("extra_deck_expanded_v3", false)) }
-    var deckSubPage by remember { mutableStateOf(ExtraKeysSubPage.SYMBOLS_NAV) }
     var keepScreenOn by rememberSaveable { mutableStateOf(termPrefs.getBoolean("keep_screen_on", true)) }
     var showCommandBar by rememberSaveable { mutableStateOf(false) }
     var showSearchBar by rememberSaveable { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
-    var searchOptions by remember { mutableStateOf(TerminalSearchOptions()) }
-    var searchMatches by remember { mutableStateOf<List<TerminalSearchMatch>>(emptyList()) }
-    var searchActiveIdx by remember { mutableIntStateOf(0) }
-    var commandLine by remember { mutableStateOf("") }
-    var composingText by remember { mutableStateOf("") }
-    var historyCursor by remember { mutableIntStateOf(-1) }
-    var showNewMenu by remember { mutableStateOf(false) }
-    var showMoreMenu by remember { mutableStateOf(false) }
-    var showAppearance by remember { mutableStateOf(false) }
-    var showHistorySheet by remember { mutableStateOf(false) }
-    var showQuickConnect by remember { mutableStateOf(false) }
-    var showSnippets by remember { mutableStateOf(false) }
-    var sftpHost by remember { mutableStateOf<SshHostConfig?>(null) }
-    var detectedUrls by remember { mutableStateOf<List<String>?>(null) }
-    var confirmEndTarget by remember { mutableStateOf<LiveTerminalSession?>(null) }
-    var returnAfterClose by remember { mutableStateOf(false) }
-    var confirmEndAll by remember { mutableStateOf(false) }
-    var pasteDraft by remember { mutableStateOf<String?>(null) }
-    var pendingDangerAction by remember { mutableStateOf<Pair<TerminalDangerWarning, () -> Unit>?>(null) }
-    var openingEditorFile by remember { mutableStateOf<Pair<FileRef, Int?>?>(null) }
-    var activeVideo by remember { mutableStateOf<TerminalVideoSource?>(null) }
-    var openingRichViewerFile by remember { mutableStateOf<FileRef?>(null) }
-    var showMediaUrlDialog by remember { mutableStateOf(false) }
-    var visualBellPulse by remember { mutableIntStateOf(0) }
-    var errorBanner by remember { mutableStateOf<String?>(null) }
     var autoBootDone by remember(cwd, sshHost?.id, initialSessionId, conversation) { mutableStateOf(false) }
-    var openingPluginSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var openingPluginPanel by remember { mutableStateOf<Pair<String, com.galiais.agent.engine.ChatArtifact>?>(null) }
     val stickyModifiers = remember { StickyModifierManager() }
     val scrollOffsets = remember { mutableStateMapOf<String, Int>() }
     var unifiedImeView by remember { mutableStateOf<TerminalImeInputView?>(null) }
@@ -236,32 +209,32 @@ fun TerminalSheet(
         return listOfNotNull(latestFocused?.takeIf { it.status.value == TermSessionStatus.RUNNING })
     }
 
-    val prediction = remember(focusedLiveDraft, history, showCommandBar, commandLine) {
-        val src = if (showCommandBar && commandLine.isNotBlank()) commandLine else focusedLiveDraft
+    val prediction = remember(focusedLiveDraft, history, showCommandBar, ui.commandLine) {
+        val src = if (showCommandBar && ui.commandLine.isNotBlank()) ui.commandLine else focusedLiveDraft
         PsReadLinePredictor.predict(src, history)
     }
 
-    LaunchedEffect(showSearchBar, searchQuery, searchOptions, focusedSession) {
+    LaunchedEffect(showSearchBar, ui.searchQuery, ui.searchOptions, focusedSession) {
         val target = focusedSession
-        searchMatches = emptyList()
-        searchActiveIdx = 0
-        if (!showSearchBar || searchQuery.isBlank() || target == null) {
+        ui.searchMatches = emptyList()
+        ui.searchActiveIdx = 0
+        if (!showSearchBar || ui.searchQuery.isBlank() || target == null) {
             return@LaunchedEffect
         }
-        val query = searchQuery
-        val options = searchOptions
+        val query = ui.searchQuery
+        val options = ui.searchOptions
         var positionAtLastMatch = true
         delay(90L)
         // StateFlow 合并搜索期间到达的帧，持续输出不会反复取消当前搜索。
         target.engine.frameVersion.collect {
             val found = withContext(Dispatchers.Default) { target.engine.search(query, options) }
-            searchMatches = found
+            ui.searchMatches = found
             if (found.isEmpty()) {
-                searchActiveIdx = 0
+                ui.searchActiveIdx = 0
                 positionAtLastMatch = true
-            } else if (positionAtLastMatch || searchActiveIdx !in found.indices) {
+            } else if (positionAtLastMatch || ui.searchActiveIdx !in found.indices) {
                 positionAtLastMatch = false
-                searchActiveIdx = found.lastIndex
+                ui.searchActiveIdx = found.lastIndex
                 val sb = target.engine.scrollbackSize
                 scrollOffsets[target.id] = (sb - found.last().absRow + target.engine.rows / 2).coerceIn(0, sb)
             }
@@ -271,8 +244,8 @@ fun TerminalSheet(
 
     fun jumpToSearchMatch(idx: Int) {
         val target = focusedSession ?: return
-        val match = searchMatches.getOrNull(idx) ?: return
-        searchActiveIdx = idx
+        val match = ui.searchMatches.getOrNull(idx) ?: return
+        ui.searchActiveIdx = idx
         val sb = target.engine.scrollbackSize
         val targetOffset = (sb - match.absRow + target.engine.rows / 2).coerceIn(0, sb)
         scrollOffsets[target.id] = targetOffset
@@ -281,7 +254,7 @@ fun TerminalSheet(
     // 切换聚焦会话时清理未上屏拼音与粘滞修饰键，防止串台
     LaunchedEffect(focusedSession?.id) {
         unifiedImeView?.clearComposingBuffer(restartIme = true)
-        composingText = ""
+        ui.composingText = ""
         stickyModifiers.resetAll()
     }
 
@@ -300,7 +273,7 @@ fun TerminalSheet(
     LaunchedEffect(focusedBellCount, bellHapticEnabled, visualBellEnabled) {
         if (focusedBellCount > lastObservedBell) {
             if (bellHapticEnabled) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            if (visualBellEnabled) visualBellPulse++
+            if (visualBellEnabled) ui.visualBellPulse++
         }
         lastObservedBell = focusedBellCount
     }
@@ -332,13 +305,13 @@ fun TerminalSheet(
             manager.sessions.value.lastOrNull { it.conversation == conversation && it.isActive }
         } else null
         if (owner == null) onDismiss() else {
-            returnAfterClose = true
-            confirmEndTarget = owner
+            ui.returnAfterClose = true
+            ui.confirmEndTarget = owner
         }
     }
 
-    BackHandler(enabled = !showSnippets && !showQuickConnect && !showAppearance && !showHistorySheet && !showMediaUrlDialog && sftpHost == null && detectedUrls == null && openingEditorFile == null && openingRichViewerFile == null && activeVideo == null && confirmEndTarget == null) {
-        if (showSearchBar) { showSearchBar = false; searchQuery = "" }
+    BackHandler(enabled = !ui.showSnippets && !ui.showQuickConnect && !ui.showAppearance && !ui.showHistorySheet && !ui.showMediaUrlDialog && ui.sftpHost == null && ui.detectedUrls == null && ui.openingEditorFile == null && ui.openingRichViewerFile == null && ui.activeVideo == null && ui.confirmEndTarget == null) {
+        if (showSearchBar) { showSearchBar = false; ui.searchQuery = "" }
         else returnToChatOrDismiss()
     }
 
@@ -350,7 +323,7 @@ fun TerminalSheet(
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                errorBanner = error.message
+                ui.errorBanner = error.message
             }
         }
     }
@@ -369,7 +342,7 @@ fun TerminalSheet(
     }
 
     fun openNewLocal(targetCwd: String, attachToSplit: Boolean = false) {
-        errorBanner = null
+        ui.errorBanner = null
         try {
             val (initCols, initRows) = initialPtyDims()
             val s = manager.openLocal(targetCwd, cols = initCols, rows = initRows)
@@ -381,7 +354,7 @@ fun TerminalSheet(
                 focusedPaneIndex = 0
             }
         } catch (e: Exception) {
-            errorBanner = e.message ?: "启动本地终端失败"
+            ui.errorBanner = e.message ?: "启动本地终端失败"
         }
     }
 
@@ -390,13 +363,13 @@ fun TerminalSheet(
             openNewLocal(targetCwd, attachToSplit)
             return
         }
-        errorBanner = null
+        ui.errorBanner = null
         terminalScope.launch {
             try {
                 val (initCols, initRows) = initialPtyDims()
                 val envCfg = app.linuxEnvs.getEnv(envId)
                 val (port, token) = app.linuxEnvs.spawnEnvTerminalBridge(envId, targetCwd, initCols, initRows)
-                val s = manager.openLocalEnv(targetCwd, envId, envCfg.distroLabel.ifBlank { envCfg.name }, port, token, initCols, initRows)
+                val s = manager.openLocalEnv(targetCwd, envId, envCfg.distroLabel.ifBlank { envCfg.name }, port, token, initCols, initRows, app.linuxEnvs::spawnEnvTerminalBridge)
                 if (attachToSplit && primarySession != null) {
                     splitSecondId = s.id
                     focusedPaneIndex = 1
@@ -405,13 +378,13 @@ fun TerminalSheet(
                     focusedPaneIndex = 0
                 }
             } catch (e: Exception) {
-                errorBanner = e.message ?: "启动目标 Linux 终端失败"
+                ui.errorBanner = e.message ?: "启动目标 Linux 终端失败"
             }
         }
     }
 
     fun openNewSsh(host: SshHostConfig, attachToSplit: Boolean = false) {
-        errorBanner = null
+        ui.errorBanner = null
         try {
             val (initCols, initRows) = initialPtyDims()
             val s = manager.openSsh(host, cwd, cols = initCols, rows = initRows)
@@ -423,7 +396,7 @@ fun TerminalSheet(
                 focusedPaneIndex = 0
             }
         } catch (e: Exception) {
-            errorBanner = e.message ?: "连接 SSH 失败"
+            ui.errorBanner = e.message ?: "连接 SSH 失败"
         }
     }
 
@@ -434,7 +407,7 @@ fun TerminalSheet(
         if (conversation != null) {
             if (!runtime.ready) return@LaunchedEffect
             val fresh = runCatching { manager.openConversation(cwd, conversation, cols = initCols, rows = initRows) }
-                .onFailure { errorBanner = it.message }.getOrNull()
+                .onFailure { ui.errorBanner = it.message }.getOrNull()
             if (fresh != null) {
                 selectedId = fresh.id
                 autoBootDone = true
@@ -449,7 +422,7 @@ fun TerminalSheet(
         if (sshHost != null) {
             val existing = manager.findReusableSession(cwd, sshHost)
             selectedId = existing?.id ?: runCatching { manager.openSsh(sshHost, cwd, cols = initCols, rows = initRows).id }
-                .onFailure { errorBanner = it.message }.getOrNull()
+                .onFailure { ui.errorBanner = it.message }.getOrNull()
             autoBootDone = true
             return@LaunchedEffect
         }
@@ -468,7 +441,7 @@ fun TerminalSheet(
         }
         if (runtime.ready) {
             selectedId = runCatching { manager.openLocal(cwd, cols = initCols, rows = initRows).id }
-                .onFailure { errorBanner = it.message }.getOrNull()
+                .onFailure { ui.errorBanner = it.message }.getOrNull()
             autoBootDone = true
         } else if (list.isNotEmpty()) {
             selectedId = list.last().id
@@ -499,8 +472,10 @@ fun TerminalSheet(
     }
 
     fun requestCloseSession(session: LiveTerminalSession) {
-        if (session.isActive) confirmEndTarget = session else closeSession(session.id)
+        if (session.isActive) ui.confirmEndTarget = session else closeSession(session.id)
     }
+
+    val maskCopies = secretRedactionMode != com.galiais.agent.engine.terminal.SecretRedactionMode.OFF
 
     fun copyToClipboard(text: String, notice: String = "已复制到剪贴板") {
         app.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Solbraid Terminal", text))
@@ -511,7 +486,7 @@ fun TerminalSheet(
         if (safeGuardEnabled) {
             val warn = TerminalSafeGuard.inspect(cmd, isRemote)
             if (warn != null) {
-                pendingDangerAction = warn to action
+                ui.pendingDangerAction = warn to action
                 return
             }
         }
@@ -524,8 +499,8 @@ fun TerminalSheet(
             ?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(app)?.toString().orEmpty()
         when {
             text.isEmpty() -> app.conversations.notify("剪贴板为空")
-            text.length > 128 * 1024 -> errorBanner = "粘贴内容过长，请分段输入"
-            text.contains('\n') || text.contains('\r') -> pasteDraft = text
+            text.length > 128 * 1024 -> ui.errorBanner = "粘贴内容过长，请分段输入"
+            text.contains('\n') || text.contains('\r') -> ui.pasteDraft = text
             else -> runWithSafeGuard(text, target.isSsh) { target.engine.sendPaste(text) }
         }
     }
@@ -549,7 +524,7 @@ fun TerminalSheet(
         val trimmed = url.trim()
         if (isTerminalVideoSource(trimmed)) {
             val title = trimmed.substringAfterLast('/').substringBefore('?').ifBlank { "在线视频" }
-            activeVideo = TerminalVideoSource(title = title, remoteUrl = trimmed)
+            ui.activeVideo = TerminalVideoSource(title = title, remoteUrl = trimmed)
             return
         }
         runCatching {
@@ -563,7 +538,7 @@ fun TerminalSheet(
         if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
             val title = titleOverride.ifBlank { trimmed.substringAfterLast('/').substringBefore('?').ifBlank { "在线媒体" } }
             if (action == "play" || kind == "video" || isTerminalVideoSource(trimmed)) {
-                activeVideo = TerminalVideoSource(title = title, remoteUrl = trimmed)
+                ui.activeVideo = TerminalVideoSource(title = title, remoteUrl = trimmed)
             } else {
                 openExternalUrl(trimmed)
             }
@@ -571,9 +546,9 @@ fun TerminalSheet(
         }
         val ref = resolveLocalTerminalRef(trimmed, focusedLiveCwd)
         if (action == "play" || kind == "video" || isTerminalVideoSource(ref.path)) {
-            activeVideo = TerminalVideoSource(title = titleOverride.ifBlank { ref.name }, localFileRef = ref)
+            ui.activeVideo = TerminalVideoSource(title = titleOverride.ifBlank { ref.name }, localFileRef = ref)
         } else {
-            openingRichViewerFile = ref
+            ui.openingRichViewerFile = ref
         }
     }
 
@@ -599,9 +574,9 @@ fun TerminalSheet(
             return
         }
         when {
-            isTerminalVideoSource(ref.path) -> activeVideo = TerminalVideoSource(title = ref.name, localFileRef = ref)
-            span.fileLine == null && isTerminalRichMediaPath(ref.path) -> openingRichViewerFile = ref
-            else -> openingEditorFile = ref to span.fileLine
+            isTerminalVideoSource(ref.path) -> ui.activeVideo = TerminalVideoSource(title = ref.name, localFileRef = ref)
+            span.fileLine == null && isTerminalRichMediaPath(ref.path) -> ui.openingRichViewerFile = ref
+            else -> ui.openingEditorFile = ref to span.fileLine
         }
     }
 
@@ -619,15 +594,13 @@ fun TerminalSheet(
 
     fun submitCommandLine() {
         val targets = inputTargets()
-        val line = commandLine
+        val line = ui.commandLine
         if (targets.isEmpty() || line.isEmpty()) return
         runWithSafeGuard(line, targets.any { it.isSsh }) {
-            commandLine = ""
-            historyCursor = -1
-            manager.recordCommandHistory(line)
+            ui.commandLine = ""
+            ui.historyCursor = -1
             targets.forEach { t ->
                 scrollOffsets[t.id] = 0
-                t.engine.notifyCommandSubmitted(line)
                 t.sendUserRaw(line + "\r")
             }
         }
@@ -785,7 +758,7 @@ fun TerminalSheet(
                                             focusedPaneIndex = 0
                                         }
                                         if (zoomedPaneIndex >= 0) zoomedPaneIndex = focusedPaneIndex
-                                        errorBanner = null
+                                        ui.errorBanner = null
                                         stickyModifiers.resetAll()
                                     }
                                     .padding(start = 7.dp, end = 2.dp),
@@ -822,8 +795,8 @@ fun TerminalSheet(
                     slotName = "terminal.toolbar",
                     cwd = focusedSession?.cwd ?: cwd,
                     darkStyle = !scheme.isLight,
-                    onOpenSurface = { pid, sid -> openingPluginSurface = pid to sid },
-                    onOpenPanel = { pid, art -> openingPluginPanel = pid to art },
+                    onOpenSurface = { pid, sid -> ui.openingPluginSurface = pid to sid },
+                    onOpenPanel = { pid, art -> ui.openingPluginPanel = pid to art },
                 )
 
                 // PowerShell Transcript 录制中红色 REC 胶囊（点击立即停止）
@@ -863,7 +836,7 @@ fun TerminalSheet(
                 // 全文搜索快捷按钮（全顶栏操作统一 32dp / 17dp 克制前景图标）
                 IconButton(
                     enabled = focusedSession != null,
-                    onClick = { showSearchBar = !showSearchBar; if (!showSearchBar) searchQuery = "" },
+                    onClick = { showSearchBar = !showSearchBar; if (!showSearchBar) ui.searchQuery = "" },
                     modifier = Modifier.size(32.dp),
                 ) {
                     Icon(GaliaisIcons.Search, contentDescription = "搜索输出", tint = if (showSearchBar) scheme.accentColor else chromePalette.iconFg, modifier = Modifier.size(17.dp))
@@ -874,7 +847,7 @@ fun TerminalSheet(
                     IconButton(
                         onClick = {
                             val dir = focusedLiveCwd.takeIf { it.startsWith("/") } ?: activeSshHost.defaultPath
-                            sftpHost = activeSshHost.copy(defaultPath = dir)
+                            ui.sftpHost = activeSshHost.copy(defaultPath = dir)
                         },
                         modifier = Modifier.size(32.dp),
                     ) {
@@ -886,17 +859,17 @@ fun TerminalSheet(
                 val activeLocalDir = focusedLiveCwd.takeIf { focusedSession != null && !focusedSession.isSsh && it.startsWith("/") } ?: cwd
                 val extraProjects = remember(appSettings.projects, cwd) { appSettings.projects.filter { it != cwd } }
                 Box {
-                    IconButton(enabled = sessions.size < 8, onClick = { showNewMenu = true }, modifier = Modifier.size(32.dp)) {
+                    IconButton(enabled = sessions.size < 8, onClick = { ui.showNewMenu = true }, modifier = Modifier.size(32.dp)) {
                         Icon(GaliaisIcons.Add, contentDescription = "新建终端", tint = if (sessions.size < 8) chromePalette.iconFg else chromePalette.disabledFg, modifier = Modifier.size(17.dp))
                     }
-                    GaliaisDropdownMenu(expanded = showNewMenu, onDismissRequest = { showNewMenu = false }) {
+                    GaliaisDropdownMenu(expanded = ui.showNewMenu, onDismissRequest = { ui.showNewMenu = false }) {
                         Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             GaliaisMenuRow(
                                 title = "新建本地终端",
                                 subtitle = if (runtime.ready) activeLocalDir.replace("/home/agent", "~") else "需先启动本地运行环境",
                                 icon = GaliaisIcons.Terminal,
                                 enabled = runtime.ready,
-                                onClick = { showNewMenu = false; openNewLocal(activeLocalDir) },
+                                onClick = { ui.showNewMenu = false; openNewLocal(activeLocalDir) },
                             )
                             appSettings.linuxEnvs.filterNot { it.isPrimaryDefault }.forEach { extraEnv ->
                                 GaliaisMenuRow(
@@ -905,7 +878,7 @@ fun TerminalSheet(
                                     icon = GaliaisIcons.Server,
                                     enabled = runtime.ready,
                                     onClick = {
-                                        showNewMenu = false
+                                        ui.showNewMenu = false
                                         openNewLinuxEnv(extraEnv.id, "/home/${extraEnv.tuning.defaultUser}/workspace")
                                     },
                                 )
@@ -914,37 +887,37 @@ fun TerminalSheet(
                                 title = "快捷连接 SSH…",
                                 subtitle = "user@host:port 原生直连",
                                 icon = GaliaisIcons.Server,
-                                onClick = { showNewMenu = false; showQuickConnect = true },
+                                onClick = { ui.showNewMenu = false; ui.showQuickConnect = true },
                             )
                             if (primarySession != null && runtime.ready && sessions.size < 8) {
                                 GaliaisMenuRow(
                                     title = "分屏新建本地终端",
                                     subtitle = "双窗格独立滚动与并行监控",
                                     icon = if (splitAxis == "horizontal") GaliaisIcons.SplitHorizontal else GaliaisIcons.SplitVertical,
-                                    onClick = { showNewMenu = false; openNewLocal(activeLocalDir, attachToSplit = true) },
+                                    onClick = { ui.showNewMenu = false; openNewLocal(activeLocalDir, attachToSplit = true) },
                                 )
                             }
                             if (runtime.ready && extraProjects.isNotEmpty()) {
-                                Hairline(Modifier.padding(vertical = 2.dp))
+                                MenuDivider()
                                 Text("项目目录", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp))
                                 extraProjects.take(4).forEach { dir ->
                                     GaliaisMenuRow(
                                         title = projectDisplayName(dir),
                                         subtitle = dir.replace("/home/agent", "~"),
                                         icon = GaliaisIcons.Folder,
-                                        onClick = { showNewMenu = false; openNewLocal(dir) },
+                                        onClick = { ui.showNewMenu = false; openNewLocal(dir) },
                                     )
                                 }
                             }
                             if (sshHosts.isNotEmpty()) {
-                                Hairline(Modifier.padding(vertical = 2.dp))
+                                MenuDivider()
                                 Text("SSH 主机簿", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp))
                                 sshHosts.take(6).forEach { host ->
                                     GaliaisMenuRow(
                                         title = host.name,
                                         subtitle = "${host.user}@${host.host}:${host.port}",
                                         icon = GaliaisIcons.Server,
-                                        onClick = { showNewMenu = false; openNewSsh(host) },
+                                        onClick = { ui.showNewMenu = false; openNewSsh(host) },
                                     )
                                 }
                             }
@@ -954,20 +927,20 @@ fun TerminalSheet(
 
                 // 更多选项菜单（主题/排版、分屏控制、广播输入、导出日志、复制粘贴、URL、清屏与重置）
                 Box {
-                    IconButton(onClick = { showMoreMenu = true }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { ui.showMoreMenu = true }, modifier = Modifier.size(32.dp)) {
                         Icon(GaliaisIcons.MoreHoriz, contentDescription = "终端选项", tint = chromePalette.iconFg, modifier = Modifier.size(17.dp))
                     }
-                    GaliaisDropdownMenu(expanded = showMoreMenu, onDismissRequest = { showMoreMenu = false }) {
+                    GaliaisDropdownMenu(expanded = ui.showMoreMenu, onDismissRequest = { ui.showMoreMenu = false }) {
                         Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            GaliaisMenuRow("外观、配色与自适应排版", subtitle = "${scheme.label} · ${layoutMode.label}", icon = GaliaisIcons.Palette, onClick = { showMoreMenu = false; showAppearance = true })
+                            GaliaisMenuRow("外观、配色与自适应排版", subtitle = "${scheme.label} · ${layoutMode.label}", icon = GaliaisIcons.Palette, onClick = { ui.showMoreMenu = false; ui.showAppearance = true })
                             GaliaisMenuRow(
                                 title = "切换排版模式：${layoutMode.label}",
                                 subtitle = "点击切换「自适应 80 列 / 宽屏横滑 / 自由字号」",
                                 icon = GaliaisIcons.Code,
-                                onClick = { showMoreMenu = false; manager.setLayoutMode(layoutMode.next()) },
+                                onClick = { ui.showMoreMenu = false; manager.setLayoutMode(layoutMode.next()) },
                             )
-                            GaliaisMenuRow("播放视频 / 渲染媒体…", subtitle = "支持本地或网络 MP4/HLS、PDF、MD、图片与 Sixel/动图", icon = GaliaisIcons.Play, onClick = { showMoreMenu = false; showMediaUrlDialog = true })
-                            GaliaisMenuRow("命令历史模糊检索", subtitle = "支持通配符 * / ? 与智能大小写", icon = GaliaisIcons.History, enabled = usable, onClick = { showMoreMenu = false; showHistorySheet = true })
+                            GaliaisMenuRow("播放视频 / 渲染媒体…", subtitle = "支持本地或网络 MP4/HLS、PDF、MD、图片与 Sixel/动图", icon = GaliaisIcons.Play, onClick = { ui.showMoreMenu = false; ui.showMediaUrlDialog = true })
+                            GaliaisMenuRow("命令历史模糊检索", subtitle = "支持通配符 * / ? 与智能大小写", icon = GaliaisIcons.History, enabled = usable, onClick = { ui.showMoreMenu = false; ui.showHistorySheet = true })
                             if (focusedSession != null) {
                                 val recording = focusedTranscriptPath != null
                                 GaliaisMenuRow(
@@ -976,7 +949,7 @@ fun TerminalSheet(
                                     icon = if (recording) GaliaisIcons.Stop else GaliaisIcons.Play,
                                     selected = recording,
                                     onClick = {
-                                        showMoreMenu = false
+                                        ui.showMoreMenu = false
                                         if (recording) {
                                             val path = focusedSession.stopTranscript()
                                             if (path != null) app.conversations.notify("已保存会话日志：${path.substringAfterLast('/')}")
@@ -986,58 +959,68 @@ fun TerminalSheet(
                                         }
                                     },
                                 )
-                                GaliaisMenuRow("跳至上一条命令", icon = GaliaisIcons.ArrowUp, onClick = { showMoreMenu = false; jumpPrompt(previous = true) })
-                                GaliaisMenuRow("跳至下一条命令", icon = GaliaisIcons.ArrowDown, onClick = { showMoreMenu = false; jumpPrompt(previous = false) })
+                                GaliaisMenuRow("跳至上一条命令", icon = GaliaisIcons.ArrowUp, onClick = { ui.showMoreMenu = false; jumpPrompt(previous = true) })
+                                GaliaisMenuRow("跳至下一条命令", icon = GaliaisIcons.ArrowDown, onClick = { ui.showMoreMenu = false; jumpPrompt(previous = false) })
                             }
                             if (isSplitActive) {
                                 GaliaisMenuRow(
                                     title = if (splitAxis == "horizontal") "切为上下分屏" else "切为左右分屏",
                                     icon = if (splitAxis == "horizontal") GaliaisIcons.SplitVertical else GaliaisIcons.SplitHorizontal,
-                                    onClick = { showMoreMenu = false; splitAxis = if (splitAxis == "horizontal") "vertical" else "horizontal" },
+                                    onClick = { ui.showMoreMenu = false; splitAxis = if (splitAxis == "horizontal") "vertical" else "horizontal" },
                                 )
                                 GaliaisMenuRow(
                                     title = if (broadcastInput) "关闭双窗格广播输入" else "开启双窗格广播输入",
                                     subtitle = "键入命令同时发送至两个分屏会话",
                                     icon = GaliaisIcons.SwapHoriz,
                                     selected = broadcastInput,
-                                    onClick = { showMoreMenu = false; broadcastInput = !broadcastInput },
+                                    onClick = { ui.showMoreMenu = false; broadcastInput = !broadcastInput },
                                 )
-                                GaliaisMenuRow("关闭分屏", icon = GaliaisIcons.Close, onClick = { showMoreMenu = false; splitSecondId = null; focusedPaneIndex = 0; zoomedPaneIndex = -1; broadcastInput = false })
+                                GaliaisMenuRow("关闭分屏", icon = GaliaisIcons.Close, onClick = { ui.showMoreMenu = false; splitSecondId = null; focusedPaneIndex = 0; zoomedPaneIndex = -1; broadcastInput = false })
                             } else if (sessions.size >= 2) {
                                 val other = sessions.firstOrNull { it.id != selectedId }
                                 if (other != null) {
-                                    GaliaisMenuRow("与「${other.title}」分屏", icon = GaliaisIcons.SplitVertical, onClick = { showMoreMenu = false; splitSecondId = other.id })
+                                    GaliaisMenuRow("与「${other.title}」分屏", icon = GaliaisIcons.SplitVertical, onClick = { ui.showMoreMenu = false; splitSecondId = other.id })
                                 }
                             }
-                            Hairline(Modifier.padding(vertical = 2.dp))
+                            MenuDivider()
                             GaliaisMenuRow("复制当前屏输出", icon = GaliaisIcons.Copy, enabled = focusedSession != null, onClick = {
-                                showMoreMenu = false
+                                ui.showMoreMenu = false
                                 focusedSession?.let { s ->
-                                    val txt = s.engine.extractAllVisible(scrollOffsets[s.id] ?: 0)
+                                    val txt = s.engine.extractAllVisible(scrollOffsets[s.id] ?: 0, manager.secretRedactionMode.value != com.galiais.agent.engine.terminal.SecretRedactionMode.OFF)
                                     if (txt.isNotEmpty()) copyToClipboard(txt, "已复制当前终端屏幕内容")
                                     else app.conversations.notify("当前屏幕没有可复制的内容")
                                 }
                             })
                             GaliaisMenuRow("复制全部回滚日志", icon = GaliaisIcons.Download, enabled = focusedSession != null, onClick = {
-                                showMoreMenu = false
+                                ui.showMoreMenu = false
                                 focusedSession?.let { s ->
-                                    val full = s.engine.exportFullTranscript()
+                                    val full = s.engine.exportFullTranscript(maskCopies)
                                     if (full.isNotEmpty()) copyToClipboard(full, "已复制全部回滚输出（${full.length} 字符）")
                                     else app.conversations.notify("当前会话尚无输出记录")
                                 }
                             })
-                            GaliaisMenuRow("粘贴剪贴板", icon = GaliaisIcons.ClipboardPaste, enabled = usable, onClick = { showMoreMenu = false; triggerPaste() })
+                            if (maskCopies) {
+                                GaliaisMenuRow("复制当前屏原文", icon = GaliaisIcons.Copy, enabled = focusedSession != null, onClick = {
+                                    ui.showMoreMenu = false
+                                    focusedSession?.let { copyToClipboard(it.engine.extractAllVisible(scrollOffsets[it.id] ?: 0)) }
+                                })
+                                GaliaisMenuRow("复制全部回滚原文", icon = GaliaisIcons.Download, enabled = focusedSession != null, onClick = {
+                                    ui.showMoreMenu = false
+                                    focusedSession?.let { copyToClipboard(it.engine.exportFullTranscript()) }
+                                })
+                            }
+                            GaliaisMenuRow("粘贴剪贴板", icon = GaliaisIcons.ClipboardPaste, enabled = usable, onClick = { ui.showMoreMenu = false; triggerPaste() })
                             GaliaisMenuRow("提取终端链接 (URL)", icon = GaliaisIcons.Link, enabled = focusedSession != null, onClick = {
-                                showMoreMenu = false
+                                ui.showMoreMenu = false
                                 val urls = focusedSession?.let { s -> s.engine.detectVisibleUrls(scrollOffsets[s.id] ?: 0).map { it.url }.distinct() }.orEmpty()
-                                if (urls.isEmpty()) app.conversations.notify("当前输出中未检测到 URL") else detectedUrls = urls
+                                if (urls.isEmpty()) app.conversations.notify("当前输出中未检测到 URL") else ui.detectedUrls = urls
                             })
                             GaliaisMenuRow("清屏 (Ctrl+L)", icon = GaliaisIcons.Eraser, enabled = usable, onClick = {
-                                showMoreMenu = false
+                                ui.showMoreMenu = false
                                 focusedSession?.let { s -> scrollOffsets[s.id] = 0; s.sendUserRaw("\u000c") }
                             })
                             GaliaisMenuRow("重置终端状态 (RIS)", icon = GaliaisIcons.Refresh, enabled = focusedSession != null, onClick = {
-                                showMoreMenu = false
+                                ui.showMoreMenu = false
                                 focusedSession?.let { s ->
                                     scrollOffsets[s.id] = 0
                                     s.clearInputDraft()
@@ -1046,27 +1029,27 @@ fun TerminalSheet(
                                     app.conversations.notify("已重置终端画布与解析状态")
                                 }
                             })
-                            Hairline(Modifier.padding(vertical = 2.dp))
-                            GaliaisMenuRow(if (showCommandBar) "隐藏命令输入栏" else "显示命令输入栏", icon = GaliaisIcons.Edit, onClick = { showMoreMenu = false; showCommandBar = !showCommandBar })
+                            MenuDivider()
+                            GaliaisMenuRow(if (showCommandBar) "隐藏命令输入栏" else "显示命令输入栏", icon = GaliaisIcons.Edit, onClick = { ui.showMoreMenu = false; showCommandBar = !showCommandBar })
                             GaliaisMenuRow(if (deckExpanded) "收起底部扩展副栏" else "展开符号 / F1–F12 扩展副栏", icon = GaliaisIcons.Keyboard, onClick = {
-                                showMoreMenu = false
+                                ui.showMoreMenu = false
                                 deckExpanded = !deckExpanded
                                 termPrefs.edit().putBoolean("extra_deck_expanded_v3", deckExpanded).apply()
                             })
                             GaliaisMenuRow(if (keepScreenOn) "关闭屏幕常亮" else "开启屏幕常亮", icon = GaliaisIcons.Sun, onClick = {
-                                showMoreMenu = false
+                                ui.showMoreMenu = false
                                 keepScreenOn = !keepScreenOn
                                 termPrefs.edit().putBoolean("keep_screen_on", keepScreenOn).apply()
                             })
                             if (focusedSession != null) {
                                 GaliaisMenuRow("原位重连 (${focusedDims.first}×${focusedDims.second})", icon = GaliaisIcons.Refresh, onClick = {
-                                    showMoreMenu = false
+                                    ui.showMoreMenu = false
                                     reconnectSession(focusedSession.id)
                                 })
                             }
                             if (sessions.isNotEmpty()) {
-                                Hairline(Modifier.padding(vertical = 2.dp))
-                                GaliaisMenuRow("结束全部终端 (${sessions.size})", icon = GaliaisIcons.Trash, danger = true, onClick = { showMoreMenu = false; confirmEndAll = true })
+                                MenuDivider()
+                                GaliaisMenuRow("结束全部终端 (${sessions.size})", icon = GaliaisIcons.Trash, danger = true, onClick = { ui.showMoreMenu = false; ui.confirmEndAll = true })
                             }
                         }
                     }
@@ -1078,15 +1061,15 @@ fun TerminalSheet(
             if (showSearchBar) {
                 TerminalSearchBar(
                     scheme = scheme,
-                    query = searchQuery,
-                    options = searchOptions,
-                    matchCount = searchMatches.size,
-                    activeIndex = searchActiveIdx,
-                    onQueryChange = { searchQuery = it },
-                    onOptionsChange = { searchOptions = it },
-                    onPrev = { if (searchMatches.isNotEmpty()) jumpToSearchMatch((searchActiveIdx - 1 + searchMatches.size) % searchMatches.size) },
-                    onNext = { if (searchMatches.isNotEmpty()) jumpToSearchMatch((searchActiveIdx + 1) % searchMatches.size) },
-                    onClose = { showSearchBar = false; searchQuery = "" },
+                    query = ui.searchQuery,
+                    options = ui.searchOptions,
+                    matchCount = ui.searchMatches.size,
+                    activeIndex = ui.searchActiveIdx,
+                    onQueryChange = { ui.searchQuery = it },
+                    onOptionsChange = { ui.searchOptions = it },
+                    onPrev = { if (ui.searchMatches.isNotEmpty()) jumpToSearchMatch((ui.searchActiveIdx - 1 + ui.searchMatches.size) % ui.searchMatches.size) },
+                    onNext = { if (ui.searchMatches.isNotEmpty()) jumpToSearchMatch((ui.searchActiveIdx + 1) % ui.searchMatches.size) },
+                    onClose = { showSearchBar = false; ui.searchQuery = "" },
                 )
             }
 
@@ -1114,14 +1097,14 @@ fun TerminalSheet(
                 }
             }
 
-            errorBanner?.let { msg ->
+            ui.errorBanner?.let { msg ->
                 Row(
                     Modifier.fillMaxWidth().background(chromePalette.dangerSurface).padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(msg, Modifier.weight(1f), color = chromePalette.danger, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    CompactActionButton(text = "关闭", ghost = true, onClick = { errorBanner = null })
+                    CompactActionButton(text = "关闭", ghost = true, onClick = { ui.errorBanner = null })
                 }
             }
 
@@ -1169,24 +1152,24 @@ fun TerminalSheet(
                         unifiedImeView = v
                         v.modifiers = stickyModifiers
                         v.inputEnabled = usable && !showSearchBar
-                        v.onComposingChanged = { composingText = it }
+                        v.onComposingChanged = { ui.composingText = it }
                         v.onDispatchKey = { key, ctrl, alt, shift ->
-                            inputTargets().forEach { t ->
+                            inputTargets().map { t ->
                                 scrollOffsets[t.id] = 0
                                 t.engine.sendKey(key, ctrl = ctrl, alt = alt, shift = shift)
-                            }
+                            }.let { results -> results.isNotEmpty() && results.all { it } }
                         }
                         v.onDispatchChar = { cp, ctrl, alt ->
-                            inputTargets().forEach { t ->
+                            inputTargets().map { t ->
                                 scrollOffsets[t.id] = 0
                                 t.engine.sendChar(cp, ctrl = ctrl, alt = alt)
-                            }
+                            }.let { results -> results.isNotEmpty() && results.all { it } }
                         }
                         v.onDispatchText = { txt ->
-                            inputTargets().forEach { t ->
+                            inputTargets().map { t ->
                                 scrollOffsets[t.id] = 0
                                 t.engine.sendText(txt)
-                            }
+                            }.let { results -> results.isNotEmpty() && results.all { it } }
                         }
                         v.onInputSent = {
                             latestFocused?.let { s -> if ((scrollOffsets[s.id] ?: 0) != 0) scrollOffsets[s.id] = 0 }
@@ -1194,12 +1177,12 @@ fun TerminalSheet(
                         v.onShortcut = { action ->
                             when (action) {
                                 "copy" -> latestFocused?.let { s ->
-                                    val txt = s.engine.extractAllVisible(scrollOffsets[s.id] ?: 0)
+                                    val txt = s.engine.extractAllVisible(scrollOffsets[s.id] ?: 0, manager.secretRedactionMode.value != com.galiais.agent.engine.terminal.SecretRedactionMode.OFF)
                                     if (txt.isNotEmpty()) copyToClipboard(txt, "已复制当前屏幕内容")
                                 }
                                 "paste" -> triggerPaste()
-                                "search" -> { showSearchBar = !showSearchBar; if (!showSearchBar) searchQuery = "" }
-                                "history" -> showHistorySheet = true
+                                "search" -> { showSearchBar = !showSearchBar; if (!showSearchBar) ui.searchQuery = "" }
+                                "history" -> ui.showHistorySheet = true
                                 "zoom_in" -> updateFontSize(preferredFontSizeSp + 0.5f, fromPinch = true)
                                 "zoom_out" -> updateFontSize(preferredFontSizeSp - 0.5f, fromPinch = true)
                                 "zoom_reset" -> {
@@ -1257,13 +1240,13 @@ fun TerminalSheet(
                                 minContrastEnabled = minContrastEnabled,
                                 semanticHighlightEnabled = semanticHighlightEnabled,
                                 secretRedactionMode = secretRedactionMode,
-                                visualBellPulse = if (isFocused) visualBellPulse else 0,
+                                visualBellPulse = if (isFocused) ui.visualBellPulse else 0,
                                 inputEnabled = st == TermSessionStatus.RUNNING,
                                 focusedPane = isFocused,
-                                searchMatches = if (isFocused) searchMatches else emptyList(),
-                                activeSearchIndex = if (isFocused) searchActiveIdx else 0,
+                                searchMatches = if (isFocused) ui.searchMatches else emptyList(),
+                                activeSearchIndex = if (isFocused) ui.searchActiveIdx else 0,
                                 scrollOffsetLines = scrollOffsets[sess.id] ?: 0,
-                                composingText = if (isFocused) composingText else "",
+                                composingText = if (isFocused) ui.composingText else "",
                                 onScrollOffsetChange = { scrollOffsets[sess.id] = it },
                                 onFontSizePinch = { nextSp -> updateFontSize(nextSp, fromPinch = true) },
                                 onCopyText = { copyToClipboard(it) },
@@ -1359,21 +1342,21 @@ fun TerminalSheet(
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 if (runtime.ready) PrimaryPillButton("新建本地终端", onClick = { openNewLocal(cwd) })
                                 else SecondaryPillButton("启动本地环境", enabled = runtime.bound && !runtime.busy, onClick = app.runtime::start)
-                                PrimaryPillButton("快捷连 SSH", onClick = { showQuickConnect = true })
+                                PrimaryPillButton("快捷连 SSH", onClick = { ui.showQuickConnect = true })
                             }
                         }
                     }
                 }
 
                 // 零高度抖动 PSReadLine 悬浮预测建议胶囊（位于视口内部底部，绝不改变终端行列尺寸）
-                val activeDraft = if (showCommandBar && commandLine.isNotBlank()) commandLine else focusedLiveDraft
+                val activeDraft = if (showCommandBar && ui.commandLine.isNotBlank()) ui.commandLine else focusedLiveDraft
                 if (usable && prediction != null && prediction.length > activeDraft.trimStart().length) {
                     PsReadLineOverlayPill(
                         scheme = scheme,
                         liveDraft = activeDraft,
                         prediction = prediction,
                         onAccept = { full ->
-                            if (showCommandBar && commandLine.isNotBlank()) commandLine = full
+                            if (showCommandBar && ui.commandLine.isNotBlank()) ui.commandLine = full
                             else inputTargets().forEach { it.acceptPrediction(full) }
                         },
                         modifier = Modifier.align(Alignment.BottomCenter),
@@ -1381,12 +1364,12 @@ fun TerminalSheet(
                 }
 
                 // 终端内置硬件加速悬浮画中画 / 全屏视频播放器（支持边看边输入，兼容 OSC 1338 / 点击链接 / 手动输入）
-                activeVideo?.let { src ->
+                ui.activeVideo?.let { src ->
                     TerminalVideoPlayerOverlay(
                         app = app,
                         source = src,
                         scheme = scheme,
-                        onDismiss = { activeVideo = null },
+                        onDismiss = { ui.activeVideo = null },
                     )
                 }
             }
@@ -1397,24 +1380,24 @@ fun TerminalSheet(
                 usable = usable,
                 imeOpen = isImeOpen,
                 deckExpanded = deckExpanded,
-                deckSubPage = deckSubPage,
+                deckSubPage = ui.deckSubPage,
                 showCommandBar = showCommandBar,
-                commandLine = commandLine,
-                onCommandLineChange = { commandLine = it },
+                commandLine = ui.commandLine,
+                onCommandLineChange = { ui.commandLine = it },
                 onSubmitCommandLine = ::submitCommandLine,
                 onHistoryPrev = {
                     if (history.isNotEmpty()) {
-                        historyCursor = (historyCursor + 1).coerceAtMost(history.lastIndex)
-                        commandLine = history[historyCursor]
+                        ui.historyCursor = (ui.historyCursor + 1).coerceAtMost(history.lastIndex)
+                        ui.commandLine = history[ui.historyCursor]
                     }
                 },
                 onHistoryNext = {
-                    if (historyCursor > 0) {
-                        historyCursor -= 1
-                        commandLine = history[historyCursor]
+                    if (ui.historyCursor > 0) {
+                        ui.historyCursor -= 1
+                        ui.commandLine = history[ui.historyCursor]
                     } else {
-                        historyCursor = -1
-                        commandLine = ""
+                        ui.historyCursor = -1
+                        ui.commandLine = ""
                     }
                 },
                 modifiers = stickyModifiers,
@@ -1422,7 +1405,7 @@ fun TerminalSheet(
                     deckExpanded = !deckExpanded
                     termPrefs.edit().putBoolean("extra_deck_expanded_v3", deckExpanded).apply()
                 },
-                onSelectSubPage = { deckSubPage = it },
+                onSelectSubPage = { ui.deckSubPage = it },
                 onDispatchKey = { key ->
                     val targets = inputTargets()
                     if (targets.isEmpty()) return@TerminalExtraKeysDock
@@ -1457,13 +1440,13 @@ fun TerminalSheet(
                         unifiedImeView?.focusAndShowIme()
                     }
                 },
-                onOpenSnippets = { showSnippets = true },
-                onOpenHistory = { showHistorySheet = true },
+                onOpenSnippets = { ui.showSnippets = true },
+                onOpenHistory = { ui.showHistorySheet = true },
             )
         }
 
         // 浮层与确认弹窗
-        if (showAppearance) {
+        if (ui.showAppearance) {
             TerminalAppearanceSheet(
                 currentTheme = scheme,
                 currentCursor = cursorStyle,
@@ -1489,70 +1472,68 @@ fun TerminalSheet(
                 onToggleVisualBell = manager::setVisualBellEnabled,
                 onFontDelta = { d -> updateFontSize(preferredFontSizeSp + d) },
                 onFontReset = { manager.setPreferredFontSizeSp(TerminalLayoutCalculator.DEFAULT_FONT_SIZE_SP) },
-                onDismiss = { showAppearance = false },
+                onDismiss = { ui.showAppearance = false },
             )
         }
-        if (showHistorySheet) {
+        if (ui.showHistorySheet) {
             TerminalHistorySearchSheet(
                 scheme = scheme,
                 history = history,
                 onFill = { cmd ->
-                    showHistorySheet = false
+                    ui.showHistorySheet = false
                     inputTargets().forEach { t ->
                         scrollOffsets[t.id] = 0
                         t.engine.sendText(cmd)
                     }
                 },
                 onRun = { cmd ->
-                    showHistorySheet = false
+                    ui.showHistorySheet = false
                     val targets = inputTargets()
                     if (targets.isNotEmpty()) {
                         runWithSafeGuard(cmd, targets.any { it.isSsh }) {
-                            manager.recordCommandHistory(cmd)
                             targets.forEach { t ->
                                 scrollOffsets[t.id] = 0
-                                t.engine.notifyCommandSubmitted(cmd)
                                 t.sendUserRaw(cmd + "\r")
                             }
                         }
                     }
                 },
-                onDismiss = { showHistorySheet = false },
+                onDismiss = { ui.showHistorySheet = false },
             )
         }
-        pendingDangerAction?.let { (warn, proceed) ->
+        ui.pendingDangerAction?.let { (warn, proceed) ->
             GaliaisConfirmDialog(
                 title = "高危命令拦截：${warn.title}",
                 message = "${warn.reason}\n\n确认仍要在当前终端执行吗？",
                 confirmText = "确认执行",
                 danger = true,
-                onConfirm = { pendingDangerAction = null; proceed() },
-                onDismiss = { pendingDangerAction = null },
+                onConfirm = { ui.pendingDangerAction = null; proceed() },
+                onDismiss = { ui.pendingDangerAction = null },
             )
         }
-        openingEditorFile?.let { (ref, line) ->
+        ui.openingEditorFile?.let { (ref, line) ->
             CodeEditorDialog(
                 app = app,
                 fileRef = ref,
                 initialLine = line,
-                onDismiss = { openingEditorFile = null },
+                onDismiss = { ui.openingEditorFile = null },
             )
         }
-        openingRichViewerFile?.let { ref ->
+        ui.openingRichViewerFile?.let { ref ->
             UniversalFileViewerDialog(
                 app = app,
                 fileRef = ref,
                 siblingImages = listOf(ref),
-                onOpenInEditor = { r -> openingRichViewerFile = null; openingEditorFile = r to null },
+                onOpenInEditor = { r -> ui.openingRichViewerFile = null; ui.openingEditorFile = r to null },
                 onSaveExternal = { app.conversations.notify("请在文件页导出：${it.name}") },
                 onExtracted = { app.conversations.notify("解压完成") },
-                onDismiss = { openingRichViewerFile = null },
+                onDismiss = { ui.openingRichViewerFile = null },
             )
         }
-        if (showMediaUrlDialog) {
+        if (ui.showMediaUrlDialog) {
             var mediaInput by remember { mutableStateOf("") }
             GaliaisAlertDialog(
-                onDismissRequest = { showMediaUrlDialog = false },
+                onDismissRequest = { ui.showMediaUrlDialog = false },
                 title = "播放视频或渲染媒体",
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1576,38 +1557,38 @@ fun TerminalSheet(
                 confirmButton = {
                     CompactActionButton(text = "立即播放/渲染", ghost = true, enabled = mediaInput.isNotBlank(), onClick = {
                             val src = mediaInput.trim()
-                            showMediaUrlDialog = false
+                            ui.showMediaUrlDialog = false
                             openTerminalMediaInput(src)
                         })
                 },
-                dismissButton = { CompactActionButton(text = "取消", ghost = true, onClick = { showMediaUrlDialog = false }) },
+                dismissButton = { CompactActionButton(text = "取消", ghost = true, onClick = { ui.showMediaUrlDialog = false }) },
             )
         }
-        pasteDraft?.let { draft ->
+        ui.pasteDraft?.let { draft ->
             GaliaisConfirmDialog(
                 title = "粘贴多行内容？",
                 message = "包含换行符（共 ${draft.length} 字），将在终端中逐行执行：\n\n${draft.take(260)}",
                 confirmText = "粘贴",
                 onConfirm = {
                     val targets = inputTargets()
-                    pasteDraft = null
+                    ui.pasteDraft = null
                     runWithSafeGuard(draft, targets.any { it.isSsh }) {
                         targets.forEach { it.engine.sendPaste(draft) }
                     }
                 },
-                onDismiss = { pasteDraft = null },
+                onDismiss = { ui.pasteDraft = null },
             )
         }
-        confirmEndTarget?.let { target ->
+        ui.confirmEndTarget?.let { target ->
             GaliaisConfirmDialog(
-                title = if (returnAfterClose) "返回聊天？" else "结束终端「${target.title}」？",
-                message = if (returnAfterClose) "继续在聊天页编辑需要结束此 Codex 终端。终端中正在执行的任务会中断。" else "该会话正在运行，关闭后将断开当前连接。",
-                confirmText = if (returnAfterClose) "结束并返回" else "结束",
+                title = if (ui.returnAfterClose) "返回聊天？" else "结束终端「${target.title}」？",
+                message = if (ui.returnAfterClose) "继续在聊天页编辑需要结束此 Codex 终端。终端中正在执行的任务会中断。" else "该会话正在运行，关闭后将断开当前连接。",
+                confirmText = if (ui.returnAfterClose) "结束并返回" else "结束",
                 danger = true,
                 onConfirm = {
-                    confirmEndTarget = null
-                    if (returnAfterClose) {
-                        returnAfterClose = false
+                    ui.confirmEndTarget = null
+                    if (ui.returnAfterClose) {
+                        ui.returnAfterClose = false
                         terminalScope.launch {
                             try {
                                 manager.finishConversationTerminal(target)
@@ -1615,22 +1596,22 @@ fun TerminalSheet(
                             } catch (cancel: kotlinx.coroutines.CancellationException) {
                                 throw cancel
                             } catch (error: Exception) {
-                                errorBanner = error.message
+                                ui.errorBanner = error.message
                             }
                         }
                     } else closeSession(target.id)
                 },
-                onDismiss = { confirmEndTarget = null; returnAfterClose = false },
+                onDismiss = { ui.confirmEndTarget = null; ui.returnAfterClose = false },
             )
         }
-        if (confirmEndAll) {
+        if (ui.confirmEndAll) {
             GaliaisConfirmDialog(
                 title = "结束全部 ${sessions.size} 个终端？",
                 message = "将断开所有本地及 SSH 终端会话。",
                 confirmText = "全部结束",
                 danger = true,
                 onConfirm = {
-                    confirmEndAll = false
+                    ui.confirmEndAll = false
                     manager.closeAllSessions()
                     scrollOffsets.clear()
                     selectedId = null
@@ -1639,33 +1620,31 @@ fun TerminalSheet(
                     zoomedPaneIndex = -1
                     broadcastInput = false
                 },
-                onDismiss = { confirmEndAll = false },
+                onDismiss = { ui.confirmEndAll = false },
             )
         }
-        if (showQuickConnect) {
+        if (ui.showQuickConnect) {
             QuickConnectSshDialog(
                 availableKeys = sshKeys,
-                onDismiss = { showQuickConnect = false },
+                onDismiss = { ui.showQuickConnect = false },
                 onConnect = { host, save, pwd ->
-                    showQuickConnect = false
+                    ui.showQuickConnect = false
                     if (save) runCatching { app.envSsh.upsertSshHost(host, pwd) }
                     openNewSsh(host)
                 },
             )
         }
-        if (showSnippets) {
+        if (ui.showSnippets) {
             TerminalSnippetsSheet(
                 snippets = snippets,
                 onSend = { sn ->
-                    showSnippets = false
+                    ui.showSnippets = false
                     val payload = if (sn.autoEnter) sn.command + "\r" else sn.command
                     val targets = inputTargets()
                     if (targets.isNotEmpty()) {
                         runWithSafeGuard(sn.command, targets.any { it.isSsh }) {
-                            if (sn.autoEnter) manager.recordCommandHistory(sn.command)
                             targets.forEach { t ->
                                 scrollOffsets[t.id] = 0
-                                if (sn.autoEnter) t.engine.notifyCommandSubmitted(sn.command)
                                 t.sendUserRaw(payload)
                             }
                         }
@@ -1673,25 +1652,25 @@ fun TerminalSheet(
                 },
                 onSave = manager::saveSnippet,
                 onDelete = manager::deleteSnippet,
-                onDismiss = { showSnippets = false },
+                onDismiss = { ui.showSnippets = false },
             )
         }
-        sftpHost?.let { host ->
+        ui.sftpHost?.let { host ->
             SftpBrowserSheet(
                 app = app,
                 host = host,
                 files = files,
                 localDefaultDir = appSettings.defaultCwd,
                 onOpenTerminalAt = { remotePath ->
-                    sftpHost = null
+                    ui.sftpHost = null
                     openNewSsh(host.copy(defaultPath = remotePath))
                 },
-                onDismiss = { sftpHost = null },
+                onDismiss = { ui.sftpHost = null },
             )
         }
-        detectedUrls?.let { urls ->
+        ui.detectedUrls?.let { urls ->
             GaliaisAlertDialog(
-                onDismissRequest = { detectedUrls = null },
+                onDismissRequest = { ui.detectedUrls = null },
                 title = "终端中的链接 (${urls.size})",
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1703,21 +1682,54 @@ fun TerminalSheet(
                                 color = scheme.accentColor,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth().clickable { detectedUrls = null; openExternalUrl(u) }.padding(vertical = 4.dp),
+                                modifier = Modifier.fillMaxWidth().clickable { ui.detectedUrls = null; openExternalUrl(u) }.padding(vertical = 4.dp),
                             )
                         }
                     }
                 },
-                confirmButton = { CompactActionButton(text = "关闭", ghost = true, onClick = { detectedUrls = null }) },
+                confirmButton = { CompactActionButton(text = "关闭", ghost = true, onClick = { ui.detectedUrls = null }) },
             )
         }
         PluginSlotOverlayHost(
             app = app,
             cwd = focusedSession?.cwd ?: cwd,
-            openingSurface = openingPluginSurface,
-            openingPanel = openingPluginPanel,
-            onOpenSurface = { openingPluginSurface = it },
-            onOpenPanel = { openingPluginPanel = it },
+            openingSurface = ui.openingPluginSurface,
+            openingPanel = ui.openingPluginPanel,
+            onOpenSurface = { ui.openingPluginSurface = it },
+            onOpenPanel = { ui.openingPluginPanel = it },
         )
     }
+}
+
+/** 终端浮层的纯 UI 状态：独立于组合 lambda 的捕获列表，避免单个方法寄存器超限。 */
+private class TerminalSheetUiState {
+    var deckSubPage by mutableStateOf(ExtraKeysSubPage.SYMBOLS_NAV)
+    var searchQuery by mutableStateOf("")
+    var searchOptions by mutableStateOf(TerminalSearchOptions())
+    var searchMatches by mutableStateOf(emptyList<TerminalSearchMatch>())
+    var searchActiveIdx by mutableIntStateOf(0)
+    var commandLine by mutableStateOf("")
+    var composingText by mutableStateOf("")
+    var historyCursor by mutableIntStateOf(-1)
+    var showNewMenu by mutableStateOf(false)
+    var showMoreMenu by mutableStateOf(false)
+    var showAppearance by mutableStateOf(false)
+    var showHistorySheet by mutableStateOf(false)
+    var showQuickConnect by mutableStateOf(false)
+    var showSnippets by mutableStateOf(false)
+    var sftpHost by mutableStateOf(null as SshHostConfig?)
+    var detectedUrls by mutableStateOf(null as List<String>?)
+    var confirmEndTarget by mutableStateOf(null as LiveTerminalSession?)
+    var returnAfterClose by mutableStateOf(false)
+    var confirmEndAll by mutableStateOf(false)
+    var pasteDraft by mutableStateOf(null as String?)
+    var pendingDangerAction by mutableStateOf(null as Pair<TerminalDangerWarning, () -> Unit>?)
+    var openingEditorFile by mutableStateOf(null as Pair<FileRef, Int?>?)
+    var activeVideo by mutableStateOf(null as TerminalVideoSource?)
+    var openingRichViewerFile by mutableStateOf(null as FileRef?)
+    var showMediaUrlDialog by mutableStateOf(false)
+    var visualBellPulse by mutableIntStateOf(0)
+    var errorBanner by mutableStateOf(null as String?)
+    var openingPluginSurface by mutableStateOf(null as Pair<String, String>?)
+    var openingPluginPanel by mutableStateOf(null as Pair<String, com.galiais.agent.engine.ChatArtifact>?)
 }

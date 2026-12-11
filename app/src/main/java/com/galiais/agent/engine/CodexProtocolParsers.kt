@@ -399,17 +399,26 @@ internal fun parseCodexHookStarted(params: JSONObject): Pair<String?, String> {
 
 internal fun parseCodexPlugins(listRes: JSONObject, installedRes: JSONObject?): List<CodexPluginSummary> {
     val installedIds = mutableSetOf<String>()
+    val enabledOverrides = mutableMapOf<String, Boolean>()
     fun collectInstalled(res: JSONObject?) {
         if (res == null) return
         res.optJSONArray("marketplaces")?.objects()?.forEach { mp ->
             mp.arr("plugins").objects().forEach { p ->
-                if (p.optBoolean("installed", true)) {
-                    (p.str("id") ?: p.str("name"))?.let { installedIds += it }
+                val pid = p.str("id") ?: p.str("name")
+                if (p.optBoolean("installed", true) && pid != null) {
+                    installedIds += pid
+                }
+                if (pid != null && p.has("enabled")) {
+                    enabledOverrides[pid] = p.optBoolean("enabled", true)
                 }
             }
         }
         res.optJSONArray("data")?.objects()?.forEach { p ->
-            (p.str("id") ?: p.str("name"))?.let { installedIds += it }
+            val pid = p.str("id") ?: p.str("name")
+            if (pid != null) {
+                installedIds += pid
+                if (p.has("enabled")) enabledOverrides[pid] = p.optBoolean("enabled", true)
+            }
         }
     }
     collectInstalled(installedRes)
@@ -432,13 +441,21 @@ internal fun parseCodexPlugins(listRes: JSONObject, installedRes: JSONObject?): 
                     ?: p.str("description").orEmpty()
                 val version = p.str("localVersion")?.takeIf { it.isNotBlank() }
                     ?: p.str("version").orEmpty()
+                val category = iface?.str("category") ?: p.str("category").orEmpty()
+                val isInstalled = id in installedIds || pluginName in installedIds || p.optBoolean("installed", false)
+                val isEnabled = enabledOverrides[id]
+                    ?: enabledOverrides[pluginName]
+                    ?: p.optBoolean("enabled", true)
                 out += CodexPluginSummary(
                     id = id,
                     name = displayName,
                     description = desc,
-                    installed = id in installedIds || pluginName in installedIds || p.optBoolean("installed", false),
+                    installed = isInstalled,
+                    enabled = isEnabled,
                     version = version,
                     pluginName = pluginName,
+                    marketplaceName = mpName.orEmpty(),
+                    category = category,
                     marketplacePath = mpPath,
                     remoteMarketplaceName = if (mpPath == null) mpName else null,
                 )
@@ -456,11 +473,61 @@ internal fun parseCodexPlugins(listRes: JSONObject, installedRes: JSONObject?): 
             name = p.str("displayName") ?: pluginName,
             description = p.str("description").orEmpty(),
             installed = id in installedIds || p.optBoolean("installed", false),
+            enabled = enabledOverrides[id] ?: p.optBoolean("enabled", true),
             version = p.str("version").orEmpty(),
             pluginName = pluginName,
         )
     }
     return out
+}
+
+internal fun parseCodexPluginDetail(res: JSONObject?): CodexPluginDetail? {
+    val root = res?.obj("plugin") ?: res ?: return null
+    val summary = root.obj("summary") ?: root
+    val id = summary.str("id") ?: summary.str("name") ?: return null
+    val iface = summary.obj("interface")
+    val name = iface?.str("displayName")?.takeIf { it.isNotBlank() } ?: summary.str("name") ?: id
+    val desc = root.str("description")?.takeIf { it.isNotBlank() }
+        ?: iface?.str("longDescription")?.takeIf { it.isNotBlank() }
+        ?: iface?.str("shortDescription").orEmpty()
+    val skills = root.optJSONArray("skills")?.objects().orEmpty().mapNotNull { it.str("name") ?: it.str("id") }
+    val mcpServers = buildList {
+        root.optJSONArray("mcpServers")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                when (item) {
+                    is String -> if (item.isNotBlank()) add(item)
+                    is JSONObject -> (item.str("name") ?: item.str("id"))?.let(::add)
+                }
+            }
+        }
+    }
+    val hooks = root.optJSONArray("hooks")?.objects().orEmpty().mapNotNull { it.str("event") ?: it.str("name") }
+    val apps = root.optJSONArray("apps")?.objects().orEmpty().mapNotNull { it.str("name") ?: it.str("id") }
+    return CodexPluginDetail(
+        id = id,
+        name = name,
+        description = desc,
+        skills = skills.distinct(),
+        mcpServers = mcpServers.distinct(),
+        hooks = hooks.distinct(),
+        apps = apps.distinct(),
+    )
+}
+
+internal fun parseCodexApps(res: JSONObject?): List<CodexAppSummary> {
+    if (res == null) return emptyList()
+    return res.arr("data").objects().mapNotNull { a ->
+        val id = a.str("id") ?: return@mapNotNull null
+        CodexAppSummary(
+            id = id,
+            name = a.str("name")?.takeIf { it.isNotBlank() } ?: id,
+            description = a.str("description").orEmpty(),
+            isAccessible = a.optBoolean("isAccessible", false),
+            isEnabled = a.optBoolean("isEnabled", true),
+            installUrl = a.str("installUrl")?.takeIf { it.isNotBlank() },
+        )
+    }
 }
 
 internal fun summarizeCodexGuardianAction(action: JSONObject?, review: JSONObject?): String {

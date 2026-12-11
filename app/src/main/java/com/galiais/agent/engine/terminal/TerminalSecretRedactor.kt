@@ -51,34 +51,41 @@ object TerminalSecretRedactor {
         Rule("Phone Number", Regex("""\b(?:\+\d{1,2}\s)?\(?\d{3}\)?[\s.\-]\d{3}[\s.\-]\d{4}\b""")),
     )
 
-    fun findInRow(absRow: Int, row: TerminalRow): List<TerminalSecretSpan> {
-        val (text, startCols, endCols) = row.toStringWithColMap()
-        if (text.length < 7) return emptyList()
-        val raw = ArrayList<TerminalSecretSpan>(2)
-        for (rule in RULES) {
-            for (m in rule.regex.findAll(text)) {
-                val sc = startCols[m.range.first.coerceIn(0, startCols.lastIndex)]
-                val ec = endCols[m.range.last.coerceIn(0, endCols.lastIndex)]
-                raw += TerminalSecretSpan(sc, ec, rule.name, "$absRow:$sc:$ec")
+    fun findInRow(absRow: Int, row: TerminalRow): List<TerminalSecretSpan> =
+        findLogicalLine(absRow, listOf(row))[absRow].orEmpty()
+
+    /** Each match is scanned once, then split only at physical row boundaries. */
+    internal fun findLogicalLine(firstRow: Int, rows: List<TerminalRow>): Map<Int, List<TerminalSecretSpan>> {
+        val parts = rows.map { it.toStringWithColMap() }
+        val offsets = IntArray(parts.size + 1)
+        val text = buildString {
+            for ((i, part) in parts.withIndex()) {
+                append(part.first)
+                offsets[i + 1] = length
             }
         }
-        if (raw.size <= 1) return raw
-        raw.sortWith(compareBy<TerminalSecretSpan> { it.startCol }.thenByDescending { it.endCol })
-        val merged = ArrayList<TerminalSecretSpan>(raw.size)
-        var cur = raw[0]
-        for (i in 1 until raw.size) {
-            val nxt = raw[i]
-            if (nxt.startCol <= cur.endCol) {
-                if (nxt.endCol > cur.endCol) {
-                    cur = cur.copy(endCol = nxt.endCol, key = "$absRow:${cur.startCol}:${nxt.endCol}")
-                }
-            } else {
-                merged += cur
-                cur = nxt
+        val hits = RULES.flatMap { rule -> rule.regex.findAll(text).map { it.range to rule.name }.toList() }
+            .sortedBy { it.first.first }
+        val result = mutableMapOf<Int, MutableList<TerminalSecretSpan>>()
+        var i = 0
+        var row = 0
+        while (i < hits.size) {
+            val (range, name) = hits[i++]
+            var last = range.last
+            while (i < hits.size && hits[i].first.first <= last) last = maxOf(last, hits[i++].first.last)
+            while (offsets[row + 1] <= range.first) row++
+            val key = "$firstRow:${range.first}:$last"
+            var r = row
+            while (r < parts.size && offsets[r] <= last) {
+                val begin = maxOf(0, range.first - offsets[r])
+                val end = minOf(parts[r].first.lastIndex, last - offsets[r])
+                if (begin <= end) result.getOrPut(firstRow + r) { mutableListOf() }.add(
+                    TerminalSecretSpan(parts[r].second[begin], parts[r].third[end], name, key)
+                )
+                r++
             }
         }
-        merged += cur
-        return merged
+        return result
     }
 
     fun redactPlainText(input: String): String {

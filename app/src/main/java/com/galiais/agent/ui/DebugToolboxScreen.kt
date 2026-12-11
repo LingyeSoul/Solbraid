@@ -53,6 +53,7 @@ import com.galiais.agent.engine.debug.DebugCacheBucket
 import com.galiais.agent.engine.debug.DebugContainerInfo
 import com.galiais.agent.engine.debug.DebugHealthCheckItem
 import com.galiais.agent.engine.debug.DebugLogEntry
+import com.galiais.agent.ui.ds.solLazyListEdgeFade
 import com.galiais.agent.engine.debug.DebugMetricCard
 import com.galiais.agent.engine.debug.DebugMetricSnapshot
 import com.galiais.agent.engine.debug.DebugNetworkResult
@@ -340,7 +341,10 @@ fun DebugToolboxScreen(
             Hairline()
 
             // 独立虚拟化内容视口：每模块自带 LazyColumn 与缓存状态，瞬时切换零闪烁
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            val activeListState = cache.listStateFor(
+                if (activeModule in setOf("doctor", "perf", "logs", "proc", "net", "device")) activeModule else "internals",
+            )
+            Box(Modifier.weight(1f).fillMaxWidth().solLazyListEdgeFade(activeListState)) {
                 val activeMetrics = cache.metricsByTarget[activeTarget.id]
                 val activeChecks = cache.healthByTarget[activeTarget.id].orEmpty()
                 val activeLogs = cache.logsByKey["${activeTarget.id}:$selectedLogSource"].orEmpty()

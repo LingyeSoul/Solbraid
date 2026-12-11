@@ -54,6 +54,15 @@ enum class ProviderAuthMode(val id: String, val label: String) {
     }
 }
 
+internal fun providerKeyEntries(pool: List<String>, legacy: String?, meta: List<ProviderKeyMeta>): List<Pair<String, ProviderKeyMeta>> {
+    val source = if (pool.any { it.isNotBlank() }) pool else listOfNotNull(legacy)
+    val entries = source.mapIndexedNotNull { index, raw ->
+        raw.trim().takeIf { it.isNotEmpty() }?.let { it to (meta.getOrNull(index) ?: ProviderKeyMeta()) }
+    }
+    require(entries.distinctBy { it.first }.size == entries.size) { "密钥池含重复密钥" }
+    return entries
+}
+
 /** 单个密钥池条目的非敏感元数据（不包含密钥明文）。 */
 @Immutable
 data class ProviderKeyMeta(
@@ -395,13 +404,11 @@ data class CustomProvider(
         .put("modelProtocols", JSONObject(modelProtocols))
 
     fun toGatewayJson(apiKey: String?, apiKeys: List<String> = emptyList()): JSONObject = toMetadataJson().apply {
-        val mergedKeys = buildList {
-            apiKeys.map { it.trim() }.filter { it.isNotEmpty() }.forEach { if (it !in this) add(it) }
-            apiKey?.trim()?.takeIf { it.isNotEmpty() }?.let { if (it !in this) add(0, it) }
-        }
-        if (mergedKeys.isNotEmpty()) {
-            put("apiKey", mergedKeys.first())
-            put("apiKeys", JSONArray(mergedKeys))
+        val entries = providerKeyEntries(apiKeys, apiKey, keyMeta)
+        if (entries.isNotEmpty()) {
+            put("apiKey", entries.first().first)
+            put("apiKeys", JSONArray(entries.map { it.first }))
+            put("keyMeta", JSONArray().apply { entries.forEach { put(it.second.toJson()) } })
         }
     }
 

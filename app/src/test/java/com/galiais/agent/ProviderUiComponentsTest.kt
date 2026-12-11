@@ -138,7 +138,7 @@ class ProviderUiComponentsTest {
             authMode = ProviderAuthMode.BEARER,
             models = listOf("gpt-5", "claude-sonnet-4-6"),
             headers = mapOf("Authorization" to "Bearer secret-do-not-export", "X-Title" to "Solbraid"),
-            balanceConfig = ProviderBalanceConfig(mode = "custom", url = "https://bill.relay.com/usage", jsonPath = "\$data.quota / 500000"),
+            balanceConfig = ProviderBalanceConfig(mode = "custom", url = "https://api.relay.com/usage", jsonPath = "\$data.quota / 500000"),
         )
         val shareUri = buildProviderShareUri(provider)
         assertFalse("Share link must not contain secret headers", shareUri.contains("secret-do-not-export"))
@@ -148,7 +148,13 @@ class ProviderUiComponentsTest {
         assertEquals("https://api.relay.com/v1", roundTrip.baseUrl)
         assertEquals(listOf("gpt-5", "claude-sonnet-4-6"), roundTrip.models)
         assertEquals("Solbraid", roundTrip.headers["X-Title"])
-        assertEquals("https://bill.relay.com/usage", roundTrip.balanceConfig?.url)
+        assertEquals("https://api.relay.com/usage", roundTrip.balanceConfig?.url)
+        val crossOriginProvider = provider.copy(
+            balanceConfig = ProviderBalanceConfig(mode = "custom", url = "https://bill.relay.com/usage", jsonPath = "\$data.quota / 500000"),
+        )
+        val crossOriginRoundTrip = parseProviderImportUri(buildProviderShareUri(crossOriginProvider))
+        assertNotNull(crossOriginRoundTrip)
+        assertNull("Cross-origin custom balance URL must be rejected on import", crossOriginRoundTrip!!.balanceConfig)
     }
 
     @Test

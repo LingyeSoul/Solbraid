@@ -119,6 +119,7 @@
     "tool-details.mjs",
     "unified-gateway-models.mjs",
     "claude-turn-lifecycle.mjs",
+    "claude-subagents.mjs",
     "prepare-vm-runtime.sh",
     "prepare-proot-runtime.sh",
     "prepare-installer-tools.sh",

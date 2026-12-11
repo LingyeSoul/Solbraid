@@ -8,12 +8,19 @@ import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.PlanStep
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.ExecutionPlanOutput
+import com.galiais.agent.engine.mobile.buildBaselineDexMetadata
 import com.galiais.agent.ui.ChatTimelinePrepCache
 import com.galiais.agent.ui.CodePalettes
 import com.galiais.agent.ui.SyntaxHighlight
 import com.galiais.agent.ui.countChatTimelineRows
 import com.galiais.agent.ui.groupIntoTurnBlocks
 import com.galiais.agent.ui.peekParsedMarkdownCache
+import com.galiais.agent.ui.shouldMountChatTimeline
+import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -204,6 +211,118 @@ class ChatEntryPerfTest {
 
             // 持久化开关状态不一致时不得误命中
             assertNull(store.peekCached(route, persistenceEnabled = false))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun shouldMountChatTimelineDefersColdEntryDuringTransitionAndMountsWarmOrMigratedImmediately() {
+        // 冷进入（重启后首次点进会话）在 260ms 推入转场进行中必须暂缓挂载 LazyColumn，避免转场期主线程卡顿
+        assertFalse(
+            shouldMountChatTimeline(
+                alreadyMounted = false,
+                hasReadyTimeline = true,
+                wasWarmLoadedOnEntry = false,
+                isMigratedRoute = false,
+                navTransitionSettled = false,
+                transitionFallbackElapsed = false,
+            ),
+        )
+        // 转场落稳或安全兜底超时后立即挂载
+        assertTrue(
+            shouldMountChatTimeline(
+                alreadyMounted = false,
+                hasReadyTimeline = true,
+                wasWarmLoadedOnEntry = false,
+                isMigratedRoute = false,
+                navTransitionSettled = true,
+                transitionFallbackElapsed = false,
+            ),
+        )
+        assertTrue(
+            shouldMountChatTimeline(
+                alreadyMounted = false,
+                hasReadyTimeline = true,
+                wasWarmLoadedOnEntry = false,
+                isMigratedRoute = false,
+                navTransitionSettled = false,
+                transitionFallbackElapsed = true,
+            ),
+        )
+        // 热重进（loaded && O(1) 缓存命中）与 Claude 分支迁移路由必须在首帧立刻挂载，零白屏延迟
+        assertTrue(
+            shouldMountChatTimeline(
+                alreadyMounted = false,
+                hasReadyTimeline = true,
+                wasWarmLoadedOnEntry = true,
+                isMigratedRoute = false,
+                navTransitionSettled = false,
+                transitionFallbackElapsed = false,
+            ),
+        )
+        assertTrue(
+            shouldMountChatTimeline(
+                alreadyMounted = false,
+                hasReadyTimeline = true,
+                wasWarmLoadedOnEntry = false,
+                isMigratedRoute = true,
+                navTransitionSettled = false,
+                transitionFallbackElapsed = false,
+            ),
+        )
+        // 已挂载后绝不反向卸载
+        assertTrue(
+            shouldMountChatTimeline(
+                alreadyMounted = true,
+                hasReadyTimeline = false,
+                wasWarmLoadedOnEntry = false,
+                isMigratedRoute = false,
+                navTransitionSettled = false,
+                transitionFallbackElapsed = false,
+            ),
+        )
+    }
+
+    @Test
+    fun buildBaselineDexMetadataExtractsStoredPrimaryProfFromApk() {
+        val dir = Files.createTempDirectory("solbraid-dm-test-").toFile()
+        try {
+            val fakeApk = File(dir, "candidate.apk")
+            val profData = byteArrayOf(0x70, 0x72, 0x6f, 0x00, 1, 2, 3, 4)
+            val profmData = byteArrayOf(0x70, 0x72, 0x6d, 0x00, 5, 6)
+            ZipOutputStream(FileOutputStream(fakeApk)).use { zos ->
+                zos.putNextEntry(ZipEntry("assets/dexopt/baseline.prof"))
+                zos.write(profData)
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("assets/dexopt/baseline.profm"))
+                zos.write(profmData)
+                zos.closeEntry()
+            }
+            val dmFile = File(dir, "candidate.dm")
+            assertTrue(buildBaselineDexMetadata(fakeApk, dmFile))
+            assertTrue(dmFile.isFile)
+            ZipFile(dmFile).use { zip ->
+                val p = zip.getEntry("primary.prof")
+                val pm = zip.getEntry("primary.profm")
+                assertNotNull(p)
+                assertNotNull(pm)
+                assertEquals(ZipEntry.STORED, p!!.method)
+                assertEquals(ZipEntry.STORED, pm!!.method)
+                assertTrue(zip.getInputStream(p).readBytes().contentEquals(profData))
+                assertTrue(zip.getInputStream(pm).readBytes().contentEquals(profmData))
+            }
+
+            // 缺少 baseline.prof 的旧包安全返回 false，不写入空 .dm
+            val plainApk = File(dir, "plain.apk")
+            ZipOutputStream(FileOutputStream(plainApk)).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zos.write(byteArrayOf(1, 2, 3))
+                zos.closeEntry()
+            }
+            val missingDm = File(dir, "plain.dm")
+            assertFalse(buildBaselineDexMetadata(plainApk, missingDm))
+            assertFalse(missingDm.exists())
         } finally {
             dir.deleteRecursively()
         }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
+import com.galiais.agent.ui.ds.solLazyListEdgeFade
 import kotlinx.coroutines.launch
 
 @Composable
@@ -66,8 +68,10 @@ fun LinuxEnvManagerScreen(
             }
         },
     ) {
+        val listState = rememberLazyListState()
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            modifier = Modifier.fillMaxSize().solLazyListEdgeFade(listState),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
         ) {
@@ -157,11 +161,11 @@ fun LinuxEnvManagerScreen(
                             }
                         }
 
-                        if (!st?.progressMessage.isNullOrBlank()) {
-                            Text(st!!.progressMessage, style = MaterialTheme.typography.bodySmall, color = G.accent)
+                        st?.progressMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = G.accent)
                         }
-                        if (!st?.lastError.isNullOrBlank()) {
-                            Text(st!!.lastError, style = MaterialTheme.typography.bodySmall, color = G.danger)
+                        st?.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                            Text(err, style = MaterialTheme.typography.bodySmall, color = G.danger)
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

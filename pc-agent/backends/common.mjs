@@ -1,12 +1,73 @@
 // 跨平台通用文件操作、Shell 执行与主机系统信息模块（Windows / macOS / Linux 共享，零外部依赖）
 import fs from "node:fs/promises";
 import os from "node:os";
+import {createHash} from "node:crypto";
 import path from "node:path";
 import {spawn} from "node:child_process";
 
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_TRANSFER_BYTES = 15 * 1024 * 1024;
 const MAX_SHELL_OUTPUT = 64 * 1024;
+
+const uploads = new Map();
+async function discardUpload(upload) {
+  clearTimeout(upload.timer);
+  try {
+    await upload.handle?.close();
+    if (upload.handle) await fs.rm(upload.part, {force: true});
+  } finally { uploads.delete(upload.id); }
+}
+
+async function writeUploadChunk(target, params) {
+  const {transferId: id, totalSize, offset} = params;
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,96}$/.test(id)) throw new Error("分片缺少有效 transferId");
+  let upload = uploads.get(id);
+  if (upload && (upload.busy || upload.target !== target)) throw new Error("上传标识冲突");
+  if (!upload) {
+    if (params.cancel) return {ok: true};
+    if (offset !== 0 || !params.truncate) throw new Error("上传偏移无效");
+    const part = path.join(path.dirname(target), ".solbraid-upload-" + id + ".part");
+    if (path.basename(target).toLowerCase().startsWith(".solbraid-upload-")) throw new Error("临时文件名保留");
+    upload = {id, target, part, totalSize, offset: 0, hash: createHash("sha256"), sha256: params.sha256};
+    uploads.set(id, upload);
+  }
+  clearTimeout(upload.timer);
+  upload.busy = true;
+  try {
+    if (params.cancel) { await discardUpload(upload); return {ok: true}; }
+    const buf = Buffer.from(String(params.base64 || ""), "base64");
+    const end = offset + buf.length;
+    if (offset !== upload.offset || !Number.isSafeInteger(totalSize) || totalSize !== upload.totalSize ||
+        totalSize > 256 * 1024 * 1024 || buf.length > 2 * 1024 * 1024 || end > totalSize ||
+        (end === totalSize) !== (params.eof === true) || (!buf.length && !params.eof)) throw new Error("分片偏移或长度无效");
+    if (!upload.handle) {
+      await fs.mkdir(path.dirname(target), {recursive: true});
+      upload.handle = await fs.open(upload.part, "wx", 0o600);
+    }
+    const {bytesWritten} = await upload.handle.write(buf, 0, buf.length, offset);
+    if (bytesWritten !== buf.length) throw new Error("分片写入不完整");
+    upload.offset = end;
+    upload.hash.update(buf);
+    if (params.eof) {
+      const digest = upload.hash.digest("hex");
+      if ([upload.sha256, params.sha256].some(hash => hash && digest !== hash.toLowerCase())) throw new Error("上传 SHA-256 不匹配");
+      if ((await upload.handle.stat()).size !== totalSize) throw new Error("上传长度不匹配");
+      await upload.handle.close();
+      await fs.rename(upload.part, target);
+      uploads.delete(id);
+    } else {
+      upload.timer = setTimeout(() => {
+        upload.busy = true;
+        discardUpload(upload).catch(() => {});
+      }, 120_000);
+      upload.timer.unref();
+    }
+    return {ok: true, path: target, offset, bytes: bytesWritten, eof: params.eof};
+  } catch (error) {
+    await discardUpload(upload);
+    throw error;
+  } finally { upload.busy = false; }
+}
 
 export function collectSystemInfo() {
   const cpus = os.cpus() || [];
@@ -114,8 +175,24 @@ function isDangerousDeleteRoot(targetPath) {
   return norm(abs) === norm(root) || norm(abs) === norm(home);
 }
 
-export async function handleFilesAction(params = {}) {
-  const act = String(params.action || "list").trim().toLowerCase();
+const filePolicies = new Map([
+  ...["stat", "list", "read", "read_base64", "read_chunk", "search"].map(action => [action, {tier: "observe", highRisk: false}]),
+  ...["write", "write_base64", "write_chunk"].map(action => [action, {tier: "operate", highRisk: false}]),
+  ["delete", {tier: "admin", highRisk: true}],
+]);
+
+export function normalizeFileAction(value = "list") {
+  const name = typeof value === "string" ? value.trim().toLowerCase() : "";
+  const action = name === "rm" || name === "remove" ? "delete" : name === "write_chunk_atomic" ? "write_chunk" : name;
+  if (!filePolicies.has(action)) throw Object.assign(new Error("未知文件操作"), {status: 400});
+  return action;
+}
+
+export function fileActionPolicy(action) {
+  return filePolicies.get(action);
+}
+
+export async function handleFilesAction(params = {}, act = normalizeFileAction(params.action)) {
   const rawPath = String(params.path || "~");
   const target = rawPath === "~" ? os.homedir()
     : rawPath.startsWith("~/") || rawPath.startsWith("~\\") ? path.resolve(os.homedir(), rawPath.slice(2))
@@ -219,24 +296,7 @@ export async function handleFilesAction(params = {}) {
     return {ok: true, path: target, bytes: buf.length};
   }
 
-  if (act === "write_chunk") {
-    const buf = Buffer.from(String(params.base64 || ""), "base64");
-    if (buf.length > 2 * 1024 * 1024) throw new Error("单分片写入上限 2MB");
-    const offset = Math.max(0, Math.floor(Number(params.offset) || 0));
-    if (offset + buf.length > 256 * 1024 * 1024) throw new Error("流式写入超过 256MB 上限");
-    const truncate = params.truncate === true;
-    await fs.mkdir(path.dirname(target), {recursive: true});
-    const fh = await fs.open(target, truncate ? "w" : "r+").catch(async err => {
-      if (!truncate && err.code === "ENOENT") return await fs.open(target, "w");
-      throw err;
-    });
-    try {
-      if (buf.length > 0) await fh.write(buf, 0, buf.length, offset);
-      return {ok: true, path: target, offset, bytes: buf.length, eof: params.eof === true};
-    } finally {
-      await fh.close();
-    }
-  }
+  if (act === "write_chunk") return writeUploadChunk(target, params);
 
   if (act === "delete") {
     await fs.rm(target, {recursive: true, force: false});

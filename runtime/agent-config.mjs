@@ -9,7 +9,7 @@ const SPECS = {
   codex: {
     global: [".codex/config.toml", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/rules/default.rules", ".codex/hooks.json"],
     project: [".codex/config.toml", ".codex/hooks.json", "AGENTS.md", "AGENTS.override.md"],
-    dirs: [".codex/agents", ".codex/rules", ".codex/prompts", ".codex/skills", ".agents/skills"],
+    dirs: [".codex/agents", ".codex/rules", ".codex/prompts", ".codex/skills", ".codex/plugins", ".agents/skills"],
   },
   claude: {
     global: [".claude/settings.json", ".claude/CLAUDE.md", ".claude/keybindings.json", ".claude.json"],
@@ -42,7 +42,39 @@ const SPECS = {
       ".agents/skills",
     ],
   },
+  pi: {
+    global: [
+      ".pi/agent/settings.json",
+      ".pi/agent/models.json",
+      ".pi/agent/mcp.json",
+      ".pi/agent/keybindings.json",
+      ".pi/agent/AGENTS.md",
+      ".pi/agent/AGENTS.override.md",
+      ".pi/agent/SYSTEM.md",
+    ],
+    project: [".pi/settings.json", ".pi/mcp.json", "AGENTS.md", "AGENTS.override.md"],
+    dirs: [
+      ".pi/agent/extensions",
+      ".pi/agent/skills",
+      ".pi/agent/prompts",
+      ".pi/agent/themes",
+      ".pi/extensions",
+      ".pi/skills",
+      ".pi/prompts",
+      ".agents/skills",
+    ],
+  },
 };
+
+function resolveAgentSpecId(agentId) {
+  const id = String(agentId || "").trim();
+  if (SPECS[id]) return id;
+  if (id.startsWith("cx_")) return "codex";
+  if (id.startsWith("cc_")) return "claude";
+  if (id.startsWith("ag_")) return "antigravity";
+  if (id.startsWith("pi_")) return "pi";
+  return id;
+}
 const MAX_BYTES = 1024 * 1024;
 const locks = new Map();
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -74,16 +106,18 @@ function fieldsOf(value, keys = [], out = [], format = "json") {
 
 export function createAgentConfigStore(home) {
   async function target(params) {
-    const spec = SPECS[params.agentId];
-    if (!spec) throw new Error("仅支持 Codex、Claude Code 和 Antigravity 配置");
+    const specId = resolveAgentSpecId(params.agentId);
+    const spec = SPECS[specId];
+    if (!spec) throw new Error("仅支持 Codex、Claude Code、Antigravity 和 Pi 配置");
     const scope = params.scope === "project" ? "project" : "global";
     const base = scope === "global" ? home : await resolveSafeHomePath(params.cwd, {allowedRoot: home});
     if (!(await fs.stat(base)).isDirectory()) throw new Error("项目目录不存在");
     const relative = String(params.file || "").replace(/\\/g, "/");
     if (path.isAbsolute(relative) || relative.split("/").some(p => !p || p === "." || p === "..")) throw new Error("配置路径无效");
-    if (!spec[scope].includes(relative) && !spec.dirs.some(dir => relative.startsWith(dir + "/"))) throw new Error("请选择此 Agent 的配置文件、规则、命令或子代理目录");
+    if (!spec[scope].includes(relative) && !spec.dirs.some(dir => relative.startsWith(dir + "/"))) throw new Error("请选择此 Agent 的配置文件、规则、命令、扩展或子代理目录");
     const isHookScript = (relative.startsWith(".claude/hooks/") || relative.startsWith(".codex/hooks/") || relative.startsWith(".agents/hooks/")) && /\.(sh|mjs|js|cjs|py)$/i.test(relative);
-    if (!isHookScript && !/\.(json|toml|md|rules|yaml|yml)$/i.test(relative)) throw new Error("不支持的配置文件类型");
+    const isPiExtension = (relative.startsWith(".pi/agent/extensions/") || relative.startsWith(".pi/extensions/")) && /\.(ts|tsx|mjs|js|cjs)$/i.test(relative);
+    if (!isHookScript && !isPiExtension && !/\.(json|toml|md|rules|yaml|yml)$/i.test(relative)) throw new Error("不支持的配置文件类型");
     const file = await resolveSafeHomePath(path.join(base, relative), {allowedRoot: base, allowMissing: true});
     // Do not let a symlink change which configuration the user is editing.
     if (file !== path.join(await fs.realpath(base), relative)) throw new Error("配置文件是符号链接，请直接编辑其实际路径");
@@ -154,7 +188,8 @@ export function createAgentConfigStore(home) {
   }
   return {
     async list(params) {
-      const spec = SPECS[params.agentId];
+      const specId = resolveAgentSpecId(params.agentId);
+      const spec = SPECS[specId];
       if (!spec) throw new Error("未知 Agent");
       const scope = params.scope === "project" ? "project" : "global";
       const base = scope === "global" ? home : await resolveSafeHomePath(params.cwd, {allowedRoot: home});
@@ -166,7 +201,11 @@ export function createAgentConfigStore(home) {
           if (entry.isSymbolicLink()) continue;
           const relative = `${dir}/${entry.name}`;
           if (entry.isDirectory()) await walk(relative, depth + 1);
-          else if (/\.(json|toml|md|rules|yaml|yml)$/i.test(entry.name) || (dir.endsWith("/hooks") && /\.(sh|mjs|js|cjs|py)$/i.test(entry.name))) names.add(relative);
+          else if (
+            /\.(json|toml|md|rules|yaml|yml)$/i.test(entry.name) ||
+            (dir.endsWith("/hooks") && /\.(sh|mjs|js|cjs|py)$/i.test(entry.name)) ||
+            (dir.endsWith("/extensions") && /\.(ts|tsx|mjs|js|cjs)$/i.test(entry.name))
+          ) names.add(relative);
           if (names.size >= 300) break;
         }
       }

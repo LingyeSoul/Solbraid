@@ -5,12 +5,72 @@ import android.content.Context
 import android.content.MutableContextWrapper
 import android.view.MotionEvent
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import java.util.ArrayDeque
 import java.util.Collections
 import java.util.IdentityHashMap
+
+/** All transitions run on the Android UI thread. Weak tombstones let onRelease
+ * follow renderer death without touching or recycling a destroyed instance. */
+internal class WebViewRegistry<T : Any> {
+    private val visible = Collections.newSetFromMap(IdentityHashMap<T, Boolean>())
+    private val destroyed = Collections.newSetFromMap(java.util.WeakHashMap<T, Boolean>())
+
+    fun isDestroyed(view: T) = view in destroyed
+    fun show(view: T) = !isDestroyed(view) && visible.add(view)
+    fun hide(view: T) = visible.remove(view) && visible.isEmpty()
+    fun rendererGone(view: T, destroy: (T) -> Unit, notify: (T) -> Unit): Boolean {
+        if (retire(view)) {
+            destroy(view)
+            notify(view)
+        }
+        return true
+    }
+
+    fun retire(view: T): Boolean {
+        visible.remove(view)
+        return destroyed.add(view)
+    }
+}
+
+internal open class ArtifactWebViewClient(
+    private val onGone: (WebView) -> Unit = {},
+) : WebViewClient() {
+    final override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean =
+        ArtifactWebViewPool.rendererGone(view, onGone)
+}
+
+internal class PreviewRecovery {
+    private var crashes = 0
+    var failed by mutableStateOf(false)
+        private set
+    val sourceOnly get() = crashes >= 2
+
+    fun crashed() {
+        crashes++
+        failed = true
+    }
+    fun retry() {
+        if (!sourceOnly) failed = false
+    }
+}
+
+@Composable
+internal fun PreviewRecoveryCard(recovery: PreviewRecovery) {
+    Column {
+        Text(if (recovery.sourceOnly) "预览进程连续退出，已切换到源码。" else "预览进程已退出。")
+        if (!recovery.sourceOnly) CompactActionButton("重新加载", onClick = recovery::retry)
+    }
+}
 
 /**
  * 聊天内联产物 WebView 轻复用池（对标 ChatGPT `CodeBlockPreviewScope`）：
@@ -21,40 +81,38 @@ import java.util.IdentityHashMap
 internal object ArtifactWebViewPool {
     private const val MAX_POOLED = 2
     private val pool = ArrayDeque<PooledArtifactWebView>(MAX_POOLED)
-    private val activeVisibleWebViews = Collections.newSetFromMap(IdentityHashMap<WebView, Boolean>())
-    private var globalTimersPaused = false
+    private val registry = WebViewRegistry<WebView>()
 
-    /** 统一可见 WebView 计数：仅当全应用可见 WebView 归零时全局暂停 JS 定时器，恢复首个可见实例时成对恢复，杜绝后台 HTML 产物偷跑定时器。 */
     fun onWebViewVisible(view: WebView) {
-        val shouldResumeTimers = synchronized(activeVisibleWebViews) {
-            activeVisibleWebViews.add(view)
-            if (globalTimersPaused) {
-                globalTimersPaused = false
-                true
-            } else {
-                false
-            }
-        }
-        runCatching { view.onResume() }
-        if (shouldResumeTimers) {
-            runCatching { view.resumeTimers() }
+        if (registry.show(view)) {
+            view.resumeTimers()
+            view.onResume()
         }
     }
 
     fun onWebViewHidden(view: WebView) {
-        val shouldPauseTimers = synchronized(activeVisibleWebViews) {
-            val removed = activeVisibleWebViews.remove(view)
-            if (removed && activeVisibleWebViews.isEmpty() && !globalTimersPaused) {
-                globalTimersPaused = true
-                true
-            } else {
-                false
-            }
-        }
-        runCatching { view.onPause() }
-        if (shouldPauseTimers) {
-            runCatching { view.pauseTimers() }
-        }
+        if (registry.isDestroyed(view)) return
+        val lastVisible = registry.hide(view)
+        view.onPause()
+        if (lastVisible) view.pauseTimers()
+    }
+
+    fun rendererGone(view: WebView, onGone: (WebView) -> Unit): Boolean =
+        registry.rendererGone(view, ::detachAndDestroy, onGone)
+
+    fun destroy(view: WebView, vararg bridges: String) {
+        if (registry.isDestroyed(view)) return
+        onWebViewHidden(view)
+        registry.retire(view)
+        bridges.forEach { view.removeJavascriptInterface(it) }
+        view.stopLoading()
+        detachAndDestroy(view)
+    }
+
+    private fun detachAndDestroy(view: WebView) {
+        if (view is PooledArtifactWebView) pool.remove(view)
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.destroy()
     }
 
     class PooledArtifactWebView(
@@ -107,12 +165,13 @@ internal object ArtifactWebViewPool {
     }
 
     fun recycle(view: PooledArtifactWebView) {
+        if (registry.isDestroyed(view) || view in pool) return
         val appCtx = view.context.applicationContext
         onWebViewHidden(view)
         runCatching { (view.parent as? ViewGroup)?.removeView(view) }
         runCatching { view.removeJavascriptInterface("SolbraidInlineBridge") }
         runCatching { view.stopLoading() }
-        runCatching { view.webViewClient = WebViewClient() }
+        view.webViewClient = ArtifactWebViewClient()
         runCatching { view.loadUrl("about:blank") }
         runCatching { view.clearHistory() }
         view.interactiveScrollLock = false
@@ -128,7 +187,7 @@ internal object ArtifactWebViewPool {
             }
         }
         if (!accepted) {
-            runCatching { view.destroy() }
+            destroy(view)
         }
     }
 
@@ -138,9 +197,6 @@ internal object ArtifactWebViewPool {
             pool.clear()
             copy
         }
-        items.forEach { wv ->
-            runCatching { wv.stopLoading() }
-            runCatching { wv.destroy() }
-        }
+        items.forEach { destroy(it) }
     }
 }

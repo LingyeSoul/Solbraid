@@ -22,6 +22,11 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal fun validateCustomBalanceUrl(url: String, baseUrl: String): String =
+    validateProviderBaseUrl(url).also {
+        require(isSameExactOrigin(it, baseUrl)) { "自定义余额地址必须与服务商主地址同源" }
+    }
+
 @Immutable
 data class SettingsState(
     val codexProviderId: String? = null,
@@ -540,7 +545,10 @@ val CLAUDE_CACHE_TTLS = setOf("5m", "1h")
 val ANTIGRAVITY_PERMISSION_MODES = setOf("default", "accept-edits", "auto", "plan", "bypass")
 val ANTIGRAVITY_EFFORTS = setOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
+internal const val CHAT_DRAFT_MAX_CHARS = 65_536
+
 /** 应用设置：普通项存 SharedPreferences，密钥（含所有自定义服务商 API Key）均用 Android Keystore AES-GCM 加密后保存。 */
+
 class AppSettings(context: Context) {
     private val prefs = context.getSharedPreferences("galiais-settings", Context.MODE_PRIVATE)
     private val providerKeyCountCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
@@ -853,6 +861,8 @@ class AppSettings(context: Context) {
                 k.startsWith("$PROFILE_EXT_PREFIX$profileId") ||
                 k.startsWith("${EXT_SECRET_PREFIX}prof_$profileId.") ||
                 k.startsWith("${CHAT_DRAFT_PREFIX}$profileId:") ||
+                k.startsWith("${CHAT_EDIT_HANDLE_PREFIX}$profileId/") ||
+                k.startsWith("${CHAT_EDIT_BODY_PREFIX}$profileId/") ||
                 k.startsWith("$CONV_LINUX_ENV_PREFIX$profileId.")
         }
         val resetScope = stateFlow.value.activeWorkspaceScope == "profile:$profileId"
@@ -1275,7 +1285,7 @@ class AppSettings(context: Context) {
     fun setKeepUnsentDrafts(value: Boolean) = edit {
         putBoolean("general.keepUnsentDrafts", value)
         if (!value) {
-            prefs.all.keys.filter { it.startsWith(CHAT_DRAFT_PREFIX) }.forEach(::remove)
+            prefs.all.keys.filter { it.startsWith(CHAT_DRAFT_PREFIX) || it.startsWith(CHAT_EDIT_HANDLE_PREFIX) || it.startsWith(CHAT_EDIT_BODY_PREFIX) }.forEach(::remove)
         }
     }
     fun setFileEditorWordWrap(value: Boolean) = edit { putBoolean("general.fileEditorWordWrap", value) }
@@ -1317,16 +1327,30 @@ class AppSettings(context: Context) {
 
     fun conversationDraft(route: String): String {
         if (!stateFlow.value.keepUnsentDrafts || route.isBlank()) return ""
-        return prefs.getString(CHAT_DRAFT_PREFIX + route, "") ?: ""
+        return prefs.getString(CHAT_DRAFT_PREFIX + route, "").orEmpty().take(CHAT_DRAFT_MAX_CHARS)
     }
+
+    internal fun checkpointChatDraft(route: String, handle: String, ordinary: String, edit: String?) {
+        if (!stateFlow.value.keepUnsentDrafts) return
+        prefs.edit()
+            .putString(CHAT_DRAFT_PREFIX + route, ordinary.take(CHAT_DRAFT_MAX_CHARS).ifEmpty { null })
+            .putString(CHAT_EDIT_HANDLE_PREFIX + route, handle.takeIf { edit != null })
+            .putString(CHAT_EDIT_BODY_PREFIX + route, edit?.take(CHAT_DRAFT_MAX_CHARS))
+            .apply()
+    }
+
+    internal fun editDraftCheckpoint(route: String, handle: String): String? =
+        if (stateFlow.value.keepUnsentDrafts && prefs.getString(CHAT_EDIT_HANDLE_PREFIX + route, null) == handle)
+            prefs.getString(CHAT_EDIT_BODY_PREFIX + route, null)
+        else null
 
     fun setConversationDraft(route: String, text: String) {
         if (route.isBlank()) return
         val editor = prefs.edit()
-        if (!stateFlow.value.keepUnsentDrafts || text.isBlank()) {
+        if (!stateFlow.value.keepUnsentDrafts || text.isEmpty()) {
             editor.remove(CHAT_DRAFT_PREFIX + route)
         } else {
-            editor.putString(CHAT_DRAFT_PREFIX + route, text.take(65_536))
+            editor.putString(CHAT_DRAFT_PREFIX + route, text.take(CHAT_DRAFT_MAX_CHARS))
         }
         editor.apply()
     }
@@ -1392,11 +1416,12 @@ class AppSettings(context: Context) {
         val normalizedUrl = validateProviderBaseUrl(provider.baseUrl)
         val trimmedKey = apiKey?.trim()?.takeIf { it.isNotEmpty() }
         require(trimmedKey == null || (trimmedKey.length <= 4096 && !trimmedKey.contains('\n') && !trimmedKey.contains('\r'))) { "API Key 格式无效" }
-        val cleanedPool = apiKeysPool?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()?.also { list ->
+        val poolEntries = apiKeysPool?.let { providerKeyEntries(it, null, provider.keyMeta) }
+        val cleanedPool = poolEntries?.map { it.first }?.also { list ->
             require(list.size <= 32 && list.all { it.length <= 4096 && !it.contains('\n') && !it.contains('\r') }) { "密钥池格式无效" }
         }
         val mergedSinglePool = if (!clearKey && cleanedPool == null && trimmedKey != null) {
-            (listOf(trimmedKey) + providerApiKeys(provider.id).drop(1)).distinct()
+            providerKeyEntries(listOf(trimmedKey) + providerApiKeys(provider.id).drop(1), null, provider.keyMeta).map { it.first }
         } else null
         val effectiveCount = when {
             clearKey -> 0
@@ -1406,9 +1431,9 @@ class AppSettings(context: Context) {
         }
         val cleanedProxy = validateProviderProxyUrl(provider.proxyUrl)
         val cleanedBalUrl = if (provider.balanceConfig.isCustom && provider.balanceConfig.url.isNotBlank()) {
-            validateProviderBaseUrl(provider.balanceConfig.url)
+            validateCustomBalanceUrl(provider.balanceConfig.url, normalizedUrl)
         } else provider.balanceConfig.url.trim()
-        val cleanedKeyMeta = provider.keyMeta.map { meta ->
+        val cleanedKeyMeta = (poolEntries?.map { it.second } ?: provider.keyMeta).map { meta ->
             meta.copy(
                 label = meta.label.trim().take(48),
                 weight = meta.weight.coerceIn(1, 100),
@@ -1713,6 +1738,8 @@ class AppSettings(context: Context) {
         const val ENV_HUB_KEY = "env.hub.v1"
         const val SSH_HOSTS_KEY = "ssh.hosts.v1"
         const val SSH_TUNNELS_KEY = "ssh.tunnels.v1"
+        private const val CHAT_EDIT_HANDLE_PREFIX = "chat.edit.handle."
+        private const val CHAT_EDIT_BODY_PREFIX = "chat.edit.body."
         const val CHAT_DRAFT_PREFIX = "chat.draft."
         const val SELF_BUILD_CONFIG_KEY = "selfbuild.config.v1"
         const val MOBILE_USE_CONFIG_KEY = "mobileuse.config.v1"

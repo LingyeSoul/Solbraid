@@ -7,6 +7,8 @@ import org.json.JSONObject
 /** An image source from a message, independent of the agent's wire format. */
 data class MessageImage(val source: String, val mimeType: String = "image/jpeg", val name: String = "图片")
 
+data class MessageDocument(val name: String, val mimeType: String, val sha256: String? = null)
+
 internal fun ImageAttachment.messageImage() = MessageImage("data:$mimeType;base64,$base64", mimeType, name)
 
 internal fun messageImages(blocks: List<JSONObject>): List<MessageImage> = blocks.mapNotNull { block ->
@@ -50,8 +52,11 @@ internal fun claudeUserMessage(message: JSONObject): TimelineItem.UserMessage? {
     val images = blocks.filter { it.optString("type") == "image" }
     val text = blocks.filter { it.optString("type") == "text" }.joinToString("\n") { it.optString("text") }
         .ifBlank { blocks.filter { it.optString("type") == "document" }.joinToString("\n") { it.str("title") ?: "[文档]" } }
-    if (text.isBlank() && images.isEmpty()) return null
-    return TimelineItem.UserMessage(id, text, imageCount = images.size, images = messageImages(images))
+    if (text.isBlank() && images.isEmpty() && blocks.none { it.optString("type") == "document" }) return null
+    val documents = blocks.filter { it.optString("type") == "document" }.map {
+        MessageDocument(it.str("title") ?: "文档", it.str("mimeType") ?: it.optJSONObject("source")?.str("media_type") ?: "application/octet-stream")
+    }
+    return TimelineItem.UserMessage(id, text, imageCount = images.size, images = messageImages(images), documents = documents)
 }
 
 internal fun hubUserMessage(message: JSONObject) = TimelineItem.UserMessage(
@@ -63,7 +68,7 @@ internal fun hubUserMessage(message: JSONObject) = TimelineItem.UserMessage(
 /** Stream acknowledgements may omit attachments and timing metadata already held locally. */
 internal fun TimelineItem.preserveUserImages(previous: TimelineItem?): TimelineItem {
     if (this !is TimelineItem.UserMessage || previous !is TimelineItem.UserMessage || id != previous.id) return this
-    return copy(images = images.ifEmpty { previous.images }, imageCount = maxOf(imageCount, previous.imageCount, images.size),
+    return copy(documents = previous.documents.ifEmpty { documents }, images = images.ifEmpty { previous.images }, imageCount = maxOf(imageCount, previous.imageCount, images.size),
         turnId = turnId ?: previous.turnId, durationMs = durationMs ?: previous.durationMs,
         executionPlan = previous.executionPlan ?: executionPlan)
 }

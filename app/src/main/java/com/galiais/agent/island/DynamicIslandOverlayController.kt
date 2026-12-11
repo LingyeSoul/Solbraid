@@ -2,6 +2,7 @@ package com.galiais.agent.island
 
 import android.app.Application
 import android.content.BroadcastReceiver
+import android.content.res.Configuration
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -20,6 +21,7 @@ import android.transition.ChangeBounds
 import android.transition.Fade
 import android.transition.TransitionManager
 import android.transition.TransitionSet
+import android.util.Log
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
@@ -48,10 +50,80 @@ internal class DynamicIslandOverlayController(
     private val onDismiss: () -> Unit,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var windowManager: WindowManager? = null
-    private var rootFrame: FrameLayout? = null
-    private var cardLayout: LinearLayout? = null
-    private var layoutParams: WindowManager.LayoutParams? = null
+
+    private inner class MountedOverlay(
+        val windowManager: WindowManager,
+        val rootFrame: FrameLayout,
+        val cardLayout: LinearLayout,
+        val layoutParams: WindowManager.LayoutParams,
+        val pillRow: LinearLayout,
+        val pillGlyph: IslandGlyphView,
+        val pillChip: TextView,
+        val pillMeta: TextView,
+        val expandedBox: LinearLayout,
+        val expEmblemBox: FrameLayout,
+        val expGlyph: IslandGlyphView,
+        val expEngine: TextView,
+        val expTimer: TextView,
+        val expTitle: TextView,
+        val expSubtitle: TextView,
+        val expProgress: IslandProgressTrackView,
+        val expPrimaryBtn: TextView,
+        val expSecondaryBtn: TextView,
+        val expTertiaryBtn: TextView,
+    ) {
+        var layoutPill: () -> Unit = {}
+        val refreshLayout = Runnable {
+            if (mounted === this@MountedOverlay) refreshMetricsAndOffset()
+        }
+        val timerTickRunnable = object : Runnable {
+            override fun run() {
+                if (mounted !== this@MountedOverlay || !currentState.isActive || !isDisplayInteractive()) return
+                updateClockText()
+                if (currentState.isOngoing && currentState.startedAtMs > 0L) {
+                    mainHandler.postDelayed(this, 1000L)
+                }
+            }
+        }
+
+        val autoCollapseRunnable = Runnable {
+            if (expanded && currentState.phase != IslandPhase.APPROVAL) {
+                setExpanded(false)
+            }
+        }
+
+        fun pauseAnimations() {
+            mainHandler.removeCallbacks(timerTickRunnable)
+            pillGlyph.setAnimating(false)
+            expGlyph.setAnimating(false)
+            expProgress.setAnimating(false)
+        }
+    }
+
+    private var targetDisplayId = Display.DEFAULT_DISPLAY
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == targetDisplayId) mounted?.let { scheduleLayout(it.rootFrame) }
+        }
+        override fun onDisplayRemoved(displayId: Int) {
+            if (displayId != targetDisplayId || mounted == null) return
+            hideNow()
+            targetDisplayId = Display.DEFAULT_DISPLAY
+            ensureScreenReceiverRegistered()
+            if (isDisplayInteractive()) applyVisibleStateNow(currentState, currentOffsetYDp)
+            else pendingRebindOnScreenOn = true
+        }
+    }
+
+    private fun scheduleLayout(root: View) {
+        val overlay = mounted ?: return
+        if (root !== overlay.rootFrame) return
+        mainHandler.removeCallbacks(overlay.refreshLayout)
+        mainHandler.post(overlay.refreshLayout)
+    }
+
+    private var mounted: MountedOverlay? = null
     private var metrics: IslandLayoutMetrics = IslandLayoutMetrics(
         collapsedHeightDp = DynamicIslandDesign.SLIM_BASE_HEIGHT_DP,
         topOffsetDp = 6f,
@@ -59,28 +131,6 @@ internal class DynamicIslandOverlayController(
         cutoutGapDp = 0f,
         expandedWidthDp = 312f,
     )
-
-    // 收起态纤薄胶囊视图
-    private var pillRow: LinearLayout? = null
-    private var pillGlyph: IslandGlyphView? = null
-    private var pillCutoutGap: View? = null
-    private var pillChip: TextView? = null
-    private var pillMeta: TextView? = null
-
-    // 展开态曜石黑交互卡片视图
-    private var expandedBox: LinearLayout? = null
-    private var expEmblemBox: FrameLayout? = null
-    private var expGlyph: IslandGlyphView? = null
-    private var expEngine: TextView? = null
-    private var expTimer: TextView? = null
-    private var expCollapseBtn: TextView? = null
-    private var expTitle: TextView? = null
-    private var expSubtitle: TextView? = null
-    private var expProgress: IslandProgressTrackView? = null
-    private var expActionsRow: LinearLayout? = null
-    private var expPrimaryBtn: TextView? = null
-    private var expSecondaryBtn: TextView? = null
-    private var expTertiaryBtn: TextView? = null
 
     private var currentState: DynamicIslandState = DynamicIslandState()
     private var currentOffsetYDp: Int = 0
@@ -94,14 +144,11 @@ internal class DynamicIslandOverlayController(
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> mainHandler.post {
-                    mainHandler.removeCallbacks(timerTickRunnable)
-                    pillGlyph?.setAnimating(false)
-                    expGlyph?.setAnimating(false)
-                    expProgress?.setAnimating(false)
+                    mounted?.pauseAnimations()
                 }
                 Intent.ACTION_SCREEN_ON -> mainHandler.post {
                     if (!currentState.isActive) return@post
-                    if (pendingRebindOnScreenOn || rootFrame != null) {
+                    if (pendingRebindOnScreenOn || mounted != null) {
                         pendingRebindOnScreenOn = false
                         applyVisibleStateNow(currentState, currentOffsetYDp)
                     }
@@ -136,37 +183,24 @@ internal class DynamicIslandOverlayController(
     private fun isDisplayInteractive(): Boolean =
         runCatching { app.getSystemService(PowerManager::class.java)?.isInteractive != false }.getOrDefault(true)
 
-    private val timerTickRunnable = object : Runnable {
-        override fun run() {
-            if (rootFrame == null || !currentState.isActive || !isDisplayInteractive()) return
-            updateClockText()
-            if (currentState.isOngoing && currentState.startedAtMs > 0L) {
-                mainHandler.postDelayed(this, 1000L)
-            }
-        }
-    }
-
-    private val autoCollapseRunnable = Runnable {
-        if (expanded && currentState.phase != IslandPhase.APPROVAL) {
-            setExpanded(false)
-        }
-    }
-
-    fun update(state: DynamicIslandState, offsetYDp: Int) {
+    fun update(state: DynamicIslandState, offsetYDp: Int, displayId: Int = Display.DEFAULT_DISPLAY) {
         mainHandler.post {
             if (!state.isActive || !runCatching { Settings.canDrawOverlays(app) }.getOrDefault(false)) {
                 hideNow()
                 return@post
+            }
+            val displays = app.getSystemService(DisplayManager::class.java)
+            val nextDisplay = if (displays?.getDisplay(displayId) != null) displayId else Display.DEFAULT_DISPLAY
+            if (nextDisplay != targetDisplayId) {
+                hideNow()
+                targetDisplayId = nextDisplay
             }
             currentState = state
             currentOffsetYDp = offsetYDp.coerceIn(0, 96)
             ensureScreenReceiverRegistered()
             if (!isDisplayInteractive()) {
                 pendingRebindOnScreenOn = true
-                mainHandler.removeCallbacks(timerTickRunnable)
-                pillGlyph?.setAnimating(false)
-                expGlyph?.setAnimating(false)
-                expProgress?.setAnimating(false)
+                mounted?.pauseAnimations()
                 return@post
             }
             pendingRebindOnScreenOn = false
@@ -181,8 +215,7 @@ internal class DynamicIslandOverlayController(
         }
         currentState = state
         currentOffsetYDp = offsetYDp.coerceIn(0, 96)
-        val mounted = ensureMounted()
-        if (!mounted) return
+        if (!ensureMounted()) return
         if (appliedOffsetYDp != currentOffsetYDp) {
             appliedOffsetYDp = currentOffsetYDp
             refreshMetricsAndOffset()
@@ -206,36 +239,33 @@ internal class DynamicIslandOverlayController(
     }
 
     private fun hideNow() {
-        mainHandler.removeCallbacks(timerTickRunnable)
-        mainHandler.removeCallbacks(autoCollapseRunnable)
         unregisterScreenReceiver()
-        pillGlyph?.setAnimating(false)
-        expGlyph?.setAnimating(false)
-        expProgress?.setAnimating(false)
         pendingRebindOnScreenOn = false
         appliedOffsetYDp = -1
         expanded = false
         lastUrgentSignature = null
-        val view = rootFrame ?: return
-        val wm = windowManager ?: app.getSystemService(WindowManager::class.java)
-        rootFrame = null
-        cardLayout = null
-        layoutParams = null
-        windowManager = null
-        runCatching { wm?.removeViewImmediate(view) }
+        val overlay = mounted ?: return
+        try {
+            runCatching { app.getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displayListener) }
+            mainHandler.removeCallbacks(overlay.refreshLayout)
+            overlay.pauseAnimations()
+            mainHandler.removeCallbacks(overlay.autoCollapseRunnable)
+            overlay.windowManager.removeViewImmediate(overlay.rootFrame)
+        } catch (e: RuntimeException) {
+            Log.w("DynamicIslandOverlay", "Failed to remove overlay window", e)
+        } finally {
+            mounted = null
+        }
     }
 
-    private fun overlayWindowContext(): Context {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val dm = app.getSystemService(DisplayManager::class.java)
-            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
-            if (display != null) {
-                return runCatching {
-                    app.createDisplayContext(display).createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
-                }.getOrDefault(app)
-            }
-        }
-        return app
+    private fun overlayWindowContext(): Context? {
+        val display = app.getSystemService(DisplayManager::class.java)?.getDisplay(targetDisplayId) ?: return null
+        return runCatching {
+            val context = app.createDisplayContext(display)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+            } else context
+        }.getOrNull()
     }
 
     private fun dp(ctx: Context, value: Float): Int =
@@ -247,7 +277,8 @@ internal class DynamicIslandOverlayController(
     private fun measureDeviceMetrics(ctx: Context, wm: WindowManager): IslandLayoutMetrics {
         val dm = ctx.resources.displayMetrics
         val density = dm.density.coerceAtLeast(1f)
-        val screenWPx = dm.widthPixels
+        val windowMetrics = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) runCatching { wm.currentWindowMetrics }.getOrNull() else null
+        val screenWPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) windowMetrics?.bounds?.width() ?: dm.widthPixels else dm.widthPixels
         val screenWDp = screenWPx / density
 
         var cutoutWDp = 0f
@@ -255,20 +286,29 @@ internal class DynamicIslandOverlayController(
         var cutoutTopDp = 0f
         var cutoutCentered = false
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching {
-                val topRect = wm.currentWindowMetrics.windowInsets.displayCutout?.boundingRectTop
-                if (topRect != null && !topRect.isEmpty) {
-                    cutoutWDp = topRect.width() / density
-                    cutoutHDp = topRect.height() / density
-                    cutoutTopDp = topRect.top / density
-                    cutoutCentered = DynamicIslandDesign.isCutoutHorizontallyCentered(
-                        cutoutLeftPx = topRect.left,
-                        cutoutRightPx = topRect.right,
-                        screenWidthPx = screenWPx,
-                        tolerancePx = dpF(ctx, 14f),
-                    )
+        runCatching {
+            @Suppress("DEPRECATION")
+            val topRect = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> windowMetrics?.windowInsets?.displayCutout?.boundingRectTop
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> wm.defaultDisplay.cutout?.boundingRectTop
+                else -> mounted?.rootFrame?.let { root ->
+                    val origin = IntArray(2)
+                    root.getLocationOnScreen(origin)
+                    root.rootWindowInsets?.displayCutout?.boundingRects?.map { rect ->
+                        android.graphics.Rect(rect).apply { offset(origin[0], origin[1]) }
+                    }?.firstOrNull { it.top in 0..dp(ctx, 40f) }
                 }
+            }
+            if (topRect != null && !topRect.isEmpty) {
+                cutoutWDp = topRect.width() / density
+                cutoutHDp = topRect.height() / density
+                cutoutTopDp = topRect.top / density
+                cutoutCentered = DynamicIslandDesign.isCutoutHorizontallyCentered(
+                    cutoutLeftPx = topRect.left,
+                    cutoutRightPx = topRect.right,
+                    screenWidthPx = screenWPx,
+                    tolerancePx = dpF(ctx, 14f),
+                )
             }
         }
         return DynamicIslandDesign.computeLayoutMetrics(
@@ -282,12 +322,22 @@ internal class DynamicIslandOverlayController(
     }
 
     private fun ensureMounted(): Boolean {
-        if (rootFrame != null) return true
-        val ctx = overlayWindowContext()
-        val wm = ctx.getSystemService(WindowManager::class.java) ?: app.getSystemService(WindowManager::class.java) ?: return false
+        if (mounted != null) return true
+        val ctx = overlayWindowContext() ?: return false
+        val wm = ctx.getSystemService(WindowManager::class.java) ?: return false
         metrics = measureDeviceMetrics(ctx, wm)
 
         val root = object : FrameLayout(ctx) {
+            override fun onConfigurationChanged(newConfig: Configuration) {
+                super.onConfigurationChanged(newConfig)
+                scheduleLayout(this)
+            }
+
+            override fun onApplyWindowInsets(insets: android.view.WindowInsets): android.view.WindowInsets {
+                scheduleLayout(this)
+                return super.onApplyWindowInsets(insets)
+            }
+
             override fun onTouchEvent(event: MotionEvent?): Boolean {
                 if (event?.action == MotionEvent.ACTION_OUTSIDE && expanded) {
                     setExpanded(false)
@@ -306,14 +356,9 @@ internal class DynamicIslandOverlayController(
         // ── 1. 收起态纤薄胶囊（24..29dp，居中挖孔自动左右等宽双翼对称，确保挖孔严格居中零遮挡） ──
         var downY = 0f
         var moved = false
-        val pillHeightPx = dp(ctx, metrics.collapsedHeightDp)
         val pill = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, pillHeightPx)
-            if (!metrics.splitAroundCutout) {
-                setPadding(dp(ctx, 9f), 0, dp(ctx, 10f), 0)
-            }
             setOnTouchListener { _, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> { downY = ev.rawY; moved = false; true }
@@ -337,13 +382,10 @@ internal class DynamicIslandOverlayController(
         val pGlyph = IslandGlyphView(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(glyphSizePx, glyphSizePx)
         }
-        val pGap = View(ctx).apply {
-            visibility = if (metrics.splitAroundCutout) View.VISIBLE else View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(ctx, metrics.cutoutGapDp), 1)
-        }
+        val pGap = View(ctx)
         val pChip = TextView(ctx).apply {
             setTextColor(DynamicIslandDesign.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             includeFontPadding = false
             maxLines = 1
@@ -351,51 +393,66 @@ internal class DynamicIslandOverlayController(
         }
         val pMeta = TextView(ctx).apply {
             setTextColor(DynamicIslandDesign.TEXT_MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
             includeFontPadding = false
             maxLines = 1
+            isSingleLine = true
         }
-        if (metrics.splitAroundCutout) {
-            // 左右翼等宽 54dp，确保中段 pGap 数学上绝对居中覆盖前置摄像头挖孔
-            val wingWidthPx = dp(ctx, 54f)
-            val leftWing = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                setPadding(dp(ctx, 7f), 0, dp(ctx, 2f), 0)
-                layoutParams = LinearLayout.LayoutParams(wingWidthPx, ViewGroup.LayoutParams.MATCH_PARENT)
-            }
-            pMeta.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { marginStart = dp(ctx, 4f) }
-            leftWing.addView(pGlyph)
-            leftWing.addView(pMeta)
+        fun layoutPill() {
+            pill.removeAllViews()
+            (pGlyph.parent as? ViewGroup)?.removeView(pGlyph)
+            (pChip.parent as? ViewGroup)?.removeView(pChip)
+            (pMeta.parent as? ViewGroup)?.removeView(pMeta)
+            pill.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(ctx, metrics.collapsedHeightDp))
+            val split = metrics.splitAroundCutout
+            pill.setPadding(if (split) 0 else dp(ctx, 9f), 0, if (split) 0 else dp(ctx, 10f), 0)
+            pGap.visibility = if (split) View.VISIBLE else View.GONE
+            pGap.layoutParams = LinearLayout.LayoutParams(dp(ctx, metrics.cutoutGapDp), 1)
+            pChip.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            if (split) {
+                // 左右翼等宽 64dp 并锁定 DIP 字号，既确保中段 pGap 数学上绝对居中覆盖前置摄像头挖孔，
+                // 又避免系统字体放大或 20:41 / 120:41 等 5~6 位等宽计时在左翼被裁切。
+                val wingWidthPx = dp(ctx, 64f)
+                val leftWing = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setPadding(dp(ctx, 6f), 0, dp(ctx, 2f), 0)
+                    layoutParams = LinearLayout.LayoutParams(wingWidthPx, ViewGroup.LayoutParams.MATCH_PARENT)
+                }
+                pMeta.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = dp(ctx, 3.5f) }
+                leftWing.addView(pGlyph)
+                leftWing.addView(pMeta)
 
-            val rightWing = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                setPadding(dp(ctx, 2f), 0, dp(ctx, 8f), 0)
-                layoutParams = LinearLayout.LayoutParams(wingWidthPx, ViewGroup.LayoutParams.MATCH_PARENT)
-            }
-            pChip.gravity = Gravity.END
-            rightWing.addView(pChip)
+                val rightWing = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                    setPadding(dp(ctx, 2f), 0, dp(ctx, 7f), 0)
+                    layoutParams = LinearLayout.LayoutParams(wingWidthPx, ViewGroup.LayoutParams.MATCH_PARENT)
+                }
+                pChip.gravity = Gravity.END
+                rightWing.addView(pChip)
 
-            pill.addView(leftWing)
-            pill.addView(pGap)
-            pill.addView(rightWing)
-        } else {
-            pChip.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(ctx, 5.5f)
+                pill.addView(leftWing)
+                pill.addView(pGap)
+                pill.addView(rightWing)
+            } else {
+                pChip.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(ctx, 5.5f)
+                }
+                pMeta.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(ctx, 5f)
+                }
+                pill.addView(pGlyph)
+                pill.addView(pChip)
+                pill.addView(pMeta)
             }
-            pMeta.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(ctx, 5f)
-            }
-            pill.addView(pGlyph)
-            pill.addView(pChip)
-            pill.addView(pMeta)
         }
+        layoutPill()
 
         // ── 2. 展开态曜石黑微光交互卡片 ──
         val expandedWidthPx = dp(ctx, metrics.expandedWidthDp)
@@ -567,28 +624,30 @@ internal class DynamicIslandOverlayController(
         }
         return runCatching {
             wm.addView(root, lp)
-            windowManager = wm
-            rootFrame = root
-            cardLayout = card
-            layoutParams = lp
-            pillRow = pill
-            pillGlyph = pGlyph
-            pillCutoutGap = pGap
-            pillChip = pChip
-            pillMeta = pMeta
-            expandedBox = exp
-            expEmblemBox = emblemBox
-            expGlyph = eGlyph
-            expEngine = eEngine
-            expTimer = eTimer
-            expCollapseBtn = eCollapse
-            expTitle = eTitle
-            expSubtitle = eSub
-            expProgress = eProg
-            expActionsRow = eActions
-            expPrimaryBtn = primary
-            expSecondaryBtn = secondary
-            expTertiaryBtn = tertiary
+            mounted = MountedOverlay(
+                windowManager = wm,
+                rootFrame = root,
+                cardLayout = card,
+                layoutParams = lp,
+                pillRow = pill,
+                pillGlyph = pGlyph,
+                pillChip = pChip,
+                pillMeta = pMeta,
+                expandedBox = exp,
+                expEmblemBox = emblemBox,
+                expGlyph = eGlyph,
+                expEngine = eEngine,
+                expTimer = eTimer,
+                expTitle = eTitle,
+                expSubtitle = eSub,
+                expProgress = eProg,
+                expPrimaryBtn = primary,
+                expSecondaryBtn = secondary,
+                expTertiaryBtn = tertiary,
+            )
+            mounted?.layoutPill = ::layoutPill
+            runCatching { app.getSystemService(DisplayManager::class.java)?.registerDisplayListener(displayListener, mainHandler) }
+            scheduleLayout(root)
             appliedOffsetYDp = currentOffsetYDp
             true
         }.getOrDefault(false)
@@ -606,38 +665,49 @@ internal class DynamicIslandOverlayController(
     }
 
     private fun setExpanded(next: Boolean) {
+        val overlay = mounted ?: return
         if (expanded == next) return
         expanded = next
-        mainHandler.removeCallbacks(autoCollapseRunnable)
-        rootFrame?.let { root ->
-            runCatching {
-                val morph = TransitionSet().apply {
-                    ordering = TransitionSet.ORDERING_TOGETHER
-                    addTransition(ChangeBounds())
-                    addTransition(Fade(Fade.IN))
-                    duration = 230L
-                    interpolator = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
-                }
-                TransitionManager.beginDelayedTransition(root, morph)
+        mainHandler.removeCallbacks(overlay.autoCollapseRunnable)
+        runCatching {
+            val morph = TransitionSet().apply {
+                ordering = TransitionSet.ORDERING_TOGETHER
+                addTransition(ChangeBounds())
+                addTransition(Fade(Fade.IN))
+                duration = 230L
+                interpolator = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
             }
+            TransitionManager.beginDelayedTransition(overlay.rootFrame, morph)
         }
         bindViews()
         if (expanded && currentState.phase != IslandPhase.APPROVAL) {
-            mainHandler.postDelayed(autoCollapseRunnable, 10_000L)
+            mainHandler.postDelayed(overlay.autoCollapseRunnable, 10_000L)
         }
     }
 
     private fun refreshMetricsAndOffset() {
-        val root = rootFrame ?: return
-        val wm = windowManager ?: return
-        val lp = layoutParams ?: return
-        metrics = measureDeviceMetrics(root.context, wm)
-        lp.y = dp(root.context, metrics.topOffsetDp)
-        runCatching { wm.updateViewLayout(root, lp) }
+        val overlay = mounted ?: return
+        val root = overlay.rootFrame
+        val wm = overlay.windowManager
+        val lp = overlay.layoutParams
+        val next = measureDeviceMetrics(root.context, wm)
+        val height = dp(root.context, next.collapsedHeightDp)
+        val width = dp(root.context, next.expandedWidthDp)
+        if (next != metrics || overlay.pillRow.layoutParams.height != height || overlay.expandedBox.layoutParams.width != width) {
+            metrics = next
+            overlay.layoutPill()
+            overlay.expandedBox.layoutParams = overlay.expandedBox.layoutParams.apply { this.width = width }
+        }
+        val y = dp(root.context, next.topOffsetDp)
+        if (lp.y != y) {
+            lp.y = y
+            runCatching { wm.updateViewLayout(root, lp) }
+        }
     }
 
     private fun bindViews() {
-        val card = cardLayout ?: return
+        val overlay = mounted ?: return
+        val card = overlay.cardLayout
         val ctx = card.context
         val state = currentState
         val palette = DynamicIslandDesign.paletteFor(state.phase)
@@ -651,45 +721,44 @@ internal class DynamicIslandOverlayController(
             setStroke(strokePx, palette.rimStrokeColor)
         }
 
-        pillRow?.visibility = if (expanded) View.GONE else View.VISIBLE
-        expandedBox?.visibility = if (expanded) View.VISIBLE else View.GONE
+        overlay.pillRow.visibility = if (expanded) View.GONE else View.VISIBLE
+        overlay.expandedBox.visibility = if (expanded) View.VISIBLE else View.GONE
 
         // 仅在对应视图可见且亮屏时开启动画，彻底零后台渲染开销
-        pillGlyph?.bind(state.phase, palette.accentColor, state.progressPercent, animate = !expanded && interactive)
-        expGlyph?.bind(state.phase, palette.accentColor, state.progressPercent, animate = expanded && interactive)
-        expEmblemBox?.background = GradientDrawable().apply {
+        overlay.pillGlyph.bind(state.phase, palette.accentColor, state.progressPercent, animate = !expanded && interactive)
+        overlay.expGlyph.bind(state.phase, palette.accentColor, state.progressPercent, animate = expanded && interactive)
+        overlay.expEmblemBox.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(palette.emblemFillColor)
             setStroke(dp(ctx, 0.6f).coerceAtLeast(1), palette.emblemStrokeColor)
         }
 
-        pillChip?.text = state.chipText.ifBlank { "执行中" }
-        expEngine?.setTextColor(palette.softAccentText)
-        expEngine?.text = buildString {
+        overlay.pillChip.text = state.chipText.ifBlank { "执行中" }
+        overlay.expEngine.setTextColor(palette.softAccentText)
+        overlay.expEngine.text = buildString {
             append(state.engineLabel.ifBlank { "Solbraid" })
             val phaseTag = state.chipText.takeIf { it.isNotBlank() }
             if (phaseTag != null) append(" · ").append(phaseTag)
             if (state.isPreview) append(" · 预览")
             else if (state.activeTaskCount > 1) append(" · ${state.activeTaskCount} 任务")
         }
-        expTitle?.text = state.conversationTitle.ifBlank { state.title.ifBlank { "Solbraid" } }
-        expSubtitle?.text = state.subtitle.ifBlank { state.title.ifBlank { state.chipText } }
+        overlay.expTitle.text = state.conversationTitle.ifBlank { state.title.ifBlank { "Solbraid" } }
+        overlay.expSubtitle.text = state.subtitle.ifBlank { state.title.ifBlank { state.chipText } }
         updateClockText()
 
-        val prog = expProgress
-        if (prog != null) {
-            val showProg = expanded && state.phase in setOf(IslandPhase.THINKING, IslandPhase.TOOL_RUNNING, IslandPhase.RESPONDING)
-            prog.visibility = if (showProg) View.VISIBLE else View.GONE
-            prog.bind(palette.accentColor, state.progressPercent, animate = showProg && interactive)
-        }
+        val prog = overlay.expProgress
+        val showProg = expanded && state.phase in setOf(IslandPhase.THINKING, IslandPhase.TOOL_RUNNING, IslandPhase.RESPONDING)
+        prog.visibility = if (showProg) View.VISIBLE else View.GONE
+        prog.bind(palette.accentColor, state.progressPercent, animate = showProg && interactive)
 
         bindActionButtons(ctx, state, palette)
     }
 
     private fun bindActionButtons(ctx: Context, state: DynamicIslandState, palette: IslandVisualPalette) {
-        val pBtn = expPrimaryBtn ?: return
-        val sBtn = expSecondaryBtn ?: return
-        val tBtn = expTertiaryBtn ?: return
+        val overlay = mounted ?: return
+        val pBtn = overlay.expPrimaryBtn
+        val sBtn = overlay.expSecondaryBtn
+        val tBtn = overlay.expTertiaryBtn
 
         fun styleBtn(
             btn: TextView,
@@ -815,6 +884,7 @@ internal class DynamicIslandOverlayController(
     }
 
     private fun restartTimerTick() {
+        val timerTickRunnable = mounted?.timerTickRunnable ?: return
         mainHandler.removeCallbacks(timerTickRunnable)
         if (currentState.isOngoing && currentState.startedAtMs > 0L && isDisplayInteractive()) {
             mainHandler.postDelayed(timerTickRunnable, 1000L)
@@ -822,6 +892,7 @@ internal class DynamicIslandOverlayController(
     }
 
     private fun updateClockText() {
+        val overlay = mounted ?: return
         val state = currentState
         val timerStr = if (state.isOngoing && state.startedAtMs > 0L) {
             val sec = ((System.currentTimeMillis() - state.startedAtMs).coerceAtLeast(0L)) / 1000L
@@ -835,8 +906,8 @@ internal class DynamicIslandOverlayController(
             timerStr.isNotEmpty() -> timerStr
             else -> ""
         }
-        pillMeta?.text = pillSub
-        pillMeta?.visibility = if (pillSub.isNotEmpty()) View.VISIBLE else View.GONE
-        expTimer?.text = listOfNotNull(state.stepSummary, timerStr.takeIf { it.isNotEmpty() }).joinToString(" · ")
+        overlay.pillMeta.text = pillSub
+        overlay.pillMeta.visibility = if (pillSub.isNotEmpty()) View.VISIBLE else View.GONE
+        overlay.expTimer.text = listOfNotNull(state.stepSummary, timerStr.takeIf { it.isNotEmpty() }).joinToString(" · ")
     }
 }

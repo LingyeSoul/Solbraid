@@ -50,6 +50,34 @@
       .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
+  const MAX_INPUT = 32768;
+  const MAX_DEPTH = 24;
+  const MAX_WORK = 65536;
+  class BudgetExceeded extends Error {}
+  // Rendering is synchronous. Each exported entry point owns one budget,
+  // including inline equations and matrix cells in the same document.
+  let budget;
+  function spend(steps = 1) {
+    budget.remaining -= steps;
+    if (budget.remaining < 0) throw new BudgetExceeded();
+  }
+  function bounded(render) {
+    return raw => {
+      const source = String(raw || "");
+      const previous = budget;
+      budget = {remaining: MAX_WORK, depth: 0};
+      try {
+        if (source.length > MAX_INPUT) throw new BudgetExceeded();
+        return render(source);
+      } catch (error) {
+        if (!(error instanceof BudgetExceeded)) throw error;
+        return `<div class="err-banner">LaTeX 超出渲染预算，显示源码</div><pre class="code-box">${esc(source)}</pre>`;
+      } finally {
+        budget = previous;
+      }
+    };
+  }
+
   function readGroup(src, i) {
     while (i < src.length && /\s/.test(src[i])) i++;
     if (i >= src.length) return ["", i];
@@ -106,10 +134,21 @@
   }
 
   function renderMath(src) {
+    if (++budget.depth > MAX_DEPTH) throw new BudgetExceeded();
+    try {
+      spend(1 + src.length);
+      return renderMathBody(src);
+    } finally {
+      budget.depth--;
+    }
+  }
+
+  function renderMathBody(src) {
     let s = String(src || "").trim();
     let out = "";
     let i = 0;
     while (i < s.length) {
+      spend(8);
       const ch = s[i];
       if (ch === "%") {
         while (i < s.length && s[i] !== "\n") i++;
@@ -261,6 +300,7 @@
         if (cmd === "begin") {
           const [envName, n1] = readGroup(s, i);
           const endTok = `\\end{${envName}}`;
+          spend(s.length - n1);
           const endIdx = s.indexOf(endTok, n1);
           if (endIdx >= 0) {
             let body = s.slice(n1, endIdx);
@@ -325,6 +365,7 @@
   }
 
   function renderInlineText(text) {
+    spend(1 + text.length);
     let s = String(text || "");
     const mathSlots = [];
     s = s.replace(/\\\(([\s\S]+?)\\\)|\$([^$\n]+?)\$/g, (_, a, b) => {
@@ -449,5 +490,5 @@
     return `<div class="math-inline-stage"><span>${renderMath(stripped)}</span></div>`;
   }
 
-  global.SolbraidLatex = {renderMath, renderMathBlock, renderDocument};
+  global.SolbraidLatex = {renderMath: bounded(renderMath), renderMathBlock: bounded(renderMathBlock), renderDocument: bounded(renderDocument)};
 })(window);

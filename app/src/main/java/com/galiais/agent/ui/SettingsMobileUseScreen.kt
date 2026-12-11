@@ -59,6 +59,7 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val settings by app.settings.state.collectAsState()
+    val stopping by app.mobileUse.stopping.collectAsState()
     val status by app.mobileUse.status.collectAsState()
     val rootAvail by app.runtime.rootAvailable.collectAsState()
     val a11yConn by SolbraidAccessibilityService.connected.collectAsState()
@@ -102,13 +103,13 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 borderColor = G.danger.copy(alpha = 0.55f),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("手机操控已暂停", style = MaterialTheme.typography.titleSmall, color = G.danger, fontWeight = FontWeight.SemiBold)
+                    Text(if (stopping) "正在停止" else "已停止手机操控", style = MaterialTheme.typography.titleSmall, color = G.danger, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "已暂停截屏、点击、滑动和输入。",
+                        if (stopping) "等待驱动退出当前操作。" else "已暂停截屏、点击、滑动和输入。",
                         style = MaterialTheme.typography.bodySmall,
                         color = G.ink,
                     )
-                    PrimaryPillButton("恢复操控", onClick = {
+                    PrimaryPillButton("恢复操控", enabled = !stopping, onClick = {
                         app.mobileUse.resumeFromEmergencyStop()
                         app.conversations.notify("已恢复 AI 手机操控")
                     })
@@ -128,7 +129,8 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     TagPill(
                         text = when {
                             !cfg.enabled -> "已关闭"
-                            status.emergencyStopped -> "已急停"
+                            stopping -> "正在停止"
+                            status.emergencyStopped -> "已停止"
                             ready -> "已就绪 · ${status.activeBackend.label}"
                             !cfg.allowForeground && android.os.Build.VERSION.SDK_INT < 34 -> "当前系统不支持独立副屏"
                             !cfg.allowForeground -> "副屏需要 Root 或 Shizuku"
@@ -437,7 +439,6 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                             danger = true,
                             onClick = {
                                 app.mobileUse.triggerEmergencyStop()
-                                app.conversations.notify("已停止手机操控")
                             },
                         )
                     }

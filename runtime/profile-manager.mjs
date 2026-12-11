@@ -1,8 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import {persistSessionImages, readSessionImage, sessionImagePath, profileSessionDirectory} from "./session-images.mjs";
 import {randomUUID} from "node:crypto";
 
-const BASE_IDS = new Set(["codex", "claude", "antigravity"]);
+const BASE_IDS = new Set(["codex", "claude", "antigravity", "pi"]);
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 
 /**
@@ -22,6 +23,7 @@ export function resolveProfilePaths(profileId, {baseHome = process.env.HOME || "
       claudeConfigDir: path.join(baseHome, ".claude"),
       claudeJsonFile: path.join(baseHome, ".claude.json"),
       geminiDir: path.join(baseHome, ".gemini"),
+      piAgentDir: path.join(baseHome, ".pi", "agent"),
       xdgConfigHome: path.join(baseHome, ".config"),
       extensionsDir: path.join(baseHome, ".galiais", "extensions"),
       sessionsDir: path.join(baseHome, ".galiais", "agent-sessions"),
@@ -38,6 +40,7 @@ export function resolveProfilePaths(profileId, {baseHome = process.env.HOME || "
     claudeConfigDir: path.join(root, "claude"),
     claudeJsonFile: path.join(root, "claude", ".claude.json"),
     geminiDir: path.join(root, "gemini"),
+    piAgentDir: path.join(root, "pi"),
     xdgConfigHome: path.join(root, "xdg-config"),
     extensionsDir: path.join(root, "extensions"),
     sessionsDir: path.join(root, "sessions"),
@@ -55,6 +58,9 @@ export function buildProfileEnv(baseEngineId, profileId, extraEnv = {}, opts = {
     env.HOME = paths.home;
   } else if (baseEngineId === "claude") {
     env.CLAUDE_CONFIG_DIR = paths.claudeConfigDir;
+  } else if (baseEngineId === "pi") {
+    env.PI_CODING_AGENT_DIR = paths.piAgentDir;
+    env.HOME = paths.home;
   } else {
     env.XDG_CONFIG_HOME = paths.xdgConfigHome;
     env.HOME = paths.home;
@@ -82,7 +88,7 @@ export async function ensureProfileLayout(profileId, opts = {}) {
   const p = resolveProfilePaths(profileId, opts);
   if (p.isBase) return p;
   for (const dir of [
-    p.root, p.home, p.codexHome, p.claudeConfigDir, p.geminiDir,
+    p.root, p.home, p.codexHome, p.claudeConfigDir, p.geminiDir, p.piAgentDir,
     path.join(p.geminiDir, "antigravity-cli"),
     path.join(p.geminiDir, "config"),
     p.xdgConfigHome, p.extensionsDir, p.sessionsDir,
@@ -155,6 +161,20 @@ export async function cloneAgentProfile({
       if (await copyEntryDereference(path.join(src.claudeConfigDir, ".credentials.json"), path.join(dst.claudeConfigDir, ".credentials.json"))) copied.push(".credentials.json");
       if (await copyEntryDereference(src.claudeJsonFile, dst.claudeJsonFile)) copied.push(".claude.json");
     }
+  } else if (base === "pi") {
+    if (copyConfig) {
+      for (const f of ["settings.json", "models.json", "mcp.json", "keybindings.json", "AGENTS.md", "AGENTS.override.md", "SYSTEM.md", "APPEND_SYSTEM.md"]) {
+        if (await copyEntryDereference(path.join(src.piAgentDir, f), path.join(dst.piAgentDir, f))) copied.push(f);
+      }
+    }
+    if (copyExtensions) {
+      for (const d of ["extensions", "skills", "prompts", "themes"]) {
+        if (await copyEntryDereference(path.join(src.piAgentDir, d), path.join(dst.piAgentDir, d))) copied.push(`${d}/`);
+      }
+    }
+    if (copyAuth) {
+      if (await copyEntryDereference(path.join(src.piAgentDir, "auth.json"), path.join(dst.piAgentDir, "auth.json"))) copied.push("auth.json");
+    }
   } else {
     if (copyConfig) {
       for (const rel of ["antigravity-cli/settings.json", "config/mcp_config.json", "config/GEMINI.md", "settings.json", "GEMINI.md"]) {
@@ -199,9 +219,9 @@ export function resolveProfileEditableFile(baseEngineId, profileId, relFile, opt
   let cleanRel = String(relFile || "").replace(/^\/+/, "");
   if (!cleanRel || cleanRel.includes("..")) throw new Error("非法配置文件路径");
   const base = String(baseEngineId || "").toLowerCase();
-  const prefix = base === "codex" ? "codex/" : base === "claude" ? "claude/" : "gemini/";
+  const prefix = base === "codex" ? "codex/" : base === "claude" ? "claude/" : base === "pi" ? "pi/" : "gemini/";
   if (cleanRel.startsWith(prefix)) cleanRel = cleanRel.slice(prefix.length);
-  const anchor = base === "codex" ? p.codexHome : base === "claude" ? p.claudeConfigDir : p.geminiDir;
+  const anchor = base === "codex" ? p.codexHome : base === "claude" ? p.claudeConfigDir : base === "pi" ? p.piAgentDir : p.geminiDir;
   const full = path.resolve(anchor, cleanRel);
   if (!full.startsWith(path.resolve(p.root) + path.sep)) throw new Error("越界路径已被拒绝");
   return full;
@@ -238,7 +258,7 @@ function encodeClaudeProjectDir(cwd) {
 async function findFileRecursive(dir, predicate, maxDepth = 4) {
   if (maxDepth < 0) return null;
   let entries;
-  try { entries = await fs.readdir(dir, {withFileTypes: true}); } catch { return null; }
+  try { entries = await fs.readdir(dir, {withFileTypes: true}); } catch (err) { if (err.code === "ENOENT") return null; throw err; }
   for (const ent of entries) {
     const full = path.join(dir, ent.name);
     if (ent.isFile() && predicate(ent.name, full)) return full;
@@ -250,61 +270,134 @@ async function findFileRecursive(dir, predicate, maxDepth = 4) {
   return null;
 }
 
+async function readMirrorSession(profile, sessionId) {
+  if (typeof sessionId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) throw new Error("会话标识无效");
+  const file = path.join(profileSessionDirectory(profile), sessionId + ".json");
+  const rec = JSON.parse(await fs.readFile(file, "utf8"));
+  if (!Array.isArray(rec.messages)) throw new Error("会话记录缺少 messages: " + file);
+  return rec;
+}
+
+async function writeVerifiedCopy(file, content) {
+  const tmp = file + ".part";
+  try {
+    await fs.writeFile(tmp, content, {mode: 0o600, flag: "wx"});
+    if (await fs.readFile(tmp, "utf8") !== content) throw new Error("目标会话校验失败");
+    await fs.rename(tmp, file);
+  } finally { await fs.rm(tmp, {force: true}); }
+}
+
+function imageBlock(value) {
+  return ["image", "image_url", "input_image", "localImage"].includes(value?.type) || value?.inlineData?.mimeType?.startsWith("image/");
+}
+
+async function copyImageFields(value, context, attachment = false) {
+  const {includeImages, src, dst, legacyRoot} = context;
+  if (Array.isArray(value)) {
+    const items = includeImages ? value : value.filter(item => !imageBlock(item));
+    for (let i = 0; i < items.length; i++) items[i] = await copyImageFields(items[i], context, attachment);
+    return items;
+  }
+  if (!value || typeof value !== "object") return value;
+  if (!includeImages) {
+    delete value.images;
+    if (Object.hasOwn(value, "imageCount")) value.imageCount = 0;
+    for (const key of ["text", "content", "preview", "firstPromptPreview"]) {
+      if (typeof value[key] === "string") value[key] = value[key].replace(/\[\[solbraid-image:[^\]]+\]\]|\[(?:图片|Image #\d+)\]/gi, "");
+    }
+  } else if (attachment || imageBlock(value)) {
+    const ref = value.path ? value : value.source;
+    if (typeof ref?.path === "string") {
+      const hash = path.basename(ref.path);
+      let data;
+      if (/^[a-f0-9]{64}$/.test(hash)) {
+        const inheritedRoot = context.inheritedRoot;
+        const inheritedFile = inheritedRoot && sessionImagePath(inheritedRoot, hash);
+        data = await readSessionImage(profileSessionDirectory(src), hash, legacyRoot,
+          ref.path === inheritedFile ? inheritedRoot : null);
+      } else {
+        const file = await fs.realpath(path.resolve(profileSessionDirectory(src), ref.path));
+        const owner = await fs.realpath(src.root);
+        if (!file.startsWith(owner + path.sep)) throw new Error("图片路径超出源 profile");
+        const stat = await fs.stat(file);
+        if (!stat.isFile() || stat.size > 7 * 1024 * 1024) throw new Error("图片大小无效");
+        data = await fs.readFile(file);
+        const signature = data.subarray(0, 12).toString("hex");
+        if (!/^(?:89504e470d0a1a0a|ffd8ff|474946383[79]61|424d|52494646.{8}57454250)/.test(signature)) {
+          throw new Error("文件引用不是受支持的图片");
+        }
+      }
+      const [copy] = await persistSessionImages(profileSessionDirectory(dst), [{
+        mimeType: value.mimeType || ref.media_type || ref.mimeType || "image/jpeg",
+        name: value.name, base64: data.toString("base64"),
+      }]);
+      ref.path = copy.path;
+    }
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (!includeImages && imageBlock(child)) delete value[key];
+    else if (child && typeof child === "object") value[key] = await copyImageFields(child, context, key === "images");
+  }
+  return value;
+}
+
+function transcriptRole(role) {
+  if (role === "user") return "user";
+  if (["agent", "assistant", "model"].includes(role)) return "assistant";
+  return null;
+}
+
 /** 从任意引擎原生或镜像会话中提取结构化对话历史，供策略 1 的通用上下文桥接复制使用。 */
 export async function extractPortableTranscript({baseEngineId, profileId, sessionId, baseHome, profilesRoot, maxChars = 28000}) {
   const src = resolveProfilePaths(profileId || baseEngineId, {baseHome, profilesRoot});
   const turns = [];
   if (baseEngineId === "claude") {
     const file = await findFileRecursive(path.join(src.claudeConfigDir, "projects"), name => name === `${sessionId}.jsonl`, 2);
-    if (file) {
-      const lines = (await fs.readFile(file, "utf8")).split(/\r?\n/).filter(Boolean);
-      for (const line of lines) {
-        let obj; try { obj = JSON.parse(line); } catch { continue; }
-        const role = obj.message?.role || obj.type;
-        if (role !== "user" && role !== "assistant") continue;
-        const content = obj.message?.content;
-        const text = typeof content === "string"
-          ? content
-          : Array.isArray(content)
-            ? content.filter(b => b?.type === "text" && b.text).map(b => b.text).join("\n")
-            : "";
+    if (!file) throw new Error("找不到源会话 " + sessionId);
+    const lines = (await fs.readFile(file, "utf8")).split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      const obj = JSON.parse(line);
+      const role = transcriptRole(obj.message?.role || obj.type);
+      if (!role) continue;
+      const content = obj.message?.content;
+      const text = typeof content === "string"
+        ? content
+        : Array.isArray(content)
+          ? content.filter(b => b?.type === "text" && b.text).map(b => b.text).join("\n")
+          : "";
+      if (text.trim()) turns.push({role, text: text.trim()});
+    }
+  } else if (baseEngineId === "codex") {
+    const file = await findFileRecursive(path.join(src.codexHome, "sessions"), name => name.endsWith(sessionId + ".jsonl"), 5);
+    if (!file) throw new Error("找不到源会话 " + sessionId);
+    const lines = (await fs.readFile(file, "utf8")).split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      const obj = JSON.parse(line);
+      if (obj.type === "response_item" && obj.payload?.type === "message") {
+        const role = transcriptRole(obj.payload.role);
+        if (!role) continue;
+        const parts = Array.isArray(obj.payload.content) ? obj.payload.content : [];
+        const text = parts.map(p => p?.text || "").filter(Boolean).join("\n");
         if (text.trim()) turns.push({role, text: text.trim()});
       }
     }
-  } else if (baseEngineId === "codex") {
-    const file = await findFileRecursive(path.join(src.codexHome, "sessions"), name => name.includes(sessionId) && name.endsWith(".jsonl"), 5);
-    if (file) {
-      const lines = (await fs.readFile(file, "utf8")).split(/\r?\n/).filter(Boolean);
-      for (const line of lines) {
-        let obj; try { obj = JSON.parse(line); } catch { continue; }
-        if (obj.type === "response_item" && obj.payload?.type === "message") {
-          const role = obj.payload.role;
-          if (role !== "user" && role !== "assistant") continue;
-          const parts = Array.isArray(obj.payload.content) ? obj.payload.content : [];
-          const text = parts.map(p => p?.text || "").filter(Boolean).join("\n");
-          if (text.trim()) turns.push({role, text: text.trim()});
-        }
+  } else {
+    const rec = await readMirrorSession(src, sessionId);
+    for (const message of rec.messages) {
+      const role = transcriptRole(message.role);
+      if (role && typeof message.text === "string" && message.text.trim()) {
+        turns.push({role, text: message.text.trim()});
       }
     }
-  } else {
-    const sessFile = path.join(src.sessionsDir, src.isBase ? "antigravity" : src.id, `${sessionId}.json`);
-    try {
-      const rec = JSON.parse(await fs.readFile(sessFile, "utf8"));
-      for (const m of rec.messages || []) {
-        if ((m.role === "user" || m.role === "assistant") && typeof m.text === "string" && m.text.trim()) {
-          turns.push({role: m.role, text: m.text.trim()});
-        }
-      }
-    } catch {}
   }
-  const recent = turns.slice(-24);
   let out = "";
-  for (const t of recent) {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i];
     const block = `[${t.role === "user" ? "User" : "Assistant"}]\n${t.text}\n\n`;
-    if (out.length + block.length > maxChars) break;
-    out += block;
+    out = block.slice(0, maxChars - out.length) + out;
+    if (out.length >= maxChars) break;
   }
-  return {turns: recent, summaryText: out.trim()};
+  return {turns, summaryText: out.trim()};
 }
 
 /**
@@ -324,16 +417,19 @@ export async function copySessionAcrossProfiles({
   mode = "native",
   targetTitle = "",
   titlePrefix = "",
+  includeImages = true,
   stripThinkingSignatures = true,
   baseHome = process.env.HOME || "/home/agent",
   profilesRoot = "/opt/solbraid-profiles",
 }) {
+  if (typeof sourceSessionId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(sourceSessionId)) throw new Error("源会话标识无效");
   const srcBase = String(sourceBaseEngineId || "").toLowerCase();
   const dstBase = String(targetBaseEngineId || "").toLowerCase();
   const resolvedTitle = targetTitle || titlePrefix || "";
   const src = resolveProfilePaths(sourceProfileId || sourceEngineId || srcBase, {baseHome, profilesRoot});
   const dst = await ensureProfileLayout(targetProfileId || targetEngineId || dstBase, {baseHome, profilesRoot});
   const newSessionId = randomUUID();
+  const imageContext = {includeImages, src, dst, legacyRoot: resolveProfilePaths("antigravity", {baseHome}).sessionsDir};
   const sameEngine = srcBase === dstBase;
 
   if (mode === "native" && sameEngine) {
@@ -341,24 +437,27 @@ export async function copySessionAcrossProfiles({
       const srcFile = await findFileRecursive(path.join(src.claudeConfigDir, "projects"), name => name === `${sourceSessionId}.jsonl`, 2);
       if (srcFile) {
         const lines = (await fs.readFile(srcFile, "utf8")).split(/\r?\n/).filter(Boolean);
-        const rewritten = lines.map(line => {
-          let obj; try { obj = JSON.parse(line); } catch { return line; }
+        const rewritten = [];
+        for (const line of lines) {
+          const obj = await copyImageFields(JSON.parse(line), imageContext);
           if (obj.sessionId) obj.sessionId = newSessionId;
           if (obj.cwd) obj.cwd = targetCwd;
           if (stripThinkingSignatures && Array.isArray(obj.message?.content)) {
             obj.message.content = obj.message.content.filter(b => b?.type !== "thinking" && b?.type !== "redacted_thinking");
           }
-          return JSON.stringify(obj);
-        });
+          rewritten.push(JSON.stringify(obj));
+        }
+        if (!rewritten.length) throw new Error("源 Claude 会话文件为空");
         const dstDir = path.join(dst.claudeConfigDir, "projects", encodeClaudeProjectDir(targetCwd));
         await fs.mkdir(dstDir, {recursive: true, mode: 0o700});
         const dstFile = path.join(dstDir, `${newSessionId}.jsonl`);
-        await fs.writeFile(dstFile, rewritten.join("\n") + "\n", {mode: 0o600});
+        await writeVerifiedCopy(dstFile, rewritten.join("\n") + "\n");
         return {ok: true, modeUsed: "native", actualMode: "native", targetSessionId: newSessionId, newSessionId, targetFile: dstFile};
       }
     } else if (srcBase === "codex") {
-      const srcFile = await findFileRecursive(path.join(src.codexHome, "sessions"), name => name.includes(sourceSessionId) && name.endsWith(".jsonl"), 5);
+      const srcFile = await findFileRecursive(path.join(src.codexHome, "sessions"), name => name.endsWith(sourceSessionId + ".jsonl"), 5);
       if (srcFile) {
+        let copiedSessionMeta = false;
         const stripEncrypted = (node) => {
           if (!node || typeof node !== "object") return;
           if (Array.isArray(node)) { node.forEach(stripEncrypted); return; }
@@ -366,15 +465,18 @@ export async function copySessionAcrossProfiles({
           for (const v of Object.values(node)) stripEncrypted(v);
         };
         const lines = (await fs.readFile(srcFile, "utf8")).split(/\r?\n/).filter(Boolean);
-        const rewritten = lines.map(line => {
-          let obj; try { obj = JSON.parse(line); } catch { return line; }
+        const rewritten = [];
+        for (const line of lines) {
+          const obj = await copyImageFields(JSON.parse(line), imageContext);
           if (obj.type === "session_meta" && obj.payload && typeof obj.payload === "object") {
+            copiedSessionMeta = true;
             obj.payload.id = newSessionId;
             if (targetCwd) obj.payload.cwd = targetCwd;
           }
           if (stripThinkingSignatures) stripEncrypted(obj);
-          return JSON.stringify(obj);
-        });
+          rewritten.push(JSON.stringify(obj));
+        }
+        if (!copiedSessionMeta) throw new Error("源 Codex 会话缺少 session_meta");
         const now = new Date();
         const y = String(now.getUTCFullYear());
         const m = String(now.getUTCMonth() + 1).padStart(2, "0");
@@ -383,60 +485,61 @@ export async function copySessionAcrossProfiles({
         const dstDir = path.join(dst.codexHome, "sessions", y, m, d);
         await fs.mkdir(dstDir, {recursive: true, mode: 0o700});
         const dstFile = path.join(dstDir, `rollout-${stamp}-${newSessionId}.jsonl`);
-        await fs.writeFile(dstFile, rewritten.join("\n") + "\n", {mode: 0o600});
+        await writeVerifiedCopy(dstFile, rewritten.join("\n") + "\n");
         return {ok: true, modeUsed: "native", actualMode: "native", targetSessionId: newSessionId, newSessionId, targetFile: dstFile};
       }
     } else if (srcBase === "antigravity") {
-      const srcDir = src.isBase ? path.join(src.sessionsDir, "antigravity") : src.sessionsDir;
-      const srcFile = path.join(srcDir, `${sourceSessionId}.json`);
-      try {
-        const rec = JSON.parse(await fs.readFile(srcFile, "utf8"));
-        const dstAgentDir = dst.isBase ? path.join(dst.sessionsDir, "antigravity") : dst.sessionsDir;
-        await fs.mkdir(dstAgentDir, {recursive: true, mode: 0o700});
-        let copiedRemoteId = null;
-        if (rec.remoteSessionId) {
-          const srcDb = path.join(src.geminiDir, "antigravity-cli", "conversations", `${rec.remoteSessionId}.db`);
-          const newRemoteId = randomUUID();
-          const dstDb = path.join(dst.geminiDir, "antigravity-cli", "conversations", `${newRemoteId}.db`);
-          if (await copyEntryDereference(srcDb, dstDb)) {
-            copiedRemoteId = newRemoteId;
-            // Rewrite trajectory_meta IDs in the copied SQLite DB so agy resumes cleanly under newRemoteId
+      const rec = await readMirrorSession(src, sourceSessionId);
+      // Older native copies retained their parent's absolute .images path.
+      if (includeImages && rec.copiedFrom?.profileId) {
+        imageContext.inheritedRoot = profileSessionDirectory(resolveProfilePaths(rec.copiedFrom.profileId, {baseHome, profilesRoot}));
+      }
+      await copyImageFields(rec, imageContext);
+      const dstAgentDir = profileSessionDirectory(dst);
+      await fs.mkdir(dstAgentDir, {recursive: true, mode: 0o700});
+      let copiedRemoteId = null;
+      if (includeImages && rec.remoteSessionId) {
+        const srcDb = path.join(src.geminiDir, "antigravity-cli", "conversations", `${rec.remoteSessionId}.db`);
+        const newRemoteId = randomUUID();
+        const dstDb = path.join(dst.geminiDir, "antigravity-cli", "conversations", `${newRemoteId}.db`);
+        if (await copyEntryDereference(srcDb, dstDb)) {
+          copiedRemoteId = newRemoteId;
+          // Rewrite trajectory_meta IDs in the copied SQLite DB so agy resumes cleanly under newRemoteId
+          try {
+            const {DatabaseSync} = await import("node:sqlite");
+            const db = new DatabaseSync(dstDb);
             try {
-              const {DatabaseSync} = await import("node:sqlite");
-              const db = new DatabaseSync(dstDb);
-              try {
-                const cols = db.prepare("PRAGMA table_info(trajectory_meta)").all().map(c => String(c.name));
-                if (cols.includes("trajectory_id")) {
-                  db.prepare("UPDATE trajectory_meta SET trajectory_id = ?").run(newRemoteId);
-                }
-                if (cols.includes("cascade_id")) {
-                  db.prepare("UPDATE trajectory_meta SET cascade_id = ?").run(newRemoteId);
-                }
-              } finally {
-                db.close();
+              const cols = db.prepare("PRAGMA table_info(trajectory_meta)").all().map(c => String(c.name));
+              if (cols.includes("trajectory_id")) {
+                db.prepare("UPDATE trajectory_meta SET trajectory_id = ?").run(newRemoteId);
               }
-            } catch {}
-            // Also copy brain artifacts directory if present
-            const srcBrain = path.join(src.geminiDir, "antigravity-cli", "brain", rec.remoteSessionId);
-            const dstBrain = path.join(dst.geminiDir, "antigravity-cli", "brain", newRemoteId);
-            await copyEntryDereference(srcBrain, dstBrain).catch(() => {});
-          }
+              if (cols.includes("cascade_id")) {
+                db.prepare("UPDATE trajectory_meta SET cascade_id = ?").run(newRemoteId);
+              }
+            } finally {
+              db.close();
+            }
+          } catch {}
+          // Also copy brain artifacts directory if present
+          const srcBrain = path.join(src.geminiDir, "antigravity-cli", "brain", rec.remoteSessionId);
+          const dstBrain = path.join(dst.geminiDir, "antigravity-cli", "brain", newRemoteId);
+          await copyEntryDereference(srcBrain, dstBrain).catch(() => {});
         }
-        const clonedRec = {
-          ...rec,
-          id: newSessionId,
-          agentId: dst.isBase ? "antigravity" : dst.id,
-          cwd: targetCwd || rec.cwd,
-          title: resolvedTitle || `${rec.title || "会话"} 副本`,
-          remoteSessionId: copiedRemoteId,
-          pendingContextBridge: !copiedRemoteId && Array.isArray(rec.messages) && rec.messages.length > 0,
-          copiedFrom: {profileId: src.id, sessionId: sourceSessionId},
-          updatedAt: Date.now(),
-        };
-        const dstFile = path.join(dstAgentDir, `${newSessionId}.json`);
-        await fs.writeFile(dstFile, JSON.stringify(clonedRec, null, 2) + "\n", {mode: 0o600});
-        return {ok: true, modeUsed: "native", actualMode: "native", targetSessionId: newSessionId, newSessionId, targetFile: dstFile};
-      } catch {}
+      }
+      const clonedRec = {
+        ...rec,
+        id: newSessionId,
+        agentId: dst.isBase ? "antigravity" : dst.id,
+        cwd: targetCwd || rec.cwd,
+        title: resolvedTitle || `${rec.title || "会话"} 副本`,
+        remoteSessionId: copiedRemoteId,
+        pendingContextBridge: !copiedRemoteId && Array.isArray(rec.messages) && rec.messages.length > 0,
+        copiedFrom: {profileId: src.id, sessionId: sourceSessionId},
+        updatedAt: Date.now(),
+      };
+      const dstFile = path.join(dstAgentDir, `${newSessionId}.json`);
+      await writeVerifiedCopy(dstFile, JSON.stringify(clonedRec, null, 2) + "\n");
+      return {ok: true, modeUsed: "native", actualMode: "native", targetSessionId: newSessionId, newSessionId, targetFile: dstFile};
     }
   }
 
@@ -451,6 +554,7 @@ export async function copySessionAcrossProfiles({
   const bridgePrompt = portable.summaryText
     ? `[跨环境会话迁移上下文 · 来源 ${src.id}/${sourceSessionId}]\n以下是此前对话的关键记录，请在此基础上无缝继续：\n\n${portable.summaryText}`
     : "";
+  if (!bridgePrompt && dstBase !== "antigravity") throw new Error("源会话没有可迁移的对话上下文");
   const bridgeDir = path.join(dst.root, "session-bridges");
   await fs.mkdir(bridgeDir, {recursive: true, mode: 0o700});
   const bridgeFile = path.join(bridgeDir, `${newSessionId}.json`);
@@ -470,27 +574,26 @@ export async function copySessionAcrossProfiles({
 
   // 若目标为 Antigravity 或其克隆分身，直接物化为 hub 会话记录以便立即在列表可见
   if (dstBase === "antigravity") {
-    const dstAgentDir = dst.isBase ? path.join(dst.sessionsDir, "antigravity") : dst.sessionsDir;
+    const dstAgentDir = profileSessionDirectory(dst);
     await fs.mkdir(dstAgentDir, {recursive: true, mode: 0o700});
-    await fs.writeFile(path.join(dstAgentDir, `${newSessionId}.json`), JSON.stringify({
+    await writeVerifiedCopy(path.join(dstAgentDir, `${newSessionId}.json`), JSON.stringify({
       id: newSessionId,
       agentId: dst.isBase ? "antigravity" : dst.id,
       cwd: targetCwd,
       title: resolvedTitle || `来自 ${src.id} 的会话`,
-      messages: portable.turns.map((t, i) => ({id: `m_${i}`, role: t.role, text: t.text, ts: Date.now()})),
+      messages: portable.turns.map((t, i) => ({id: `m_${i}`, role: t.role === "assistant" ? "agent" : t.role, text: t.text, ts: Date.now()})),
       remoteSessionId: null,
       pendingContextBridge: portable.turns.length > 0,
       copiedFrom: {profileId: src.id, sessionId: sourceSessionId},
       updatedAt: Date.now(),
-    }, null, 2) + "\n", {mode: 0o600});
+    }, null, 2) + "\n");
   }
 
   return {
-    ok: true,
+    ok: dstBase === "antigravity",
     modeUsed: "bridge",
     actualMode: "context_bridge",
-    targetSessionId: newSessionId,
-    newSessionId,
+    ...(dstBase === "antigravity" ? {targetSessionId: newSessionId, newSessionId} : {requiresCreation: true}),
     bridgeFile,
     bridgePrompt,
     turnCount: portable.turns.length,

@@ -271,7 +271,7 @@ fun EnvironmentHubScreen(
                             padding = PaddingValues(start = 13.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
                             onClick = { editingVar = item },
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
@@ -559,7 +559,6 @@ fun EnvironmentHubScreen(
                 }
             }
         }
-        Spacer(Modifier.height(16.dp))
     }
 
     deletingVar?.let { target ->

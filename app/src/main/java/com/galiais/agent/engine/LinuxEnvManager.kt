@@ -6,6 +6,10 @@ import android.os.Process
 import android.util.Log
 import com.galiais.agent.LinuxRuntime
 import com.galiais.agent.RunControl
+import com.galiais.agent.checkedLocalChild
+import com.galiais.agent.deleteManagedTree
+import com.galiais.agent.publishLocalTree
+import com.galiais.agent.ManagedProcess
 import com.galiais.agent.launchPlatformProcess
 import com.galiais.agent.quote
 import kotlinx.coroutines.CoroutineScope
@@ -14,8 +18,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -23,10 +31,30 @@ import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+
+internal fun closeEnvironmentProcess(managed: ManagedProcess) {
+    managed.close(1)
+    check(!managed.process.isAlive) { "环境进程尚未退出" }
+}
+
+internal fun stopEnvironmentProcesses(handles: List<ManagedProcess>, onClosed: (ManagedProcess) -> Unit) {
+    var failure: Exception? = null
+    for (handle in handles) {
+        try {
+            closeEnvironmentProcess(handle)
+            onClosed(handle)
+        } catch (e: Exception) {
+            if (failure == null) failure = e else failure.addSuppressed(e)
+        }
+    }
+    failure?.let { throw it }
+}
 
 /** 多 Linux 环境管理器（Root chroot + 免 Root PRoot，全发行版生命周期、快照、挂载、网络、换源与服务管控）。 */
 class LinuxEnvManager(
@@ -35,6 +63,33 @@ class LinuxEnvManager(
     private val settings: AppSettings,
     private val onNotify: (String) -> Unit,
 ) {
+    private val restoreLock = Mutex()
+    private val processes = mutableMapOf<String, MutableSet<ManagedProcess>>()
+
+    // All registration and cleanup run under restoreLock, including natural exits.
+    private fun register(envId: String, managed: ManagedProcess) {
+        processes.getOrPut(envId) { mutableSetOf() }.add(managed)
+        kotlin.concurrent.thread(isDaemon = true, name = "linux-env-$envId-exit") {
+            managed.process.waitFor()
+            scope.launch(Dispatchers.IO) {
+                restoreLock.withLock {
+                    if (processes[envId]?.contains(managed) == true) {
+                        runCatching { closeRegistered(envId, managed) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun closeRegistered(envId: String, managed: ManagedProcess) {
+        closeEnvironmentProcess(managed)
+        forget(envId, managed)
+    }
+
+    private fun forget(envId: String, managed: ManagedProcess) {
+        processes[envId]?.remove(managed)
+        if (processes[envId]?.isEmpty() == true) processes.remove(envId)
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val statesFlow = MutableStateFlow<Map<String, LinuxEnvRuntimeState>>(emptyMap())
     val states: StateFlow<Map<String, LinuxEnvRuntimeState>> = statesFlow.asStateFlow()
@@ -89,8 +144,8 @@ class LinuxEnvManager(
     /** 保存环境配置（自动同步自定义挂载清单与基础安全字段）。 */
     fun saveEnvConfig(config: LinuxEnvConfig): LinuxEnvConfig {
         val normalized = config.normalized()
+        LinuxEnvOps.writeExtraMountsFile(app, normalized)
         settings.saveLinuxEnv(normalized)
-        runCatching { LinuxEnvOps.writeExtraMountsFile(app, normalized) }
         refreshAllStates()
         return normalized
     }
@@ -348,6 +403,7 @@ class LinuxEnvManager(
             sourceRef = src.id,
             createdAt = System.currentTimeMillis(),
         ).normalized()
+        LinuxEnvOps.validateMounts(copy)
         settings.saveLinuxEnv(copy)
         updateEnvState(copy.id) { it.copy(phase = "installing", progressMessage = "正在克隆 ${src.name}…") }
         activeTaskFlow.value = "正在克隆 ${src.name}…"
@@ -372,9 +428,13 @@ class LinuxEnvManager(
     }
 
     /** 启动或唤醒环境（执行启动前/后 Hook、自动写入网络配置、启动自启后台服务）。 */
-    suspend fun startEnv(envId: String) {
+    suspend fun startEnv(envId: String) = restoreLock.withLock { startEnvLocked(envId) }
+
+    private suspend fun startEnvLocked(envId: String) {
         val env = getEnv(envId)
+        LinuxEnvOps.validateMounts(env)
         if (env.isPrimaryDefault) {
+            withContext(Dispatchers.IO) { LinuxEnvOps.writeExtraMountsFile(app, env) }
             runtime.start()
             return
         }
@@ -391,7 +451,7 @@ class LinuxEnvManager(
                 LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-lc", env.distroOps.postStartHook), 60)
             }
             for (svc in env.distroOps.services.filter { it.autoStart }) {
-                runCatching { startService(envId, svc) }
+                runCatching { startServiceLocked(envId, svc) }
             }
             updateEnvState(envId) { it.copy(phase = "running", installed = true, progressMessage = "") }
             onNotify("已启动环境：${env.name}")
@@ -402,27 +462,45 @@ class LinuxEnvManager(
     }
 
     /** 停止单个 Linux 环境（仅精准终止该环境内进程并按逆序安全卸载，不影响默认环境及其他发行版）。 */
-    suspend fun stopEnv(envId: String) {
+    suspend fun stopEnv(envId: String) = restoreLock.withLock { stopEnvLocked(envId) }
+
+    private suspend fun stopEnvLocked(envId: String) {
         val env = getEnv(envId)
+        require(env.id == envId) { "环境不存在：$envId" }
+        withContext(Dispatchers.IO) {
+            stopEnvironmentProcesses(processes[envId].orEmpty().toList()) { forget(envId, it) }
+        }
         if (env.isPrimaryDefault) {
+            if (runtime.hubAvailable) {
+                val services = runtime.hubRequest("linux/services", jsonOf("action" to "list")).getJSONArray("services")
+                for (i in 0 until services.length()) {
+                    val id = requireServiceId(services.getJSONObject(i).getString("id"))
+                    val result = runtime.hubRequest("linux/services", jsonOf("action" to "stop", "id" to id))
+                    check(result.optBoolean("stopped")) { "服务 $id 尚未停止" }
+                }
+            }
             runtime.stop()
-            return
+            val ended = withTimeout(60_000) { runtime.snapshot.first { it.idle } }
+            check(ended.state != "error") { ended.message }
         }
         val root = LinuxEnvOps.resolveEnvRoot(app, env)
         withContext(Dispatchers.IO) {
             if (env.backend == RUNTIME_MODE_ROOT) {
-                LinuxEnvOps.runRootOneShot(LinuxEnvOps.buildSafeUnmountAndDeleteScript(root, deleteAfterUnmount = false), 30)
+                val stopped = LinuxEnvOps.runRootOneShot(LinuxEnvOps.buildSafeUnmountAndDeleteScript(root, deleteAfterUnmount = false), 30)
+                check(stopped.code == 0) { "停止客体失败：${stopped.stderr}" }
             }
+            checkRestoreIdle(root, env)
         }
         updateEnvState(envId) { it.copy(phase = "stopped", activeProcesses = 0, progressMessage = "") }
         onNotify("已停止环境：${env.name}")
     }
 
     /** Fail-Closed 彻底删除非默认 Linux 环境（硬校验零残余挂载后才执行 rm -rf，保护 /sdcard 与 /shared）。 */
-    suspend fun deleteEnv(envId: String) {
+    suspend fun deleteEnv(envId: String) = restoreLock.withLock {
         val env = getEnv(envId)
         require(!env.isPrimaryDefault) { "不能直接删除默认主环境，请在运行环境维护中使用重置/卸载" }
         val root = LinuxEnvOps.resolveEnvRoot(app, env)
+        stopEnvLocked(envId)
         activeTaskFlow.value = "正在安全卸载并删除 ${env.name}…"
         try {
             withContext(Dispatchers.IO) {
@@ -431,15 +509,15 @@ class LinuxEnvManager(
                     if (res.code == 42 || res.stderr.contains("ABORT_MOUNT_STILL_ACTIVE")) {
                         error("检测到仍有活跃挂载点未卸载，已终止删除以保护外部目录，请先停止占用进程后重试")
                     }
-                    if (res.code != 0 && root.exists()) error("删除目录失败：${res.stderr.ifBlank { res.stdout }}")
+                    if (res.code != 0) error("删除目录失败：${res.stderr.ifBlank { res.stdout }}")
                 } else {
-                    if (root.exists()) check(root.deleteRecursively()) { "无法删除 PRoot 环境目录" }
+                    deleteManagedTree(File(app.filesDir, "lx"), root)
                 }
                 File(app.filesDir, "lx-mounts-${env.id}.list").delete()
                 File(app.filesDir, "lx-env-${env.id}.env").delete()
                 File(app.filesDir, ".linux-mount-${env.id}.lock").delete()
-                LinuxEnvOps.stageDir(app, env.id).deleteRecursively()
-                LinuxEnvOps.backupsDir(app, env.id).deleteRecursively()
+                deleteManagedTree(app.filesDir, LinuxEnvOps.stageDir(app, env.id))
+                deleteManagedTree(app.filesDir, File(app.filesDir, "lx-backups/${env.id}"))
             }
             settings.deleteLinuxEnv(envId)
             statesFlow.value = statesFlow.value - envId
@@ -472,21 +550,68 @@ class LinuxEnvManager(
     }
 
     /** 从快照 `.tar.gz` 恢复环境（保留配置元信息）。 */
-    suspend fun restoreSnapshot(envId: String, snapshotFile: File) {
+    suspend fun restoreSnapshot(envId: String, snapshotFile: File) = restoreLock.withLock {
         val env = getEnv(envId)
         require(!env.isPrimaryDefault) { "请先克隆或创建新环境后再恢复快照" }
         check(snapshotFile.isFile) { "快照文件不存在" }
-        stopEnv(envId)
         activeTaskFlow.value = "正在从快照恢复 ${env.name}…"
         try {
             val root = LinuxEnvOps.resolveEnvRoot(app, env)
             withContext(Dispatchers.IO) {
-                extractRootfsArchive(snapshotFile, root, env)
-                provisionGuestBaseDirs(root, env)
+                checkedLocalChild(app.filesDir, root)
+                val tx = UUID.randomUUID().toString()
+                val stage = File(root.parentFile, "${root.name}.restore.$tx")
+                val backup = File(root.parentFile, "${root.name}.pre-restore.$tx")
+                val journal = File(root.parentFile, "${root.name}.restore-state")
+                check(journal.createNewFile()) { "上次恢复尚未完成，请检查 $journal 与同目录备份" }
+                try {
+                    journal.writeText("preparing $tx\n")
+                    check(stage.mkdir())
+                    extractRootfsArchive(snapshotFile, stage, env)
+                    check(Files.isDirectory(File(stage, "etc").toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                        (File(stage, "usr/bin").isDirectory || File(stage, "bin").isDirectory)) { "快照缺少基本系统目录" }
+                    provisionGuestBaseDirs(stage, env)
+                    stopEnvLocked(envId)
+                    journal.writeText("switching $tx\n")
+                    switchSnapshotRoot(root, stage, backup)
+                    journal.writeText("committed $tx\n")
+                    removeRestoreTree(backup, env)
+                } finally {
+                    if (stage.exists()) removeRestoreTree(stage, env)
+                    if (!backup.exists() && root.isDirectory) journal.delete()
+                }
             }
             refreshAllStates()
             onNotify("已恢复快照：${env.name}")
         } finally { activeTaskFlow.value = null }
+    }
+
+    private fun removeRestoreTree(tree: File, env: LinuxEnvConfig) {
+        checkedLocalChild(app.filesDir, tree)
+        if (env.backend == RUNTIME_MODE_ROOT) {
+            val res = LinuxEnvOps.runRootOneShot("rm -rf -- ${quote(tree.absolutePath)}", 120)
+            check(res.code == 0) { "清理恢复目录失败：$tree" }
+        } else deleteManagedTree(app.filesDir, tree)
+    }
+
+    private fun checkRestoreIdle(root: File, env: LinuxEnvConfig) {
+        val target = quote(root.absolutePath)
+        val alt = quote(root.absolutePath.replace("/data/user/0/", "/data/data/"))
+        val script = """
+            for p in /proc/[0-9]*; do
+                r=${'$'}(readlink "${'$'}p/root" 2>/dev/null)
+                case "${'$'}r" in $target|$alt) exit 1 ;; esac
+                case "${'$'}(readlink "${'$'}p/exe" 2>/dev/null)" in
+                    */libproot.so) dd if="${'$'}p/cmdline" bs=65536 count=1 2>/dev/null | tr '\000' '\n' | grep -Fxq $target && exit 1 ;;
+                esac
+            done
+            while read -r dev mount rest; do
+                case "${'$'}mount" in $target|$target/*|$alt|$alt/*) exit 1 ;; esac
+            done < /proc/mounts || exit 1
+            exit 0
+        """.trimIndent()
+        val result = if (env.backend == RUNTIME_MODE_ROOT) LinuxEnvOps.runRootOneShot(script, 30) else runLocalShell(script, 30)
+        check(result.code == 0) { "环境仍有活跃进程或挂载，无法切换根目录" }
     }
 
     fun listSnapshots(envId: String): List<File> =
@@ -709,29 +834,49 @@ class LinuxEnvManager(
         }
     }
 
-    suspend fun startService(envId: String, service: LinuxManagedService): JSONObject {
+    suspend fun startService(envId: String, service: LinuxManagedService): JSONObject =
+        restoreLock.withLock { startServiceLocked(envId, service) }
+
+    private suspend fun startServiceLocked(envId: String, service: LinuxManagedService): JSONObject {
+        requireServiceId(service.id)
         val env = getEnv(envId)
         if (env.isPrimaryDefault && runtime.hubAvailable) {
             return runtime.hubRequest("linux/services", jsonOf("action" to "start", "service" to service.toJson()), timeoutMs = 15_000)
         }
         val logPath = "/tmp/solbraid-svc-${service.id}.log"
-        val cmd = "cd ${quote(service.cwd)} && nohup /bin/sh -lc ${quote(service.command)} >$logPath 2>&1 </dev/null & echo \$!"
-        val res = LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-c", cmd), 20)
-        return JSONObject().put("ok", res.code == 0).put("pid", res.stdout.trim().toIntOrNull() ?: 0)
+        return withContext(Dispatchers.IO) {
+            val script = File(app.filesDir, "vm-runtime/" + if (env.backend == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh")
+            val cmd = "cd ${quote(service.cwd)} && exec 3>&1 >${quote(logPath)} 2>&1 && echo \$\$ >&3 && exec 3>&- && exec /bin/sh -lc ${quote(service.command)}"
+            val managed = launchPlatformProcess(app, env.backend, script, listOf("/bin/sh", "-c", cmd), LinuxEnvOps.buildEnvVars(app, env))
+            register(envId, managed)
+            try {
+                val reader = managed.process.inputStream.bufferedReader()
+                managed.acknowledge(reader)
+                val pid = reader.readLine()?.toIntOrNull() ?: error("服务启动失败")
+                JSONObject().put("ok", true).put("pid", pid)
+            } catch (err: Exception) {
+                closeRegistered(envId, managed)
+                throw err
+            }
+        }
     }
 
     suspend fun readServiceLogs(envId: String, serviceId: String): String {
+        requireServiceId(serviceId)
         val env = getEnv(envId)
         if (env.isPrimaryDefault && runtime.hubAvailable) {
             val res = runtime.hubRequest("linux/services", jsonOf("action" to "logs", "id" to serviceId), timeoutMs = 10_000)
             return res.optString("logs", "")
         }
-        val res = LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-c", "tail -n 120 /tmp/solbraid-svc-${serviceId}.log 2>/dev/null || true"), 15)
+        val res = LinuxEnvOps.execInEnv(app, env, listOf("tail", "-n", "120", "/tmp/solbraid-svc-${serviceId}.log"), 15)
         return res.stdout
     }
 
     /** 为非默认 Linux 环境拉起一次性本地回环 PTY 桥接器，返回 (port, token) 供统一多标签终端直连。 */
-    suspend fun spawnEnvTerminalBridge(envId: String, cwd: String, cols: Int, rows: Int): Pair<Int, String> = withContext(Dispatchers.IO) {
+    suspend fun spawnEnvTerminalBridge(envId: String, cwd: String, cols: Int, rows: Int): Pair<Int, String> =
+        restoreLock.withLock { spawnBridgeLocked(envId, cwd, cols, rows) }
+
+    private suspend fun spawnBridgeLocked(envId: String, cwd: String, cols: Int, rows: Int): Pair<Int, String> = withContext(Dispatchers.IO) {
         val env = getEnv(envId)
         if (env.isMusl) LinuxEnvOps.ensureAlpineGlibcLayer(app)
         val token = UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "").take(16)
@@ -748,6 +893,7 @@ class LinuxEnvManager(
             rows.toString(),
         )
         val managed = launchPlatformProcess(app, env.backend, script, args, envMap)
+        register(envId, managed)
         try {
             val reader = BufferedReader(InputStreamReader(managed.process.inputStream, Charsets.UTF_8))
             managed.acknowledge(reader)
@@ -758,14 +904,10 @@ class LinuxEnvManager(
             }
             val port = line.removePrefix("READY ").trim().toIntOrNull()
                 ?: error("目标环境终端桥接返回无效端口：$line")
-            kotlin.concurrent.thread(start = true, isDaemon = true, name = "solbraid-env-pty-${env.id}") {
-                runCatching { managed.process.waitFor() }
-                runCatching { managed.close(0) }
-            }
             updateEnvState(envId) { it.copy(phase = "running", installed = true) }
             port to token
         } catch (err: Exception) {
-            runCatching { managed.close(1) }
+            closeRegistered(envId, managed)
             throw err
         }
     }
@@ -818,9 +960,7 @@ class LinuxEnvManager(
     /** 通过主环境共享暂存卷 `/opt/solbraid-oci-stage` 拉取 OCI 镜像并原子迁入目标 RootFS 目录。 */
     private suspend fun pullOciIntoRoot(imageRef: String, arch: String, targetRoot: File, config: LinuxEnvConfig) {
         check(runtime.hubAvailable) { "拉取 OCI 镜像需要先启动主运行环境" }
-        val stageHostDir = LinuxEnvOps.stageDir(app, "oci-${config.id}")
-        stageHostDir.deleteRecursively()
-        stageHostDir.mkdirs()
+        val stageHostDir = newExchangeDirectory()
         try {
             val guestStageDir = "/opt/solbraid-oci-stage/${stageHostDir.name}"
             val res = runtime.hubRequest(
@@ -831,25 +971,26 @@ class LinuxEnvManager(
             if (!res.optBoolean("ok", true)) error(res.optString("error", "OCI 镜像拉取失败"))
             promoteStageToRoot(stageHostDir, targetRoot, config.backend)
         } finally {
-            stageHostDir.deleteRecursively()
+            deleteManagedTree(app.filesDir, stageHostDir)
         }
     }
 
     /** 将暂存目录原子迁入最终 RootFS 路径（Root 模式同时归整属主为 root:root）。 */
     private fun promoteStageToRoot(stageHostDir: File, targetRoot: File, backend: String) {
-        targetRoot.parentFile?.mkdirs()
+        checkedLocalChild(app.filesDir, targetRoot).parentFile?.mkdirs()
         if (backend == RUNTIME_MODE_ROOT) {
             val qStage = quote(stageHostDir.absolutePath)
-            val qRoot = quote(targetRoot.absolutePath)
-            val cmd = "rm -rf -- $qRoot && mv $qStage $qRoot && chown -R 0:0 $qRoot"
+            val cmd = "chown -R 0:0 $qStage && chmod 755 $qStage"
             val res = LinuxEnvOps.runRootOneShot(cmd, 120)
             if (res.code != 0) error("部署 RootFS 目录失败：${res.stderr.ifBlank { res.stdout }}")
+            if (Files.exists(targetRoot.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                val backup = File(targetRoot.parentFile, "${targetRoot.name}.pre-restore.${UUID.randomUUID()}")
+                switchSnapshotRoot(targetRoot, stageHostDir, backup)
+                val removed = LinuxEnvOps.runRootOneShot("rm -rf -- ${quote(backup.absolutePath)}", 120)
+                check(removed.code == 0) { "清理备份失败：$backup" }
+            } else Files.move(stageHostDir.toPath(), targetRoot.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
         } else {
-            if (targetRoot.exists()) targetRoot.deleteRecursively()
-            if (!stageHostDir.renameTo(targetRoot)) {
-                stageHostDir.copyRecursively(targetRoot, overwrite = true)
-                stageHostDir.deleteRecursively()
-            }
+            publishLocalTree(app.filesDir, stageHostDir, targetRoot)
         }
     }
 
@@ -887,20 +1028,45 @@ class LinuxEnvManager(
             extractArchiveViaStage(archive, targetRoot, config)
             return
         }
-        // 免 Root PRoot 模式：优先经由主环境暂存目录用 GNU tar + xz/bzip2/gzip 解包（借助 PRoot --link2symlink 规避 Android 10+ link(2) 拒绝）
-        if (runtime.hubAvailable) {
-            extractArchiveViaStage(archive, targetRoot, config)
+        val linux = LinuxRuntime(app, RUNTIME_MODE_PROOT)
+        if (kind == "gz" || kind == "tar") {
+            linux.extractTarGzNonRoot(archive, targetRoot, RunControl(), gzip = kind == "gz")
             return
         }
-        if (kind == "gz") {
-            targetRoot.mkdirs()
-            LinuxRuntime(app, RUNTIME_MODE_PROOT).extractTarGzNonRoot(archive, targetRoot, RunControl())
-            return
+        // Decompress the byte stream first. Only the checked Kotlin reader creates archive entries.
+        val decoder = when (kind) {
+            "xz" -> "xz"
+            "bz2" -> "bzip2"
+            "zst" -> "zstd"
+            else -> error("未知的 RootFS 压缩格式：$kind")
         }
-        targetRoot.mkdirs()
-        val tarBin = resolveTarBinary()
-        val res = runLocalShell("$tarBin -xf ${quote(archive.absolutePath)} -C ${quote(targetRoot.absolutePath)}", 300)
-        if (res.code != 0) error("解压 RootFS 失败（请先启动主运行环境以启用 .tar.$kind 解包能力）：${res.stderr.ifBlank { res.stdout }}")
+        val stage = newExchangeDirectory()
+        try {
+            val raw = File(stage, "rootfs.tar")
+            val command = "/system/bin/$decoder"
+            if (File(command).canExecute()) {
+                val res = runLocalShell("$command -dc ${quote(archive.absolutePath)} > ${quote(raw.absolutePath)}", 300)
+                check(res.code == 0) { "解压 $kind 失败：${res.stderr}" }
+            } else {
+                check(runtime.hubAvailable) { "请启动主运行环境以提供 $decoder 解压器" }
+                archive.copyTo(File(stage, "input"))
+                val guest = "/opt/solbraid-oci-stage/${stage.name}"
+                val cmd = "cd ${quote(guest)} && exec $decoder -dc input > rootfs.tar"
+                val primary = getEnv(DEFAULT_LINUX_ENV_ID)
+                val res = LinuxEnvOps.execInEnv(app, primary, listOf("/bin/sh", "-c", cmd), 300)
+                check(res.code == 0) { "解压 $kind 失败：${res.stderr}" }
+            }
+            check(Files.isRegularFile(raw.toPath(), LinkOption.NOFOLLOW_LINKS))
+            linux.extractTarGzNonRoot(raw, targetRoot, RunControl(), gzip = false)
+        } finally {
+            deleteManagedTree(app.filesDir, stage)
+        }
+    }
+
+    private fun newExchangeDirectory(): File {
+        val base = checkedLocalChild(app.filesDir, LinuxEnvOps.stageBaseDir(app))
+        check(Files.isDirectory(base.toPath(), LinkOption.NOFOLLOW_LINKS)) { "交换目录无效" }
+        return Files.createTempDirectory(base.toPath(), "rootfs-").toFile()
     }
 
     /** 优先调用默认主环境内置的离线 xz / bzip2 二进制（经 glibc 动态加载器直跑）解压 .tar.xz / .tar.bz2。 */
@@ -930,32 +1096,31 @@ class LinuxEnvManager(
 
     private suspend fun extractArchiveViaStage(archive: File, targetRoot: File, config: LinuxEnvConfig) {
         check(runtime.hubAvailable) { "当前压缩格式需要主运行环境提供解包支持，请先启动主运行环境" }
-        val stageArc = LinuxEnvOps.stageDir(app, "arc-${config.id}.tar")
-        val stageOut = LinuxEnvOps.stageDir(app, "out-${config.id}")
-        stageOut.deleteRecursively()
-        stageOut.mkdirs()
+        val exchange = newExchangeDirectory()
+        val stageArc = File(exchange, "input.tar")
+        val stageOut = File(exchange, "output")
         try {
-            archive.copyTo(stageArc, overwrite = true)
+            archive.copyTo(stageArc)
             val res = runtime.hubRequest(
                 "linux/extractArchive",
                 jsonOf(
-                    "archivePath" to "/opt/solbraid-oci-stage/${stageArc.name}",
-                    "destDir" to "/opt/solbraid-oci-stage/${stageOut.name}",
+                    "archivePath" to "/opt/solbraid-oci-stage/${exchange.name}/${stageArc.name}",
+                    "destDir" to "/opt/solbraid-oci-stage/${exchange.name}/${stageOut.name}",
                 ),
                 timeoutMs = 600_000,
             )
             if (!res.optBoolean("ok", true)) error(res.optString("error", "解压 RootFS 失败"))
             promoteStageToRoot(stageOut, targetRoot, config.backend)
         } finally {
-            stageArc.delete()
-            stageOut.deleteRecursively()
+            deleteManagedTree(app.filesDir, exchange)
         }
     }
 
     /** 初始化目标发行版的基础运行目录、用户/网络组（AID_INET=3003）、DNS 与就绪标记。 */
     private fun provisionGuestBaseDirs(root: File, env: LinuxEnvConfig) {
-        val user = env.tuning.defaultUser.trim().ifBlank { "agent" }
+        val user = requireLinuxLogin(env.tuning.defaultUser)
         val shell = env.tuning.loginShell.trim().ifBlank { "/bin/sh" }
+        require(shell.none { it in ":\r\n\u0000" }) { "登录 Shell 含非法字符" }
         val appUid = Process.myUid()
         val hostResolv = listOf(File(app.filesDir, "linux/etc/resolv.conf"), File(app.filesDir, "linux-proot/etc/resolv.conf"))
             .firstOrNull { it.canRead() && it.length() > 0L }
@@ -972,21 +1137,36 @@ class LinuxEnvManager(
         if (env.backend == RUNTIME_MODE_ROOT) {
             val qRoot = quote(root.absolutePath)
             val qUser = quote(user)
-            val qShell = quote(shell)
             val script = buildString {
                 append("set -e\n")
+                val directories = listOf("", "etc", "tmp", "opt", "opt/solbraid-profiles", "opt/galiais-codex",
+                    "opt/galiais-native", "opt/galiais-glibc", "home", "home/$user", "home/$user/workspace")
+                for (relative in directories) {
+                    val dir = quote(File(root, relative).absolutePath)
+                    appendLine("test ! -L $dir && { test ! -e $dir || test -d $dir; } || exit 1")
+                }
+                for (relative in listOf("etc/passwd", "etc/group", "etc/hosts", ".galiais-ready")) {
+                    val file = quote(File(root, relative).absolutePath)
+                    appendLine("test ! -L $file && { test ! -e $file || test -f $file; } || exit 1")
+                }
                 append("mkdir -p $qRoot/etc $qRoot/tmp $qRoot/opt/solbraid-profiles $qRoot/opt/galiais-codex $qRoot/opt/galiais-native")
                 if (env.isMusl) append(" $qRoot/opt/galiais-glibc")
                 if (user != "root") append(" $qRoot/home/$qUser/workspace")
                 append("\n")
                 append("chmod 1777 $qRoot/tmp\n")
                 if (user != "root") {
-                    append("touch $qRoot/etc/passwd $qRoot/etc/group\n")
-                    append("if grep -q '^${user}:' $qRoot/etc/passwd; then ")
-                    append("sed -i \"s|^${user}:x:[0-9]*:[0-9]*:|${user}:x:$appUid:$appUid:|\" $qRoot/etc/passwd; ")
-                    append("else printf '%s:x:%s:%s:Agent:/home/%s:%s\\n' $qUser '$appUid' '$appUid' $qUser $qShell >> $qRoot/etc/passwd; fi\n")
-                    append("grep -q '^appdata:x:$appUid:' $qRoot/etc/group || printf 'appdata:x:%s:\\n' '$appUid' >> $qRoot/etc/group\n")
-                    append("grep -q '^inet:x:3003:' $qRoot/etc/group || printf 'inet:x:3003:%s\\n' $qUser >> $qRoot/etc/group\n")
+                    appendLine(rootPasswdUpdate(File(root, "etc"), user, appUid, shell))
+                    append("test ! -L $qRoot/etc/group && touch $qRoot/etc/group || exit 1\n")
+                    appendLine("""
+                        has_group() {
+                            while IFS=: read -r name password gid members; do
+                                [ "${'$'}name" = "${'$'}1" ] && [ "${'$'}gid" = "${'$'}2" ] && return 0
+                            done < $qRoot/etc/group
+                            return 1
+                        }
+                        has_group appdata '$appUid' || printf 'appdata:x:%s:\n' '$appUid' >> $qRoot/etc/group
+                        has_group inet 3003 || printf 'inet:x:3003:%s\n' $qUser >> $qRoot/etc/group
+                    """.trimIndent())
                     append("chown -R $appUid:$appUid $qRoot/home/$qUser\n")
                 }
                 append("printf '%s' ${quote(hostsContent)} > $qRoot/etc/hosts\n")
@@ -995,33 +1175,38 @@ class LinuxEnvManager(
                 append("printf 'multi-env-v1\\n' > $qRoot/.galiais-ready\n")
             }
             val res = LinuxEnvOps.runRootOneShot(script, 30)
-            if (res.code != 0) Log.w("LinuxEnvManager", "provisionGuestBaseDirs root warning: ${res.stderr}")
+            check(res.code == 0) { "初始化客体用户或网络配置失败：${res.stderr}" }
             return
         }
-        if (user != "root") File(root, "home/$user/workspace").mkdirs()
-        File(root, "etc").mkdirs()
-        File(root, "opt/solbraid-profiles").mkdirs()
-        File(root, "opt/galiais-codex").mkdirs()
-        File(root, "opt/galiais-native").mkdirs()
-        if (env.isMusl) File(root, "opt/galiais-glibc").mkdirs()
-        File(root, "tmp").mkdirs()
+        fun guestFile(relative: String): File {
+            val file = checkedLocalChild(app.filesDir, File(root, relative))
+            check(!Files.isSymbolicLink(file.toPath())) { "配置路径是符号链接：$relative" }
+            return file
+        }
+        if (user != "root") guestFile("home/$user/workspace").mkdirs()
+        guestFile("etc").mkdirs()
+        guestFile("opt/solbraid-profiles").mkdirs()
+        guestFile("opt/galiais-codex").mkdirs()
+        guestFile("opt/galiais-native").mkdirs()
+        if (env.isMusl) guestFile("opt/galiais-glibc").mkdirs()
+        guestFile("tmp").mkdirs()
         if (user != "root") {
-            val passwd = File(root, "etc/passwd")
+            val passwd = guestFile("etc/passwd")
             val curPasswd = runCatching { if (passwd.isFile) passwd.readText(Charsets.UTF_8) else "" }.getOrDefault("")
             if (!curPasswd.lines().any { it.startsWith("$user:") }) {
-                runCatching { passwd.appendText("$user:x:60000:60000:Agent:/home/$user:$shell\n", Charsets.UTF_8) }
+                passwd.appendText("$user:x:60000:60000:Agent:/home/$user:$shell\n", Charsets.UTF_8)
             }
-            val group = File(root, "etc/group")
+            val group = guestFile("etc/group")
             val curGroup = runCatching { if (group.isFile) group.readText(Charsets.UTF_8) else "" }.getOrDefault("")
             if (!curGroup.lines().any { it.startsWith("inet:") }) {
-                runCatching { group.appendText("inet:x:3003:$user\n", Charsets.UTF_8) }
+                group.appendText("inet:x:3003:$user\n", Charsets.UTF_8)
             }
         }
-        val resolvFile = File(root, "etc/resolv.conf")
-        if (resolvFile.exists()) resolvFile.delete()
-        runCatching { resolvFile.writeText(resolvContent, Charsets.UTF_8) }
-        runCatching { File(root, "etc/hosts").writeText(hostsContent, Charsets.UTF_8) }
-        File(root, ".galiais-ready").writeText("multi-env-v1\n", Charsets.UTF_8)
+        val resolvFile = checkedLocalChild(app.filesDir, File(root, "etc/resolv.conf"))
+        Files.deleteIfExists(resolvFile.toPath())
+        resolvFile.writeText(resolvContent, Charsets.UTF_8)
+        guestFile("etc/hosts").writeText(hostsContent, Charsets.UTF_8)
+        guestFile(".galiais-ready").writeText("multi-env-v1\n", Charsets.UTF_8)
     }
 
     private fun writeGuestFile(root: File, backend: String, relPath: String, content: String) {
@@ -1037,8 +1222,9 @@ class LinuxEnvManager(
             )
             if (res.code != 0) error("写入文件失败 $relPath：${res.stderr}")
         } else {
+            checkedLocalChild(app.filesDir, target)
             target.parentFile?.mkdirs()
-            if (target.exists() && !target.isFile) target.delete()
+            if (Files.isSymbolicLink(target.toPath())) Files.delete(target.toPath())
             target.writeText(content, Charsets.UTF_8)
         }
     }
@@ -1064,11 +1250,64 @@ class LinuxEnvManager(
     }
 
     private fun runLocalShell(cmd: String, timeoutSeconds: Long): LinuxExecResult {
-        val proc = ProcessBuilder("/system/bin/sh", "-c", cmd).start()
-        val out = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
-        val err = proc.errorStream.bufferedReader(Charsets.UTF_8).readText()
-        val ok = proc.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
-        if (!ok) { proc.destroyForcibly(); return LinuxExecResult(124, out, err + "\n超时") }
-        return LinuxExecResult(proc.exitValue(), out, err)
+        return LinuxEnvOps.runLocalOneShot(app, cmd, timeoutSeconds)
     }
+}
+
+internal fun switchSnapshotRoot(root: File, stage: File, backup: File) {
+    val atomic = java.nio.file.StandardCopyOption.ATOMIC_MOVE
+    check(Files.isDirectory(root.toPath(), LinkOption.NOFOLLOW_LINKS))
+    Files.move(root.toPath(), backup.toPath(), atomic)
+    try {
+        Files.move(stage.toPath(), root.toPath(), atomic)
+    } catch (failure: Exception) {
+        Files.move(backup.toPath(), root.toPath(), atomic)
+        throw failure
+    }
+}
+
+internal fun rootPasswdUpdate(directory: File, user: String, uid: Int, shell: String): String {
+    requireLinuxLogin(user)
+    require(uid > 0 && shell.none { it in ":\r\n\u0000" })
+    return """
+        (
+            set -eu
+            test ! -L ${quote(directory.absolutePath)}
+            cd ${quote(directory.absolutePath)}
+            test "${'$'}(stat -c %u .)" = "${'$'}(id -u)"
+            dir_mode=${'$'}(stat -c %a .)
+            case "${'$'}dir_mode" in ''|*[!0-7]*|*[2367]?|*[2367]) exit 1 ;; esac
+            test ! -L passwd
+            target=${quote(user)}
+            tmp=${'$'}(mktemp .passwd.XXXXXXXX)
+            trap 'rm -f -- "${'$'}tmp"' EXIT
+            found=0
+            if [ -e passwd ]; then
+                test -f passwd
+                while IFS= read -r line || [ -n "${'$'}line" ]; do
+                    if [ "${'$'}{line%%:*}" = "${'$'}target" ]; then
+                        rest=${'$'}{line#*:}
+                        password=${'$'}{rest%%:*}
+                        rest=${'$'}{rest#*:}
+                        rest=${'$'}{rest#*:}
+                        rest=${'$'}{rest#*:}
+                        printf '%s:%s:%s:%s:%s\n' "${'$'}target" "${'$'}password" '$uid' '$uid' "${'$'}rest"
+                        found=1
+                    else
+                        printf '%s\n' "${'$'}line"
+                    fi
+                done < passwd > "${'$'}tmp"
+            fi
+            if [ "${'$'}found" = 0 ]; then
+                printf '%s:x:%s:%s:Agent:/home/%s:%s\n' "${'$'}target" '$uid' '$uid' "${'$'}target" ${quote(shell)} >> "${'$'}tmp"
+            fi
+            if [ -f passwd ]; then
+                chown "${'$'}(stat -c %u:%g passwd)" "${'$'}tmp"
+                chmod "${'$'}(stat -c %a passwd)" "${'$'}tmp"
+            else
+                chmod 644 "${'$'}tmp"
+            fi
+            mv -f "${'$'}tmp" passwd
+        )
+    """.trimIndent()
 }

@@ -7,10 +7,49 @@ import android.system.Os
 import android.system.OsConstants
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
 import com.galiais.agent.engine.RUNTIME_MODE_ROOT
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+
+
+/** The caller supplies an app-managed anchor. The leaf itself may be a link (for unlink/rename). */
+internal fun checkedLocalChild(anchor: File, child: File): File {
+    val base = anchor.absoluteFile.toPath()
+    val path = child.absoluteFile.toPath()
+    require(path == path.normalize() && path.startsWith(base) && path != base) { "路径越出受管目录：$child" }
+    var parent = path.parent
+    while (parent != base) {
+        check(!Files.isSymbolicLink(parent)) { "路径经过符号链接：$parent" }
+        parent = parent.parent
+    }
+    check(!Files.isSymbolicLink(base)) { "受管目录是符号链接：$base" }
+    return child
+}
+
+internal fun deleteManagedTree(anchor: File, child: File) = deleteLocalTree(checkedLocalChild(anchor, child))
+
+/** Move within the app filesystem. If publication fails, retain the previous tree. */
+@Synchronized
+internal fun publishLocalTree(anchor: File, stage: File, target: File) {
+    checkedLocalChild(anchor, stage)
+    checkedLocalChild(anchor, target)
+    check(Files.isDirectory(stage.toPath(), LinkOption.NOFOLLOW_LINKS))
+    val backup = File(target.parentFile, ".previous-${newId()}")
+    val hadTarget = Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)
+    if (hadTarget) Files.move(target.toPath(), backup.toPath(), StandardCopyOption.ATOMIC_MOVE)
+    try {
+        Files.move(stage.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+    } catch (e: Exception) {
+        if (hadTarget) Files.move(backup.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        throw e
+    }
+    if (hadTarget) deleteManagedTree(anchor, backup)
+}
 
 /** 本地 Linux 根环境（Root chroot 或免 Root PRoot）+ QEMU 虚拟机的安装状态与真实磁盘占用快照。 */
 data class EnvironmentStatus(
@@ -116,19 +155,19 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
                     name.startsWith("zip-in-") || name.startsWith("zip-out-") || name.startsWith("extract-") ||
                         (name.startsWith("galiais-export-") && name.endsWith(".zip")) -> child.lastModified() < tempCutoff
                     name == "root-fs-stage" && child.isDirectory -> {
-                        child.listFiles()?.forEach { sub ->
+                        child.takeUnless { Files.isSymbolicLink(it.toPath()) }?.listFiles()?.forEach { sub ->
                             if (sub.lastModified() < tempCutoff) {
                                 freed += safeSize(sub)
-                                runCatching { sub.deleteRecursively() }
+                                runCatching { deleteManagedTree(cache, sub) }
                             }
                         }
                         false
                     }
                     (name == "exports" || name == "self-build-apks") && child.isDirectory -> {
-                        child.listFiles()?.forEach { sub ->
+                        child.takeUnless { Files.isSymbolicLink(it.toPath()) }?.listFiles()?.forEach { sub ->
                             if (sub.lastModified() < exportCutoff) {
                                 freed += safeSize(sub)
-                                runCatching { sub.deleteRecursively() }
+                                runCatching { deleteManagedTree(cache, sub) }
                             }
                         }
                         false
@@ -137,14 +176,14 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
                 }
                 if (shouldDelete) {
                     freed += safeSize(child)
-                    runCatching { child.deleteRecursively() }
+                    runCatching { deleteManagedTree(cache, child) }
                 }
             }
             return freed
         }
 
         private fun safeSize(file: File): Long {
-            if (!file.exists()) return 0L
+            if (Files.isSymbolicLink(file.toPath()) || !file.exists()) return 0L
             if (file.isFile) return file.length()
             var total = 0L
             val stack = ArrayDeque<File>()
@@ -152,6 +191,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             while (stack.isNotEmpty()) {
                 val cur = stack.removeLast()
                 cur.listFiles()?.forEach { c ->
+                    if (Files.isSymbolicLink(c.toPath())) return@forEach
                     if (c.isDirectory) stack.addLast(c) else if (c.isFile) total += c.length()
                 }
             }
@@ -272,9 +312,8 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         check(cacheDir.canonicalFile.parentFile == context.filesDir.canonicalFile && cacheDir.name == "runtime-downloads") {
             "缓存目录校验失败，已取消清理"
         }
-        cacheDir.listFiles()?.forEach { child ->
-            deleteLocalTree(child)
-        }
+        check(!Files.isSymbolicLink(cacheDir.toPath()))
+        cacheDir.listFiles()?.forEach { child -> deleteManagedTree(context.filesDir, child) }
         return before
     }
 
@@ -285,11 +324,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             val home = File(root, "home/agent")
             listOf("workspace", ".codex", ".claude", ".gemini", ".galiais/agent-sessions", ".galiais/mux", ".galiais/vm")
                 .map { File(home, it) }.forEach { target ->
-                    check(target.canonicalPath.startsWith(home.canonicalPath + File.separator)) { "重置路径指向环境之外：${target.name}" }
-                    if (target.exists()) {
-                        runCatching { runCommand("chmod -R u+rwX -- ${quote(target.absolutePath)} 2>/dev/null || true", control, 30) }
-                        deleteLocalTree(target)
-                    }
+                    deleteManagedTree(context.filesDir, target)
                 }
             check(workspace.isDirectory || workspace.mkdirs()) { "无法重建工作区目录；项目备份已保留" }
             log("工作区与会话已重置")
@@ -321,21 +356,12 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
     fun deleteEnvironment(deleteCache: Boolean, control: RunControl, log: (String) -> Unit) {
         if (isProot) {
             log("正在删除免 Root Ubuntu PRoot 环境")
-            val expectedBase = context.filesDir.canonicalFile
-            if (root.exists()) {
-                check(root.canonicalFile.parentFile == expectedBase && root.name == "linux-proot") { "PRoot 目录校验失败" }
-                // PRoot 根文件系统里可能有只读文件（如 base.qcow2 0440），用 chmod 解除写保护后递归删除。
-                val script = """
-                    set -eu
-                    target=${quote(root.absolutePath)}
-                    chmod -R u+rwX -- "${'$'}target" 2>/dev/null || true
-                    rm -rf -- "${'$'}target"
-                """.trimIndent()
-                val res = runCommand(script, control, 120)
-                check(res.code == 0) { "删除 PRoot 环境失败：${res.text.trim()}" }
+            check(root.name == "linux-proot")
+            deleteManagedTree(context.filesDir, root)
+            context.filesDir.listFiles { f -> f.name.startsWith("linux-proot-install-") }?.forEach {
+                deleteManagedTree(context.filesDir, it)
             }
-            context.filesDir.listFiles { f -> f.name.startsWith("linux-proot-install-") }?.forEach(::deleteLocalTree)
-            deleteLocalTree(File(context.cacheDir, "proot-tmp"))
+            deleteManagedTree(context.cacheDir, File(context.cacheDir, "proot-tmp"))
             if (deleteCache) clearDownloadCache()
             check(!root.exists()) { "删除命令已退出，但 linux-proot 目录仍存在" }
             log(if (deleteCache) "免 Root 环境与下载缓存已删除" else "免 Root 环境已删除，下载缓存保留")
@@ -475,11 +501,9 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             check(ready && workspace.isDirectory) { "安装后无法访问运行环境或工作目录，未确认安装成功" }
             onProgress(1.0f, if (isProot) "免 Root 环境安装完成" else "Root 环境安装完成")
         } finally {
-            if (stage.exists()) {
+            if (Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 if (isProot) {
-                    runCatching {
-                        runCommand("chmod -R u+rwX -- ${quote(stage.absolutePath)} 2>/dev/null || true; rm -rf -- ${quote(stage.absolutePath)}", RunControl(), 30)
-                    }
+                    runCatching { deleteManagedTree(context.filesDir, stage) }
                 } else {
                     runCatching {
                         runCommand("test ${quote(stage.parentFile!!.canonicalPath)} = ${quote(context.filesDir.canonicalPath)} && rm -r -- ${quote(stage.absolutePath)}", RunControl(), 30)
@@ -542,7 +566,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             test ! -e "${'$'}target"
             tar -xzf ${quote(archive.absolutePath)} -C "${'$'}stage"
             chmod 755 "${'$'}stage"
-            test -x "${'$'}stage/bin/sh" && test -x "${'$'}stage/usr/bin/git" && test -x "${'$'}stage/usr/bin/setpriv"
+            test -x "${'$'}stage/bin/sh" && test -x "${'$'}stage/usr/bin/git"
             mkdir -p "${'$'}stage/home/agent/workspace" "${'$'}stage/home/agent/.galiais" "${'$'}stage/dev" "${'$'}stage/proc" "${'$'}stage/tmp" "${'$'}stage/opt/galiais-native"
             printf 'appdata:x:$uid:\n' >> "${'$'}stage/etc/group"
             printf 'inet:x:3003:agent\n' >> "${'$'}stage/etc/group"
@@ -562,7 +586,7 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
                 mknod "${'$'}stage/dev/${'$'}{device%:*}" c 1 "${'$'}{device#*:}"
                 chmod 666 "${'$'}stage/dev/${'$'}{device%:*}"
             done
-            chroot "${'$'}stage" /usr/bin/setpriv --reuid=$uid --regid=$uid --groups=3003,$uid /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/agent /bin/sh /tmp/galiais-verify.sh
+            ${RuntimeKeepAliveManager.trustedHostScriptCommand(context, "run-linux.sh", listOf("--verify-install", stage.absolutePath))}
             umount "${'$'}stage/dev" 2>/dev/null || umount -l "${'$'}stage/dev" 2>/dev/null || true
             trap - EXIT
             rm -f "${'$'}stage/tmp/galiais-verify.sh"
@@ -633,8 +657,6 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
                 val verify = "cd ${quote(toolsTarget.absolutePath)} && test -s files.sha256 && sha256sum -c files.sha256 >/dev/null"
                 val alreadyValid = toolsTarget.isDirectory && runCommand(verify, control, 30).code == 0
                 if (!alreadyValid) {
-                    if (toolsTarget.exists()) deleteLocalTree(toolsTarget)
-                    toolsTarget.mkdirs()
                     extractTarGzNonRoot(toolsArchive, toolsTarget, control)
                     check(runCommand(verify, control, 30).code == 0) { "免 Root 安装工具解压后校验失败，请重试" }
                 }
@@ -643,10 +665,21 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
 
         // 2. 内置 npm 离线包（libpayload_npm.so）
         val npmArchive = File(nlib, "libpayload_npm.so")
-        val resourcesDir = File(root, "opt/galiais-codex/usr/lib/chatgpt/resources")
-        if (npmArchive.isFile && !File(resourcesDir, "lib/node_modules/npm/bin/npm-cli.js").isFile) {
-            resourcesDir.mkdirs()
-            extractTarGzNonRoot(npmArchive, resourcesDir, control)
+        val npmScript = File(runtimeAssetsDir, "prepare-vm-runtime.sh")
+        val npmCommand = "/system/bin/sh ${quote(npmScript.absolutePath)}"
+        val npmArgs = "${quote(root.absolutePath)} ${quote(npmArchive.absolutePath)}"
+        val validation = runCommand("$npmCommand --check-npm $npmArgs", control, 120)
+        if (validation.code == 3) {
+            val stage = Files.createTempDirectory(context.filesDir.toPath(), ".unpack-npm-").toFile()
+            try {
+                unpackLocalTar(npmArchive, stage, control, stripComponents = 3)
+                val publish = runCommand("$npmCommand --prepare-npm $npmArgs ${quote(stage.absolutePath)}", control, 120)
+                check(publish.code == 0) { "npm 离线包发布失败：${publish.text}" }
+            } finally {
+                deleteManagedTree(context.filesDir, stage)
+            }
+        } else {
+            check(validation.code == 0) { "npm 离线包校验失败：${validation.text}" }
         }
 
         val manifest = org.json.JSONObject(File(runtimeAssetsDir, "components.json").readText())
@@ -656,8 +689,6 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             val checksum = File(runtimeAssetsDir, checksumFile)
             val verify = "cd ${quote(target.absolutePath)} && sha256sum -c ${quote(checksum.absolutePath)} >/dev/null"
             if (target.isDirectory && runCommand(verify, control, 60).code == 0) return
-            if (target.exists()) deleteLocalTree(target)
-            check(target.mkdirs()) { "无法创建组件目录：$prefix" }
             extractTarGzNonRoot(File(runtimeAssetsDir, spec.getString("archive")), target, control, strip)
             check(runCommand(verify, control, 60).code == 0) { "$prefix 解压后文件校验失败" }
         }
@@ -668,164 +699,8 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
      * 免 Root 解包 tar.gz：将 POSIX 硬链接（type '1'）转为相对符号链接（避免 Android SELinux 禁止 link() 及
      * PRoot 暂存路径绝对 .l2s 符号链接在 mv 之后断裂）。
      */
-    internal fun extractTarGzNonRoot(archive: File, destination: File, control: RunControl, stripComponents: Int = 0) {
-        fun readExact(input: java.io.InputStream, buf: ByteArray, len: Int): Boolean {
-            var off = 0
-            while (off < len) {
-                val n = input.read(buf, off, len - off)
-                if (n < 0) return if (off == 0) false else error("tar 归档被截断")
-                off += n
-            }
-            return true
-        }
-        fun skipExact(input: java.io.InputStream, count: Long) {
-            var rem = count
-            val scratch = ByteArray(8192)
-            while (rem > 0) {
-                val n = input.read(scratch, 0, minOf(rem, scratch.size.toLong()).toInt())
-                if (n < 0) error("tar 归档内容被截断")
-                rem -= n
-            }
-        }
-        fun cstr(buf: ByteArray, off: Int, len: Int): String {
-            var end = off
-            while (end < off + len && buf[end] != 0.toByte()) end++
-            return String(buf, off, end - off, Charsets.UTF_8)
-        }
-        fun octal(buf: ByteArray, off: Int, len: Int): Long {
-            val s = cstr(buf, off, len).trim()
-            return if (s.isEmpty()) 0L else s.toLong(8)
-        }
-        fun safeRel(raw: String): String {
-            val parts = raw.trimStart('/').split('/').filter { it.isNotEmpty() && it != "." }
-            check(parts.none { it == ".." }) { "tar 归档包含非法上级路径：$raw" }
-            return (if (stripComponents > 0) parts.drop(stripComponents) else parts).joinToString("/")
-        }
-        fun relativeLink(entryRel: String, targetRel: String): String {
-            val from = entryRel.split('/').dropLast(1)
-            val to = targetRel.split('/')
-            var common = 0
-            while (common < from.size && common < to.size && from[common] == to[common]) common++
-            val up = List(from.size - common) { ".." }
-            return (up + to.drop(common)).joinToString("/")
-        }
-        fun removeIfExists(file: File) {
-            val exists = runCatching { Os.lstat(file.absolutePath); true }.getOrDefault(false)
-            if (exists) file.delete()
-        }
-
-        val header = ByteArray(512)
-        val ioBuf = ByteArray(65_536)
-        var paxPath: String? = null
-        var paxLink: String? = null
-        var gnuName: String? = null
-        var gnuLink: String? = null
-        val pendingHardLinks = mutableListOf<Pair<String, String>>()
-
-        java.util.zip.GZIPInputStream(archive.inputStream().buffered()).use { tar ->
-            while (readExact(tar, header, 512)) {
-                control.check()
-                if (header.all { it == 0.toByte() }) break
-                val type = header[156].toInt().toChar()
-                val size = octal(header, 124, 12)
-                val mode = octal(header, 100, 8).toInt() and 0x1FF
-                val prefix = cstr(header, 345, 155)
-                val rawName = cstr(header, 0, 100).let { if (prefix.isNotEmpty()) "$prefix/$it" else it }
-                val rawLink = cstr(header, 157, 100)
-                val pad = ((512 - (size % 512)) % 512)
-
-                if (type == 'x' || type == 'g') {
-                    check(size in 0L..4_194_304L) { "tar PAX 扩展头大小异常：$size" }
-                    val data = ByteArray(size.toInt())
-                    check(readExact(tar, data, data.size)) { "tar PAX 扩展头被截断" }
-                    if (pad > 0) skipExact(tar, pad)
-                    if (type == 'x') {
-                        // PAX 记录长度按 UTF-8 字节偏移计算，不能用 String UTF-16 下标切片
-                        var byteIdx = 0
-                        while (byteIdx < data.size) {
-                            var sp = byteIdx
-                            while (sp < data.size && data[sp] != ' '.code.toByte()) sp++
-                            if (sp <= byteIdx || sp >= data.size) break
-                            val recLen = String(data, byteIdx, sp - byteIdx, Charsets.US_ASCII).toIntOrNull() ?: break
-                            if (recLen <= (sp - byteIdx + 1)) break
-                            val recEnd = (byteIdx + recLen).coerceAtMost(data.size)
-                            val kv = String(data, sp + 1, recEnd - sp - 1, Charsets.UTF_8).trimEnd('\n')
-                            val eq = kv.indexOf('=')
-                            if (eq > 0) {
-                                when (kv.substring(0, eq)) {
-                                    "path" -> paxPath = kv.substring(eq + 1)
-                                    "linkpath" -> paxLink = kv.substring(eq + 1)
-                                }
-                            }
-                            byteIdx = recEnd
-                        }
-                    }
-                    continue
-                }
-                if (type == 'L' || type == 'K') {
-                    check(size in 0L..4_194_304L) { "tar GNU 长文件名头大小异常：$size" }
-                    val data = ByteArray(size.toInt())
-                    check(readExact(tar, data, data.size)) { "tar GNU 长文件名头被截断" }
-                    if (pad > 0) skipExact(tar, pad)
-                    val s = String(data, Charsets.UTF_8).trimEnd('\u0000')
-                    if (type == 'L') gnuName = s else gnuLink = s
-                    continue
-                }
-
-                val rel = safeRel(paxPath ?: gnuName ?: rawName)
-                val linkRaw = paxLink ?: gnuLink ?: rawLink
-                paxPath = null; paxLink = null; gnuName = null; gnuLink = null
-
-                if (rel.isEmpty()) {
-                    if (size > 0) skipExact(tar, size)
-                    if (pad > 0) skipExact(tar, pad)
-                    continue
-                }
-                val dst = File(destination, rel)
-                when (type) {
-                    '5' -> {
-                        dst.mkdirs()
-                        runCatching { Os.chmod(dst.absolutePath, mode or 0x1C0) }
-                        if (size > 0) skipExact(tar, size)
-                    }
-                    '0', '\u0000' -> {
-                        dst.parentFile?.mkdirs()
-                        removeIfExists(dst)
-                        dst.outputStream().use { out ->
-                            var rem = size
-                            while (rem > 0) {
-                                val chunk = minOf(rem, ioBuf.size.toLong()).toInt()
-                                check(readExact(tar, ioBuf, chunk)) { "tar 文件内容被截断：$rel" }
-                                out.write(ioBuf, 0, chunk)
-                                rem -= chunk
-                            }
-                        }
-                        runCatching { Os.chmod(dst.absolutePath, mode or 0x180) }
-                    }
-                    '2' -> {
-                        dst.parentFile?.mkdirs()
-                        removeIfExists(dst)
-                        Os.symlink(linkRaw, dst.absolutePath)
-                        if (size > 0) skipExact(tar, size)
-                    }
-                    '1' -> {
-                        val targetRel = safeRel(linkRaw)
-                        pendingHardLinks.add(rel to targetRel)
-                        if (size > 0) skipExact(tar, size)
-                    }
-                    else -> {
-                        if (size > 0) skipExact(tar, size)
-                    }
-                }
-                if (pad > 0) skipExact(tar, pad)
-            }
-        }
-        for ((entryRel, targetRel) in pendingHardLinks) {
-            val dst = File(destination, entryRel)
-            dst.parentFile?.mkdirs()
-            removeIfExists(dst)
-            Os.symlink(relativeLink(entryRel, targetRel), dst.absolutePath)
-        }
+    internal fun extractTarGzNonRoot(archive: File, destination: File, control: RunControl, stripComponents: Int = 0, gzip: Boolean = true) {
+        extractManagedTar(context.filesDir, archive, destination, control, stripComponents, gzip)
     }
 
     private data class CommandResult(val code: Int, val text: String)
@@ -885,4 +760,210 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         }
     }
 
+}
+
+internal fun extractManagedTar(anchor: File, archive: File, destination: File, control: RunControl, stripComponents: Int = 0, gzip: Boolean = true) {
+    checkedLocalChild(anchor, destination)
+    val parent = destination.parentFile!!
+    Files.createDirectories(parent.toPath())
+    // Keep partially extracted entries outside guest-visible resource directories.
+    val stage = Files.createTempDirectory(anchor.toPath(), ".unpack-").toFile()
+    try {
+        unpackLocalTar(archive, stage, control, stripComponents, gzip)
+        publishLocalTree(anchor, stage, destination)
+    } finally {
+        deleteManagedTree(anchor, stage)
+    }
+}
+
+internal fun unpackLocalTar(archive: File, destination: File, control: RunControl, stripComponents: Int = 0, gzip: Boolean = true) {
+    fun readExact(input: java.io.InputStream, buf: ByteArray, len: Int): Boolean {
+        var off = 0
+        while (off < len) {
+            val n = input.read(buf, off, len - off)
+            if (n < 0) return if (off == 0) false else error("tar 归档被截断")
+            off += n
+        }
+        return true
+    }
+    fun skipExact(input: java.io.InputStream, count: Long) {
+        var rem = count
+        val scratch = ByteArray(8192)
+        while (rem > 0) {
+            val n = input.read(scratch, 0, minOf(rem, scratch.size.toLong()).toInt())
+            if (n < 0) error("tar 归档内容被截断")
+            rem -= n
+        }
+    }
+    fun cstr(buf: ByteArray, off: Int, len: Int): String {
+        var end = off
+        while (end < off + len && buf[end] != 0.toByte()) end++
+        return String(buf, off, end - off, Charsets.UTF_8)
+    }
+    fun octal(buf: ByteArray, off: Int, len: Int): Long {
+        val s = cstr(buf, off, len).trim()
+        return if (s.isEmpty()) 0L else s.toLong(8)
+    }
+    fun safeRel(raw: String): String {
+        val parts = raw.trimStart('/').split('/').filter { it.isNotEmpty() && it != "." }
+        check(parts.none { it == ".." }) { "tar 归档包含非法上级路径：$raw" }
+        return (if (stripComponents > 0) parts.drop(stripComponents) else parts).joinToString("/")
+    }
+    fun relativeLink(entryRel: String, targetRel: String): String {
+        val from = entryRel.split('/').dropLast(1)
+        val to = targetRel.split('/')
+        var common = 0
+        while (common < from.size && common < to.size && from[common] == to[common]) common++
+        val up = List(from.size - common) { ".." }
+        return (up + to.drop(common)).joinToString("/")
+    }
+    check(Files.isDirectory(destination.toPath(), LinkOption.NOFOLLOW_LINKS) && destination.list()?.isEmpty() == true)
+    fun entry(rel: String): File {
+        val file = checkedLocalChild(destination, File(destination, rel))
+        Files.createDirectories(file.parentFile!!.toPath())
+        check(!Files.isSymbolicLink(file.toPath())) { "tar 条目覆盖符号链接：$rel" }
+        return file
+    }
+    fun guestLink(rel: String, raw: String): String {
+        require(raw.isNotEmpty())
+        val parent = destination.toPath().resolve(rel).parent
+        val resolved = if (raw.startsWith('/')) destination.toPath().resolve(raw.trimStart('/')) else parent.resolve(raw)
+        val target = resolved.normalize()
+        check(target.startsWith(destination.toPath())) { "tar 链接越界：$rel" }
+        return parent.relativize(target).toString().ifEmpty { "." }
+    }
+
+    val header = ByteArray(512)
+    val ioBuf = ByteArray(65_536)
+    var paxPath: String? = null
+    var paxLink: String? = null
+    var gnuName: String? = null
+    var gnuLink: String? = null
+    val pendingHardLinks = mutableListOf<Pair<String, String>>()
+
+    archive.inputStream().buffered().use { input ->
+        val tar = if (gzip) java.util.zip.GZIPInputStream(input) else input
+        tar.use {
+            while (true) {
+                check(readExact(tar, header, 512)) { "tar 归档缺少结束标记" }
+                control.check()
+                if (header.all { it == 0.toByte() }) {
+                    // Read through the gzip trailer so a CRC or truncation error prevents publication.
+                    while (true) {
+                        val count = tar.read(ioBuf)
+                        if (count < 0) break
+                        control.check()
+                        check((0 until count).all { ioBuf[it] == 0.toByte() }) { "tar 结束标记后含非填充数据" }
+                    }
+                    break
+                }
+                val checksum = header.indices.sumOf { i -> if (i in 148..155) 32 else header[i].toInt() and 255 }
+                check(octal(header, 148, 8) == checksum.toLong()) { "tar 条目校验失败" }
+                val type = header[156].toInt().toChar()
+                val size = octal(header, 124, 12)
+                check(size >= 0) { "tar 条目长度无效" }
+                val mode = octal(header, 100, 8).toInt() and 0x1FF
+                val prefix = cstr(header, 345, 155)
+                val rawName = cstr(header, 0, 100).let { if (prefix.isNotEmpty()) "$prefix/$it" else it }
+                val rawLink = cstr(header, 157, 100)
+                val pad = ((512 - (size % 512)) % 512)
+
+                if (type == 'x' || type == 'g') {
+                    check(size in 0L..4_194_304L) { "tar PAX 扩展头大小异常：$size" }
+                    val data = ByteArray(size.toInt())
+                    check(readExact(tar, data, data.size)) { "tar PAX 扩展头被截断" }
+                    if (pad > 0) skipExact(tar, pad)
+                    if (type == 'x') {
+                        // PAX 记录长度按 UTF-8 字节偏移计算，不能用 String UTF-16 下标切片
+                        var byteIdx = 0
+                        while (byteIdx < data.size) {
+                            var sp = byteIdx
+                            while (sp < data.size && data[sp] != ' '.code.toByte()) sp++
+                            if (sp <= byteIdx || sp >= data.size) break
+                            val recLen = String(data, byteIdx, sp - byteIdx, Charsets.US_ASCII).toIntOrNull() ?: break
+                            if (recLen <= (sp - byteIdx + 1)) break
+                            val recEnd = (byteIdx + recLen).coerceAtMost(data.size)
+                            val kv = String(data, sp + 1, recEnd - sp - 1, Charsets.UTF_8).trimEnd('\n')
+                            val eq = kv.indexOf('=')
+                            if (eq > 0) {
+                                when (kv.substring(0, eq)) {
+                                    "path" -> paxPath = kv.substring(eq + 1)
+                                    "linkpath" -> paxLink = kv.substring(eq + 1)
+                                }
+                            }
+                            byteIdx = recEnd
+                        }
+                    }
+                    continue
+                }
+                if (type == 'L' || type == 'K') {
+                    check(size in 0L..4_194_304L) { "tar GNU 长文件名头大小异常：$size" }
+                    val data = ByteArray(size.toInt())
+                    check(readExact(tar, data, data.size)) { "tar GNU 长文件名头被截断" }
+                    if (pad > 0) skipExact(tar, pad)
+                    val s = String(data, Charsets.UTF_8).trimEnd('\u0000')
+                    if (type == 'L') gnuName = s else gnuLink = s
+                    continue
+                }
+
+                val rel = safeRel(paxPath ?: gnuName ?: rawName)
+                val linkRaw = paxLink ?: gnuLink ?: rawLink
+                paxPath = null; paxLink = null; gnuName = null; gnuLink = null
+
+                if (rel.isEmpty()) {
+                    if (size > 0) skipExact(tar, size)
+                    if (pad > 0) skipExact(tar, pad)
+                    continue
+                }
+                val dst = entry(rel)
+                when (type) {
+                    '5' -> {
+                        Files.createDirectories(dst.toPath())
+                        runCatching { Os.chmod(dst.absolutePath, mode or 0x1C0) }
+                        if (size > 0) skipExact(tar, size)
+                    }
+                    '0', '\u0000' -> {
+                        Files.newOutputStream(dst.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { out ->
+                            var rem = size
+                            while (rem > 0) {
+                                val chunk = minOf(rem, ioBuf.size.toLong()).toInt()
+                                check(readExact(tar, ioBuf, chunk)) { "tar 文件内容被截断：$rel" }
+                                out.write(ioBuf, 0, chunk)
+                                rem -= chunk
+                            }
+                        }
+                        runCatching { Os.chmod(dst.absolutePath, mode or 0x180) }
+                    }
+                    '2' -> {
+                        Files.createSymbolicLink(dst.toPath(), File(guestLink(rel, linkRaw)).toPath())
+                        if (size > 0) skipExact(tar, size)
+                    }
+                    '1' -> {
+                        val targetRel = safeRel(linkRaw)
+                        pendingHardLinks.add(rel to targetRel)
+                        if (size > 0) skipExact(tar, size)
+                    }
+                    else -> {
+                        if (size > 0) skipExact(tar, size)
+                    }
+                }
+                if (pad > 0) skipExact(tar, pad)
+            }
+        }
+    }
+    for ((entryRel, targetRel) in pendingHardLinks) {
+        val dst = entry(entryRel)
+        val target = checkedLocalChild(destination, File(destination, targetRel))
+        check(Files.isRegularFile(target.toPath(), LinkOption.NOFOLLOW_LINKS)) { "tar 硬链接目标不是普通文件：$targetRel" }
+        Files.createSymbolicLink(dst.toPath(), File(relativeLink(entryRel, targetRel)).toPath())
+    }
+    Files.walk(destination.toPath()).use { paths ->
+        paths.forEach { path ->
+            control.check()
+            if (Files.isSymbolicLink(path)) {
+                val link = Files.readSymbolicLink(path)
+                check(!link.isAbsolute && path.parent.resolve(link).normalize().startsWith(destination.toPath()))
+            }
+        }
+    }
 }

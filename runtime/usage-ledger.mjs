@@ -143,6 +143,14 @@ export async function getLedgerFileVersion() {
   return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "empty";
 }
 
+export function redactUsageError(message) {
+  return String(message)
+    .replace(/(\b(?:proxy-)?authorization["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n,;}]+)/gi, "$1[redacted]")
+    .replace(/(\b(?:x-(?:goog-)?api-key|x-galiais-token|api[_-]?key|access_token|token|key)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|\[redacted\]|[^\s&,;"'}\]]+)/gi, "$1[redacted]")
+    .replace(/\b(Bearer|Basic)\s+(?:\[redacted\]|[^\s"',;}\]]+)/gi, "$1 [redacted]")
+    .replace(/\bsk-[a-z0-9_-]+/gi, "[redacted]");
+}
+
 export function recordUsageEvent(entry) {
   const dedupeKey = entry.dedupeKey ? String(entry.dedupeKey).slice(0, 140) : "";
   const replacesDedupeKey = entry.replacesDedupeKey ? String(entry.replacesDedupeKey).slice(0, 140) : "";
@@ -197,7 +205,7 @@ export function recordUsageEvent(entry) {
     tps: calcDecodeTps(outTok, genMs),
     e2eTps: calcE2eTps(outTok, ms),
     status: Number(entry.status || 200),
-    err: entry.err ? String(entry.err).slice(0, 480) : "",
+    err: entry.err ? redactUsageError(entry.err).slice(0, 480) : "",
     billingKind,
     priceRate,
     priceMatched: explicitCost ? true : priceMatched,
@@ -206,7 +214,7 @@ export function recordUsageEvent(entry) {
     contextUsed: Math.max(0, Math.round(Number(entry.contextUsed || 0))),
     contextWindow: Math.max(0, Math.round(Number(entry.contextWindow || 0))),
     source: entry.source ? String(entry.source) : (String(entry.providerId || "").startsWith("official_") ? "direct" : "gateway"),
-    keyIdx: Number.isInteger(entry.keyIdx) ? entry.keyIdx : 0,
+    keyIdx: Number.isInteger(entry.keyIdx) ? entry.keyIdx : -1,
     ...(dedupeKey ? {dedupeKey} : {}),
     ...(replacesDedupeKey ? {replacesDedupeKey} : {}),
     ...(replacesPrefix ? {replacesPrefix} : {}),

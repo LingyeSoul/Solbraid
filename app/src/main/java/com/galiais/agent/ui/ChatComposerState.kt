@@ -1,6 +1,122 @@
 package com.galiais.agent.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.ViewModel
+import com.galiais.agent.engine.ImageAttachment
+import com.galiais.agent.engine.PendingClaudeDocument
 import com.galiais.agent.engine.TimelineItem
+
+/** Only metadata from this session enters Activity saved state. */
+internal class ChatDraftSession(val route: String, val handle: String = java.util.UUID.randomUUID().toString()) {
+    var value by mutableStateOf(TextFieldValue())
+    var stash by mutableStateOf<TextFieldValue?>(null)
+    var editingMessageId by mutableStateOf<String?>(null)
+    var expanded by mutableStateOf(false)
+    var revision = 0L
+    val checkpointHandle get() = "$handle:$revision"
+    var editBodyMissing by mutableStateOf(false)
+    var images: SnapshotStateList<ImageAttachment>? = null
+    var stashedImages by mutableStateOf<List<ImageAttachment>>(emptyList())
+    var stashedDocument by mutableStateOf<PendingClaudeDocument?>(null)
+    var document by mutableStateOf<PendingClaudeDocument?>(null)
+    var missingImages by mutableStateOf(0)
+
+    fun shouldExitEdit(loaded: Boolean, target: TimelineItem.UserMessage?) =
+        loaded && editingMessageId != null && target?.id != editingMessageId
+
+    fun exitEdit() {
+        value = stash ?: TextFieldValue()
+        stash = null
+        editingMessageId = null
+        editBodyMissing = false
+    }
+
+    fun metadata(): ArrayList<Any> = arrayListOf(
+        route, handle, editingMessageId.orEmpty(), value.selection.start, value.selection.end,
+        stash?.selection?.start ?: 0, stash?.selection?.end ?: 0, expanded, missingImages + (images?.size ?: 0), revision,
+    )
+}
+
+internal class ChatDraftMemory : ViewModel() {
+    private val sessions = mutableMapOf<String, ChatDraftSession>()
+
+    fun saver(
+        route: String,
+        checkpoint: (String, String, String, String?) -> Unit,
+        readOrdinary: (String) -> String,
+        readEdit: (String, String) -> String?,
+    ) = Saver<ChatDraftSession, Any>(
+        save = { session ->
+            session.revision++
+            sessions[route] = session
+            checkpoint(route, session.checkpointHandle, (session.stash ?: session.value).text,
+                session.value.text.takeIf { session.editingMessageId != null && !session.editBodyMissing })
+            session.metadata()
+        },
+        restore = { saved ->
+            val data = saved as? List<*>
+            if (data == null || data.size != 10 || data.firstOrNull() != route) null
+            else sessions[route]?.takeIf { it.handle == data[1] && it.revision == data[9] } ?: restoreChatDraft(
+                data, readOrdinary(route), readEdit(route, "${data[1]}:${data[9]}"),
+            )
+        },
+    )
+}
+
+private fun restoreChatDraft(data: List<*>, ordinary: String, edit: String?): ChatDraftSession {
+    fun field(text: String, i: Int) = TextFieldValue(text, TextRange(
+        (data[i] as Int).coerceIn(0, text.length), (data[i + 1] as Int).coerceIn(0, text.length),
+    ))
+    return ChatDraftSession(data[0] as String, data[1] as String).apply {
+        editingMessageId = (data[2] as String).ifEmpty { null }
+        value = field(if (editingMessageId != null) edit.orEmpty() else ordinary, 3)
+        if (editingMessageId != null) stash = field(ordinary, 5)
+        revision = data[9] as Long
+        expanded = data[7] as Boolean
+        missingImages = data[8] as Int
+        editBodyMissing = editingMessageId != null && edit == null
+    }
+}
+
+internal data class AnchorRequest(val id: Long, val previousUserIds: Set<String>, val target: String? = null) {
+    fun accepts(messageId: String?) = messageId != null && messageId !in previousUserIds && (target == null || messageId == target)
+}
+
+internal class ChatAnchorRequests {
+    private var sequence = 0L
+    var pending by mutableStateOf<AnchorRequest?>(null)
+        private set
+
+    fun arm(previousUserIds: Set<String>, target: String? = null): AnchorRequest =
+        AnchorRequest(++sequence, previousUserIds, target).also { pending = it }
+
+    /** Keep the effect key live throughout both layout waits and scroll mutations. */
+    suspend fun position(
+        request: AnchorRequest,
+        onInterrupted: () -> Unit,
+        scroll: suspend () -> Boolean,
+    ) {
+        var completed = false
+        try {
+            completed = scroll()
+        } finally {
+            if (pending == request) {
+                if (!completed) onInterrupted()
+                consume(request)
+            }
+        }
+    }
+
+    fun consume(request: AnchorRequest? = pending) {
+        if (pending == request) pending = null
+    }
+}
 
 internal data class ApprovalDockBudget(
     val maxPlanHeightDp: Float?,
@@ -100,7 +216,8 @@ fun computeComposerState(
     return ComposerStateSnapshot(
         canEditDraft = !pluginDriverMissing,
         canSendPrimary = reason == SendBlockReason.NONE,
-        canQueue = reason == SendBlockReason.NONE && steer && hasText && !hasImages && !hasDocument,
+        canQueue = (reason == SendBlockReason.NONE || reason == SendBlockReason.RUNNING_NO_STEER) &&
+            running && !editingPreviousMessage && hasText && !hasImages && !hasDocument,
         primaryAction = action,
         primaryLabel = when {
             editingPreviousMessage -> "重发"

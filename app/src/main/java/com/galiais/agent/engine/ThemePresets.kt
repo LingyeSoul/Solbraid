@@ -19,9 +19,54 @@ data class ThemePresetSpec(
 )
 
 object ThemePresetCatalog {
-    val CATEGORIES = listOf("全部", "微光极客", "工业硬件", "液态现代", "纸感书房", "开发者经典")
+    val CATEGORIES = listOf("全部", "艺术典藏", "微光极客", "工业硬件", "液态现代", "纸感书房", "开发者经典")
 
     val PRESETS: List<ThemePresetSpec> = listOf(
+        // ── 艺术典藏 · Nano Banana 3 (4) ──
+        ThemePresetSpec(
+            "solbraid_aurora", "艺术典藏", "织光极夜 · Aurora", "织光极光 · 磨砂微光",
+            0xFF0A0D18, 0xFF14161D, 0xFF6E7BF2,
+            ThemeConfig(
+                mode = "dark", accent = 0xFF6E7BF2, paper = "cool", darkTone = "obsidian",
+                navBarStyle = "floating_glass", cardStyle = "glass_hairline", canvasTexture = "clean",
+                buttonStyle = "pill", approvalStyle = "top_glow", listLayout = "cards", typographyStyle = "editorial",
+                corner = 1.05f, density = "standard", codeTheme = "github-dark",
+                backdropArt = "solbraid_aurora", backdropOpacity = 0.34f,
+            ),
+        ),
+        ThemePresetSpec(
+            "kyoto_washi", "艺术典藏", "京都和纸 · Washi", "和纸水墨 · 陶土书房",
+            0xFFFAF7F1, 0xFFF2EBDF, 0xFFC6613F,
+            ThemeConfig(
+                mode = "light", accent = 0xFFC6613F, paper = "parchment", darkTone = "charcoal",
+                navBarStyle = "editorial_bar", cardStyle = "outlined", canvasTexture = "clean",
+                buttonStyle = "pill", approvalStyle = "badge_ring", listLayout = "tree_guide", typographyStyle = "serif_editorial",
+                corner = 0.95f, density = "standard", codeTheme = "auto",
+                backdropArt = "kyoto_washi", backdropOpacity = 0.32f,
+            ),
+        ),
+        ThemePresetSpec(
+            "cyber_atelier", "艺术典藏", "赛博工坊 · Atelier", "烟熏玻璃 · 琥珀轮廓",
+            0xFF101216, 0xFF1C1F26, 0xFFF59E0B,
+            ThemeConfig(
+                mode = "dark", accent = 0xFFF59E0B, paper = "sand", darkTone = "graphite",
+                navBarStyle = "hardware_slots", cardStyle = "glass_hairline", canvasTexture = "dot_grid",
+                buttonStyle = "chamfer_tactile", approvalStyle = "top_glow", listLayout = "cards", typographyStyle = "mono_tech",
+                corner = 0.55f, density = "compact", codeTheme = "one-dark",
+                backdropArt = "cyber_atelier", backdropOpacity = 0.32f,
+            ),
+        ),
+        ThemePresetSpec(
+            "alpine_mist", "艺术典藏", "雪岭晨雾 · Alpine", "冰川晨雾 · 轻盈玻璃",
+            0xFFEFF5FB, 0xFFFFFFFF, 0xFF0284C7,
+            ThemeConfig(
+                mode = "light", accent = 0xFF0284C7, paper = "cool", darkTone = "midnight",
+                navBarStyle = "split_fab", cardStyle = "elevated", canvasTexture = "clean",
+                buttonStyle = "pill", approvalStyle = "soft_halo", listLayout = "grouped", typographyStyle = "rounded",
+                corner = 1.25f, density = "standard", codeTheme = "github-light",
+                backdropArt = "alpine_mist", backdropOpacity = 0.34f,
+            ),
+        ),
         // ── 微光极客 (5) ──
         ThemePresetSpec(
             "chatgpt_graphite", "微光极客", "中性石墨 · 极简", "纯中灰 · 磨砂胶囊",
@@ -306,6 +351,7 @@ object ThemePresetCatalog {
             c.navBarStyle == x.navBarStyle &&
             c.cardStyle == x.cardStyle &&
             c.canvasTexture == x.canvasTexture &&
+            c.backdropArt == x.backdropArt &&
             c.buttonStyle == x.buttonStyle &&
             c.approvalStyle == x.approvalStyle &&
             c.listLayout == x.listLayout &&
@@ -333,6 +379,8 @@ object ThemePresetCatalog {
                     typographyStyle = listOf("editorial", "mono_tech").random(),
                     corner = listOf(0.75f, 1.0f).random(),
                     density = listOf("compact", "standard").random(),
+                    codeTheme = "auto",
+                    backdropArt = "none",
                 )
             },
             // 工业硬件
@@ -351,6 +399,8 @@ object ThemePresetCatalog {
                     typographyStyle = "mono_tech",
                     corner = 0.4f,
                     density = listOf("compact", "standard").random(),
+                    codeTheme = "auto",
+                    backdropArt = "none",
                 )
             },
             // 液态现代
@@ -369,6 +419,8 @@ object ThemePresetCatalog {
                     typographyStyle = "rounded",
                     corner = listOf(1.0f, 1.3f).random(),
                     density = listOf("standard", "relaxed").random(),
+                    codeTheme = "auto",
+                    backdropArt = "none",
                 )
             },
             // 纸感书房
@@ -387,6 +439,8 @@ object ThemePresetCatalog {
                     typographyStyle = "editorial",
                     corner = listOf(0.75f, 1.0f).random(),
                     density = listOf("standard", "relaxed").random(),
+                    codeTheme = "auto",
+                    backdropArt = "none",
                 )
             },
         )

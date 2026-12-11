@@ -85,29 +85,167 @@ internal object MobileUseExtraOps {
         }
     }
 
+    private val PROTECTED_DELETE_ROOTS = setOf(
+        "/",
+        "/sdcard",
+        "/storage",
+        "/storage/emulated",
+        "/storage/emulated/0",
+        "/storage/self",
+        "/storage/self/primary",
+        "/mnt",
+        "/mnt/sdcard",
+        "/data",
+        "/data/data",
+        "/data/media",
+        "/data/user_de",
+        "/data/user",
+        "/data/user/0",
+        "/metadata",
+        "/cache",
+        "/boot",
+        "/init",
+        "/system",
+        "/system_ext",
+        "/vendor",
+        "/product",
+        "/odm",
+        "/apex",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/etc",
+        "/bin",
+        "/sbin",
+    )
+
+    private val PROTECTED_USER_ROOT_PATTERNS = listOf(
+        Regex("""^/data/media/\d+$"""),
+        Regex("""^/mnt/(?:user|pass_through)(?:/\d+(?:/(?:primary|emulated(?:/\d+)?))?)?$"""),
+        Regex("""^/mnt/runtime(?:/(?:default|read|write|full)(?:/emulated(?:/\d+)?)?)?$"""),
+        Regex("^/storage/emulated/\\d+$"),
+        Regex("^/data/user/\\d+$"),
+        Regex("^/data/user_de/\\d+$"),
+    )
+
+    internal data class ResolvedHostFileOp(
+        val operation: String,
+        val target: File,
+        val normalizedPath: String,
+        val canonicalPath: String,
+        val recursive: Boolean,
+    )
+
+    internal fun defaultSdcardRoot(): String =
+        runCatching { Environment.getExternalStorageDirectory().canonicalPath }
+            .getOrElse { "/storage/emulated/0" }
+
+    internal fun normalizeLexicalPath(rawPath: String): String {
+        val parts = ArrayDeque<String>()
+        for (segment in rawPath.split('/')) {
+            when (segment) {
+                "", "." -> Unit
+                ".." -> if (parts.isNotEmpty()) parts.removeLast()
+                else -> parts.addLast(segment)
+            }
+        }
+        return if (parts.isEmpty()) "/" else "/" + parts.joinToString("/")
+    }
+
+    internal fun isProtectedDeletePath(candidatePath: String, sdcardRoot: String = "/storage/emulated/0"): Boolean {
+        val normCandidate = normalizeLexicalPath(candidatePath)
+        val normSdcard = normalizeLexicalPath(sdcardRoot)
+        val canonSdcard = runCatching { File(normSdcard).canonicalPath }
+            .getOrNull()
+            ?.let(::normalizeLexicalPath)
+            ?: normSdcard
+        if (normCandidate == normSdcard || normCandidate == canonSdcard || canonSdcard.startsWith("$normCandidate/")) return true
+        if (normCandidate in PROTECTED_DELETE_ROOTS) return true
+        if (PROTECTED_USER_ROOT_PATTERNS.any { it.matches(normCandidate) }) return true
+        return false
+    }
+
+    internal fun resolveHostPathForOperation(
+        operation: String,
+        rawHostPath: String,
+        isRoot: Boolean,
+        sdcardRoot: String = defaultSdcardRoot(),
+    ): ResolvedHostFileOp {
+        val op = operation.trim().lowercase()
+        require(op in setOf("list", "pull", "push", "delete", "media_scan")) {
+            "不支持的 files 操作：$op（可选 list / pull / push / delete / media_scan）"
+        }
+        val normSdcard = normalizeLexicalPath(sdcardRoot)
+        val canonSdcard = runCatching { File(normSdcard).canonicalPath }
+            .getOrNull()
+            ?.let(::normalizeLexicalPath)
+            ?: normSdcard
+
+        val trimmed = rawHostPath.trim()
+        val effectiveRaw = if (trimmed.isEmpty()) {
+            if (op == "list") normSdcard
+            else throw IllegalArgumentException("files.$op 必须提供非空 hostPath")
+        } else {
+            trimmed
+        }
+        require(effectiveRaw.startsWith("/") && !effectiveRaw.contains('\u0000')) {
+            "宿主路径必须是绝对路径：$rawHostPath"
+        }
+
+        val lexicalRaw = normalizeLexicalPath(effectiveRaw)
+        val expanded = when {
+            lexicalRaw == "/sdcard" -> normSdcard
+            lexicalRaw.startsWith("/sdcard/") -> normSdcard + lexicalRaw.removePrefix("/sdcard")
+            else -> lexicalRaw
+        }
+        val normalized = normalizeLexicalPath(expanded)
+        val file = File(normalized)
+        val canonical = file.canonicalPath
+
+        if (!isRoot) {
+            val allowed = canonical == canonSdcard || canonical.startsWith("$canonSdcard/")
+            require(allowed) {
+                "免 Root 模式下仅允许访问共享存储（/sdcard 或 $canonSdcard），拒绝越界访问：$rawHostPath"
+            }
+        }
+
+        if (op == "delete" || op == "push") {
+            if (isProtectedDeletePath(lexicalRaw, normSdcard) ||
+                isProtectedDeletePath(normalized, normSdcard) ||
+                isProtectedDeletePath(canonical, normSdcard)
+            ) {
+                throw SecurityException("安全护栏拦截：禁止修改系统根目录或共享存储根目录（$normalized）")
+            }
+        }
+
+        return ResolvedHostFileOp(
+            operation = op,
+            target = File(canonical),
+            normalizedPath = normalized,
+            canonicalPath = canonical,
+            recursive = op == "delete",
+        )
+    }
+
     suspend fun executeFiles(
         app: Application,
         backend: MobileBackendKind,
         activeLinuxRootDir: File,
         params: JSONObject,
+        resolvedHostOp: ResolvedHostFileOp? = null,
         privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
     ): JSONObject {
-        val op = params.optString("operation", "list").trim().lowercase()
+        val op = (resolvedHostOp?.operation ?: params.optString("operation", "list")).trim().lowercase()
         val isRoot = backend == MobileBackendKind.ROOT
-        val sdcardRoot = Environment.getExternalStorageDirectory().canonicalPath
-
-        fun resolveHostPath(raw: String): File {
-            val clean = raw.trim().ifEmpty { sdcardRoot }
-                .replace(Regex("^/sdcard(?=/|$)"), sdcardRoot)
-            require(clean.startsWith("/") && !clean.contains('\u0000')) { "宿主路径必须是绝对路径：$raw" }
-            val f = File(clean)
-            if (!isRoot) {
-                val canon = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
-                val allowed = canon == sdcardRoot || canon.startsWith("$sdcardRoot/")
-                require(allowed) { "免 Root 模式下仅允许访问共享存储（/sdcard 或 $sdcardRoot），拒绝越界访问：$raw" }
-            }
-            return f
-        }
+        val sdcardRoot = defaultSdcardRoot()
+        val resolved = resolvedHostOp?.also {
+            require(it.operation == op) { "文件操作解析结果与执行动作不一致：${it.operation} != $op" }
+        } ?: resolveHostPathForOperation(
+            operation = op,
+            rawHostPath = params.optString("hostPath", ""),
+            isRoot = isRoot,
+            sdcardRoot = sdcardRoot,
+        )
 
         fun resolveGuestPath(raw: String): File {
             val clean = raw.trim()
@@ -124,7 +262,7 @@ internal object MobileUseExtraOps {
 
         return when (op) {
             "list" -> {
-                val dir = resolveHostPath(params.optString("hostPath", "/sdcard"))
+                val dir = resolved.target
                 val limit = params.optInt("limit", 100).coerceIn(1, 300)
                 if (dir.canRead() && dir.isDirectory) {
                     val entries = dir.listFiles().orEmpty()
@@ -152,7 +290,7 @@ internal object MobileUseExtraOps {
             }
             "pull" -> {
                 // 手机宿主路径 -> Linux 容器工作区
-                val src = resolveHostPath(params.optString("hostPath"))
+                val src = resolved.target
                 val dst = resolveGuestPath(params.optString("guestPath"))
                 dst.parentFile?.mkdirs()
                 if (src.isFile && src.canRead()) {
@@ -175,7 +313,8 @@ internal object MobileUseExtraOps {
                 // Linux 容器工作区 -> 手机宿主路径（并自动刷新媒体库）
                 val src = resolveGuestPath(params.optString("guestPath"))
                 require(src.isFile) { "容器源文件不存在：${params.optString("guestPath")}" }
-                val dst = resolveHostPath(params.optString("hostPath"))
+                val dst = resolved.target
+                require(dst.canonicalPath == resolved.canonicalPath && !dst.isDirectory) { "写入目标已变化或指向目录" }
                 val copied = runCatching {
                     dst.parentFile?.mkdirs()
                     src.copyTo(dst, overwrite = true)
@@ -183,7 +322,11 @@ internal object MobileUseExtraOps {
                 }.getOrDefault(false)
                 if (!copied) {
                     if (!isRoot) throw IllegalStateException("写入手机共享存储失败（请检查全部文件访问权限）：${dst.absolutePath}")
-                    val res = privilegedExec("mkdir -p ${shQuote(dst.parentFile?.absolutePath ?: "/sdcard")} && cp -f ${shQuote(src.absolutePath)} ${shQuote(dst.absolutePath)}", 30)
+                    val parent = shQuote(requireNotNull(dst.parentFile).absolutePath)
+                    val target = shQuote(resolved.canonicalPath)
+                    val command = "mkdir -p $parent && [ \"\$(realpath $parent)\" = $parent ] && " +
+                        "[ ! -L $target ] && [ ! -d $target ] && cp -f ${shQuote(src.absolutePath)} $target"
+                    val res = privilegedExec(command, 30)
                     if (res == null || res.exitCode != 0) throw IllegalStateException("Root 写入宿主文件失败：${res?.stdout}")
                 }
                 if (dst.absolutePath.startsWith(sdcardRoot)) {
@@ -197,10 +340,25 @@ internal object MobileUseExtraOps {
                     .put("bytes", src.length())
             }
             "delete" -> {
-                val target = resolveHostPath(params.optString("hostPath"))
-                val deleted = runCatching { target.deleteRecursively() }.getOrDefault(false)
+                val target = resolved.target
+                require(target.canonicalPath == resolved.canonicalPath) { "删除目标已变化，请重新审批" }
+                val deleted = runCatching {
+                    java.nio.file.Files.walkFileTree(target.toPath(), object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                        override fun visitFile(file: java.nio.file.Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
+                            java.nio.file.Files.delete(file)
+                            return java.nio.file.FileVisitResult.CONTINUE
+                        }
+
+                        override fun postVisitDirectory(dir: java.nio.file.Path, exc: java.io.IOException?): java.nio.file.FileVisitResult {
+                            if (exc != null) throw exc
+                            java.nio.file.Files.delete(dir)
+                            return java.nio.file.FileVisitResult.CONTINUE
+                        }
+                    })
+                    true
+                }.getOrDefault(false)
                 if (!deleted && isRoot) {
-                    val res = privilegedExec("rm -rf ${shQuote(target.absolutePath)}", 15)
+                    val res = privilegedExec("[ \"\$(realpath ${shQuote(target.absolutePath)})\" = ${shQuote(resolved.canonicalPath)} ] && rm -rf ${shQuote(target.absolutePath)}", 15)
                     if (res == null || res.exitCode != 0) throw IllegalStateException("删除失败：${res?.stdout}")
                 } else if (!deleted) {
                     throw IllegalStateException("删除文件失败：${target.absolutePath}")
@@ -208,7 +366,7 @@ internal object MobileUseExtraOps {
                 JSONObject().put("ok", true).put("operation", "delete").put("hostPath", target.absolutePath)
             }
             "media_scan" -> {
-                val target = resolveHostPath(params.optString("hostPath"))
+                val target = resolved.target
                 MediaScannerConnection.scanFile(app, arrayOf(target.absolutePath), null, null)
                 JSONObject().put("ok", true).put("operation", "media_scan").put("hostPath", target.absolutePath)
             }

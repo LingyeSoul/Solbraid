@@ -680,11 +680,11 @@ async function compileProject({home, cwd, ecosystem = "auto", command = "", args
     env.CGO_ENABLED = "0";
     env.GOOS = normOs;
     env.GOARCH = normArch;
-    if (!cmdArgs.includes("-o") && cmdArgs[0] === "build") {
+    if (cmdArgs[0] === "build" && !cmdArgs.some(arg => /^--?o(?:=|$)/.test(arg))) {
       const outName = `${path.basename(dir)}-${normOs}-${normArch}${normOs === "windows" ? ".exe" : ""}`;
-      resolvedOut = path.join(dir, "dist", outName);
+      resolvedOut ||= path.join(dir, "dist", outName);
       await fs.mkdir(path.dirname(resolvedOut), {recursive: true});
-      cmdArgs = ["build", "-trimpath", "-ldflags=-s -w", "-o", resolvedOut, "."];
+      cmdArgs.splice(1, 0, "-o", resolvedOut);
     }
   }
 

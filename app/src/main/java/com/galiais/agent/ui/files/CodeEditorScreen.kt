@@ -82,6 +82,8 @@ import com.galiais.agent.engine.fs.CreateConflictPolicy
 import com.galiais.agent.engine.fs.EditorDraft
 import com.galiais.agent.engine.fs.EditorDraftStore
 import com.galiais.agent.engine.fs.FileRef
+import com.galiais.agent.engine.fs.RevisionConflictException
+import com.galiais.agent.engine.fs.TextEncodingException
 import com.galiais.agent.engine.fs.FileRevision
 import com.galiais.agent.engine.fs.LargeSearchHit
 import com.galiais.agent.engine.fs.LineEnding
@@ -100,9 +102,9 @@ import com.galiais.agent.ui.GaliaisDropdownMenu
 import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.GaliaisMenuRow
 import com.galiais.agent.ui.GaliaisSheet
-import com.galiais.agent.ui.Hairline
 import com.galiais.agent.ui.HeaderDivider
 import com.galiais.agent.ui.HeaderProgressSlot
+import com.galiais.agent.ui.MenuDivider
 import com.galiais.agent.ui.Mono
 import com.galiais.agent.ui.PrimaryPillButton
 import com.galiais.agent.ui.RPrefs
@@ -284,6 +286,8 @@ fun CodeEditorDialog(
     var diskRevision by remember(fileRef) { mutableStateOf("") }
     var encoding by remember(fileRef) { mutableStateOf(TextEncoding.UTF_8) }
     var lineEnding by remember(fileRef) { mutableStateOf(LineEnding.LF) }
+    var savedEncoding by remember(fileRef) { mutableStateOf(TextEncoding.UTF_8) }
+    var savedLineEnding by remember(fileRef) { mutableStateOf(LineEnding.LF) }
     var mixedLineEndings by remember(fileRef) { mutableStateOf(false) }
     var totalFileBytes by remember(fileRef) { mutableStateOf(0L) }
     var pendingRecoveryDraft by remember(fileRef) { mutableStateOf<EditorDraft?>(null) }
@@ -324,7 +328,9 @@ fun CodeEditorDialog(
     var showEncodingSheet by remember { mutableStateOf(false) }
     var confirmDiscard by remember(fileRef) { mutableStateOf(false) }
     var pendingDiscardAction by remember(fileRef) { mutableStateOf<(() -> Unit)?>(null) }
-    var conflictDiskText by remember { mutableStateOf<String?>(null) }
+    var conflictRevision by remember(fileRef) { mutableStateOf("") }
+    var encodingError by remember(fileRef) { mutableStateOf<String?>(null) }
+    var conflictDiskText by remember(fileRef) { mutableStateOf<String?>(null) }
     var previewArtifact by remember { mutableStateOf<ChatArtifact?>(null) }
     var fontScale by remember { mutableStateOf(1.0f) }
     var showEditorMenu by remember { mutableStateOf(false) }
@@ -337,7 +343,7 @@ fun CodeEditorDialog(
     val editorLineHeightPx = with(density) { editorLineHeight.toPx() }
 
     val largePageDirty = largeFileMode && editingLargePage && largePageField.text != largePage?.content.orEmpty()
-    val isDirty = (!largeFileMode && field.text != savedText) || largePageDirty
+    val isDirty = (!largeFileMode && (field.text != savedText || encoding != savedEncoding || lineEnding != savedLineEnding)) || largePageDirty
     val latestIsDirty by rememberUpdatedState(isDirty)
     var replacingAll by remember { mutableStateOf(false) }
     val textToSearch = field.text
@@ -357,13 +363,26 @@ fun CodeEditorDialog(
         else activeMatchIdx = activeMatchIdx.coerceIn(0, matches.lastIndex)
     }
 
+    var lastDraftSaved by remember(fileRef) { mutableStateOf<Long?>(null) }
+    var draftFailure by remember(fileRef) { mutableStateOf<String?>(null) }
+    suspend fun persistDraft(revision: String, text: String, enc: TextEncoding, ending: LineEnding) {
+        draftFailure = withContext(Dispatchers.IO) {
+            val ok = runCatching { EditorDraftStore.saveDraft(app, fileRef, revision, text, enc, ending) }.getOrDefault(false)
+            when {
+                ok -> null
+                text.length > EditorDraftStore.MAX_SINGLE_DRAFT_BYTES ||
+                    text.toByteArray(Charsets.UTF_8).size > EditorDraftStore.MAX_SINGLE_DRAFT_BYTES -> "草稿超过 2 MiB，本次修改未落盘"
+                else -> "草稿写入失败，本次修改未落盘"
+            }
+        }
+        if (draftFailure == null) lastDraftSaved = System.currentTimeMillis()
+    }
+
     // 1.5s 防抖自动保存本地草稿，防止系统杀后台或意外闪退丢失代码
-    LaunchedEffect(field.text, isDirty, largeFileMode, encoding, lineEnding, saving) {
+    LaunchedEffect(fileRef, diskRevision, field.text, isDirty, largeFileMode, encoding, lineEnding, saving) {
         if (largeFileMode || !isDirty || saving) return@LaunchedEffect
         delay(1500)
-        withContext(Dispatchers.IO) {
-            EditorDraftStore.saveDraft(app, fileRef, diskRevision, field.text, encoding, lineEnding)
-        }
+        persistDraft(diskRevision, field.text, encoding, lineEnding)
     }
 
     // 400ms 防抖计算 Gutter 实时修改边条（增/改/删）
@@ -542,7 +561,7 @@ fun CodeEditorDialog(
         applyEdit(TextFieldValue(next, TextRange(lineStart + replaced.length)), forcePushUndo = true)
     }
 
-    fun loadDocument(encodingOverride: TextEncoding? = null) {
+    fun loadDocument(encodingOverride: TextEncoding? = null, discardDraft: Boolean = false) {
         if (saving) return
         documentLoadJob?.cancel()
         sparseIndexJob?.cancel()
@@ -560,7 +579,7 @@ fun CodeEditorDialog(
                 }
                 totalFileBytes = node?.size ?: 0L
                 if (totalFileBytes > LARGE_FILE_THRESHOLD_BYTES) {
-                    val staged = largeStagedFile ?: fm.stageReadableFile(fileRef)
+                    val staged = fm.stageReadableFile(fileRef)
                     val headSample = try {
                         fm.readHeaderBytes(fileRef, 65_536)
                     } catch (c: CancellationException) {
@@ -614,15 +633,21 @@ fun CodeEditorDialog(
                     field = TextFieldValue(doc.text)
                     savedText = doc.text
                     diskRevision = rev
+                    savedEncoding = doc.encoding
+                    savedLineEnding = doc.lineEnding
                     encoding = doc.encoding
                     lineEnding = doc.lineEnding
                     mixedLineEndings = doc.mixedLineEndings
                     totalFileBytes = doc.totalBytes
                     undoStack.clear(); redoStack.clear()
-                    val draft = withContext(Dispatchers.IO) { EditorDraftStore.loadDraft(app, fileRef) }
-                    pendingRecoveryDraft = if (draft != null && draft.draftText != doc.text) draft else null
+                    val draft = if (discardDraft) null else withContext(Dispatchers.IO) { EditorDraftStore.loadDraft(app, fileRef) }
+                    lastDraftSaved = draft?.updatedAtMs
+                    pendingRecoveryDraft = draft?.takeIf {
+                        it.draftText != doc.text || it.encodingId != doc.encoding.id || it.lineEndingName != doc.lineEnding.name
+                    }
                     if (initialLine != null && initialLine > 1) jumpToLine(initialLine)
                 }
+                if (discardDraft) withContext(Dispatchers.IO) { EditorDraftStore.clearDraft(app, fileRef) }
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
@@ -638,43 +663,38 @@ fun CodeEditorDialog(
         val textToSave = field.text
         val encodingToSave = encoding
         val lineEndingToSave = lineEnding
-        val baseText = savedText
-        val baseRevision = diskRevision
+        val baseRevision = if (force) conflictRevision else diskRevision
         saving = true
         scope.launch {
             error = null
             try {
-                if (!force && baseRevision.isNotEmpty()) {
-                    val latest = fm.readTextDocument(fileRef, encodingOverride = encodingToSave)
-                    val oldRev = FileRevision.decode(baseRevision)
-                    val diskRev = FileRevision.decode(latest.second)
-                    val revChanged = when {
-                        oldRev != null && diskRev != null -> oldRev.contentDiffersFrom(diskRev)
-                        else -> latest.second != baseRevision
-                    }
-                    if (revChanged && latest.first.text != baseText && latest.first.text != textToSave) {
-                        conflictDiskText = latest.first.text
-                        saving = false
-                        return@launch
-                    }
+                val newRev = try {
+                    fm.writeTextDocument(fileRef, textToSave, encodingToSave, lineEndingToSave, expectedRevision = baseRevision)
+                } catch (_: RevisionConflictException) {
+                    val latest = fm.readTextDocument(fileRef)
+                    conflictRevision = if (latest.first.truncated) "" else latest.second
+                    conflictDiskText = latest.first.text
+                    return@launch
                 }
-                val newRev = fm.writeTextDocument(fileRef, textToSave, encodingToSave, lineEndingToSave)
                 savedText = textToSave
+                savedEncoding = encodingToSave
+                savedLineEnding = lineEndingToSave
                 diskRevision = newRev
                 mixedLineEndings = false
                 conflictDiskText = null
                 pendingRecoveryDraft = null
                 val remainingText = field.text
-                withContext(Dispatchers.IO) {
-                    if (remainingText == textToSave) EditorDraftStore.clearDraft(app, fileRef)
-                    else EditorDraftStore.saveDraft(app, fileRef, newRev, remainingText, encodingToSave, lineEndingToSave)
-                }
+                if (remainingText == textToSave) {
+                    withContext(Dispatchers.IO) { EditorDraftStore.clearDraft(app, fileRef) }
+                    lastDraftSaved = null
+                    draftFailure = null
+                } else persistDraft(newRev, remainingText, encoding, lineEnding)
                 app.conversations.notify("已保存 ${fileRef.name}")
                 onSaved()
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                error = "保存失败：${e.message}"
+                if (e is TextEncodingException) encodingError = e.message else error = "保存失败：${e.message}"
             } finally {
                 saving = false
             }
@@ -705,7 +725,10 @@ fun CodeEditorDialog(
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                error = "另存为副本失败：${e.message}"
+                if (e is TextEncodingException) {
+                    conflictDiskText = null
+                    encodingError = e.message
+                } else error = "另存为副本失败：${e.message}"
             } finally {
                 saving = false
             }
@@ -735,6 +758,7 @@ fun CodeEditorDialog(
                     replacementBytes = replacement,
                     expectedSizeBytes = chunk.totalBytes,
                     expectedMtimeMs = largeFileMtimeMs,
+                    expectedRevision = FileRevision(largeFileMtimeMs, chunk.totalBytes, chunk.rangeSha256).encode(),
                 )
                 totalFileBytes = updatedNode.size
                 largeFileMtimeMs = updatedNode.lastModifiedMs
@@ -758,7 +782,7 @@ fun CodeEditorDialog(
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                error = "局部保存失败：${e.message}"
+                if (e is TextEncodingException) encodingError = e.message else error = "局部保存失败：${e.message}"
             } finally {
                 saving = false
             }
@@ -984,7 +1008,7 @@ fun CodeEditorDialog(
                                     })
                                 }
                                 if (onSaveExternal != null) {
-                                    Hairline(Modifier.padding(vertical = 2.dp))
+                                    MenuDivider()
                                     GaliaisMenuRow("导出 / 另存到外部存储", icon = GaliaisIcons.Download, onClick = { showEditorMenu = false; onSaveExternal(fileRef) })
                                 }
                             }
@@ -1117,6 +1141,13 @@ fun CodeEditorDialog(
                 }
 
                 // 自动草稿防崩溃恢复条
+                if (isDirty && !largeFileMode) {
+                    lastDraftSaved?.let { Text("最近草稿保存于 ${formatDraftAge(it)}", style = MaterialTheme.typography.bodySmall) }
+                    draftFailure?.let { message ->
+                        Text(message, color = G.danger)
+                        CompactActionButton(text = "另存为副本", ghost = true, onClick = { performSaveAsCopy() })
+                    }
+                }
                 pendingRecoveryDraft?.let { draft ->
                     Surface(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
@@ -1136,7 +1167,31 @@ fun CodeEditorDialog(
                                 modifier = Modifier.weight(1f),
                             )
                             CompactActionButton(text = "恢复", primary = true, onClick = {
+                                val openedRevision = diskRevision
+                                diskRevision = draft.baseRevision
+                                encoding = TextEncoding.entries.firstOrNull { it.id == draft.encodingId } ?: encoding
+                                lineEnding = LineEnding.entries.firstOrNull { it.name == draft.lineEndingName } ?: lineEnding
                                 applyEdit(TextFieldValue(draft.draftText), forcePushUndo = true)
+                                if (draft.conflictsWith(openedRevision)) {
+                                    conflictRevision = openedRevision
+                                    conflictDiskText = savedText
+                                }
+                                loading = true
+                                scope.launch {
+                                    try {
+                                        val latest = fm.readTextDocument(fileRef)
+                                        if (draft.conflictsWith(latest.second)) {
+                                            conflictRevision = if (latest.first.truncated) "" else latest.second
+                                            conflictDiskText = latest.first.text
+                                        }
+                                    } catch (c: CancellationException) {
+                                        throw c
+                                    } catch (e: Exception) {
+                                        error = "核对草稿基线失败：${e.message}"
+                                    } finally {
+                                        loading = false
+                                    }
+                                }
                                 pendingRecoveryDraft = null
                                 app.conversations.notify("已恢复未保存草稿")
                             })
@@ -1541,11 +1596,16 @@ fun CodeEditorDialog(
                 ) {
                     CompactActionButton(text = "另存为副本", ghost = true, onClick = { performSaveAsCopy() })
                     CompactActionButton(text = "加载最新", ghost = true, onClick = {
-                        field = TextFieldValue(disk); savedText = disk; conflictDiskText = null
-                        scope.launch(Dispatchers.IO) { EditorDraftStore.clearDraft(app, fileRef) }
-                        app.conversations.notify("已加载磁盘最新内容")
+                        if (loading || saving) return@CompactActionButton
+                        conflictDiskText = null
+                        loadDocument(discardDraft = true)
                     })
-                    CompactActionButton(text = "强制覆盖", danger = true, onClick = { conflictDiskText = null; performSave(force = true) })
+                    if (conflictRevision.isNotEmpty()) {
+                        CompactActionButton(text = "强制覆盖", danger = true, enabled = !loading && !saving, onClick = {
+                            conflictDiskText = null
+                            performSave(force = true)
+                        })
+                    }
                 }
             },
             dismissButton = { CompactActionButton(text = "取消", ghost = true, onClick = { conflictDiskText = null }) },
@@ -1615,6 +1675,20 @@ fun CodeEditorDialog(
         )
     }
 
+    encodingError?.let { message ->
+        GaliaisAlertDialog(
+            onDismissRequest = { encodingError = null },
+            title = "无法按当前编码保存",
+            text = { Text(if (largeFileMode) "$message。局部保存需沿用原文件编码。" else message) },
+            confirmButton = {
+                if (!largeFileMode) CompactActionButton(text = "选择保存编码", primary = true, onClick = {
+                    encodingError = null
+                    showEncodingSheet = true
+                })
+            },
+            dismissButton = { CompactActionButton(text = "取消", ghost = true, onClick = { encodingError = null }) },
+        )
+    }
     if (showEncodingSheet) {
         GaliaisSheet(onDismissRequest = { showEncodingSheet = false }) {
             Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 18.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1624,7 +1698,8 @@ fun CodeEditorDialog(
                     Surface(
                         onClick = {
                             showEncodingSheet = false
-                            if (!saving) requestDiscardingEdits { encoding = enc; loadDocument(encodingOverride = enc) }
+                            if (!saving && isDirty && !largeFileMode) encoding = enc
+                            else if (!saving) requestDiscardingEdits { encoding = enc; loadDocument(encodingOverride = enc) }
                         },
                         shape = D.shape(10.dp),
                         color = if (enc == encoding) G.accentContainer else G.surfaceSubtle,

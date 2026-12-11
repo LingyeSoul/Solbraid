@@ -36,6 +36,38 @@ internal fun accountAuthModeLabel(rawMode: String?): String = when (rawMode?.tri
     else -> rawMode?.trim().orEmpty().takeIf { it.isNotEmpty() && !it.equals("none", true) && !it.equals("null", true) }.orEmpty()
 }
 
+internal enum class AccountTierTone { PREMIUM, PAID, STANDARD }
+
+internal fun accountTierLabel(rawTier: String?): String {
+    val clean = rawTier?.trim().orEmpty()
+    if (clean.isEmpty() || clean.equals("null", true) || clean.equals("undefined", true) || clean.equals("none", true)) return ""
+    val lower = clean.lowercase()
+    return when {
+        Regex("""(?:^|[\s_-])g1[-_]?ultra|\bultra\b""").containsMatchIn(lower) -> "Ultra"
+        Regex("""\bmax\b|_max_""").containsMatchIn(lower) -> when {
+            lower.contains("20x") -> "Max 20x"
+            lower.contains("5x") -> "Max 5x"
+            else -> "Max"
+        }
+        Regex("""(?:^|[\s_-])g1[-_]?pro|google\s*ai\s*pro|\bpro\b""").containsMatchIn(lower) -> "Pro"
+        Regex("""\bplus\b""").containsMatchIn(lower) -> "Plus"
+        Regex("""\bteam\b""").containsMatchIn(lower) -> "Team"
+        Regex("""\benterprise\b""").containsMatchIn(lower) -> "Enterprise"
+        Regex("""\bstandard\b""").containsMatchIn(lower) -> "Standard"
+        Regex("""\bedu\b""").containsMatchIn(lower) -> "Edu"
+        Regex("""\bfree(?:[-_\s]?tier)?\b|\blegacy[-_\s]?tier\b""").containsMatchIn(lower) -> "Free"
+        lower == "antigravity" || lower == "gemini" || lower == "default" || lower == "unknown" -> ""
+        else -> clean
+    }
+}
+
+internal fun accountTierTone(tierLabel: String): AccountTierTone = when {
+    tierLabel.equals("Ultra", true) || tierLabel.startsWith("Max", true) -> AccountTierTone.PREMIUM
+    tierLabel.equals("Pro", true) || tierLabel.equals("Plus", true) ||
+        tierLabel.equals("Team", true) || tierLabel.equals("Enterprise", true) -> AccountTierTone.PAID
+    else -> AccountTierTone.STANDARD
+}
+
 @Composable
 internal fun AccountPoolSaveCurrentSheet(
     app: GaliaisApplication,

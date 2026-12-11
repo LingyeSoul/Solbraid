@@ -55,6 +55,9 @@ import androidx.compose.ui.window.DialogProperties
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.SshHostConfig
 import com.galiais.agent.engine.SshRemoteEntry
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolChip
+import com.galiais.agent.ui.ds.SolSize
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -190,6 +193,7 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
     val clipboard = LocalClipboard.current
     var text by remember { mutableStateOf("") }
     var original by remember { mutableStateOf("") }
+    var format by remember(host.id, path) { mutableStateOf<com.galiais.agent.engine.ssh.SftpEditorDocument?>(null) }
     var revision by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -197,8 +201,7 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
     var reloadAfterDiscard by remember { mutableStateOf(false) }
     val dirty = text != original
     val lang = remember(path) { SyntaxHighlight.languageFromPath(path) }
-    val dark = G.dark
-    val palette = remember(dark) { if (dark) CodePalettes.githubDark else CodePalettes.githubLight }
+    val palette = D.code
     val highlightTransform = remember(lang, palette) {
         if (lang == null) VisualTransformation.None
         else VisualTransformation { input ->
@@ -213,6 +216,7 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
         error = null
         try {
             val document = app.envSsh.sftpReadText(host, path)
+            format = document
             text = document.content
             original = document.content
             revision = document.revision
@@ -298,13 +302,13 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
                 }
                 PrimaryPillButton(
                     text = if (busy) "保存中" else "保存",
-                    enabled = !busy && revision != null && dirty,
+                    enabled = !busy && format?.encoding != null && dirty,
                     onClick = {
                         busy = true
                         error = null
                         scope.launch {
                             try {
-                                revision = app.envSsh.sftpWriteText(host, path, text, requireNotNull(revision))
+                                revision = app.envSsh.sftpWriteText(host, path, text, requireNotNull(revision), requireNotNull(format?.encoding))
                                 original = text
                                 app.conversations.notify("已保存远端文件")
                             } catch (cancel: CancellationException) { throw cancel }
@@ -313,6 +317,22 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
                         }
                     },
                 )
+            }
+            format?.undecidedBytes?.let { bytes ->
+                Text("编码不确定，当前只读。请选择原文件编码", color = G.ink)
+                SolActionStrip(spacing = 6.dp) {
+                    for (name in listOf("GB18030", "UTF-16LE", "UTF-16BE", "ISO-8859-1")) {
+                        SolChip(
+                            text = name,
+                            size = SolSize.Xs,
+                            onClick = {
+                                runCatching { com.galiais.agent.engine.ssh.decodeRemoteText(bytes, requireNotNull(revision), charset(name)) }
+                                    .onSuccess { format = it; text = it.content; original = it.content; error = null }
+                                    .onFailure { error = it.message }
+                            },
+                        )
+                    }
+                }
             }
             HeaderProgressSlot(busy)
             error?.let {
@@ -330,19 +350,19 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
                 if (busy && revision == null) {
-                    Text("正在通过 SFTP 读取远端文本…", fontFamily = Mono, fontSize = 12.sp, color = G.inkMuted)
+                    Text("正在通过 SFTP 读取远端文本…", fontFamily = Mono, fontSize = 12.sp, color = G.codeMuted)
                 } else {
                     BasicTextField(
                         value = text,
                         onValueChange = { text = it },
-                        enabled = !busy && revision != null,
+                        enabled = !busy && format?.encoding != null,
                         textStyle = TextStyle(
                             color = G.codeInk,
                             fontFamily = Mono,
                             fontSize = 13.sp,
                             lineHeight = 20.sp,
                         ),
-                        cursorBrush = SolidColor(G.accent),
+                        cursorBrush = SolidColor(G.codeAccent),
                         visualTransformation = highlightTransform,
                         modifier = Modifier.fillMaxSize(),
                     )

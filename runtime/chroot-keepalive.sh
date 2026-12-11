@@ -11,7 +11,9 @@ set -eu
 
 PKG="com.galiais.agent"
 script_dir=$(cd "$(dirname "$0")" && pwd)
-base=$(dirname "$script_dir")
+local_dir="/data/local"
+host_dir="$local_dir/solbraid-keepalive"
+base="${SOLBRAID_APP_FILES:-$(dirname "$script_dir")}"
 case "$base" in
     /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) ;;
     *) base=/data/user/0/com.galiais.agent/files ;;
@@ -33,10 +35,11 @@ target_state_file="$base/runtime-target.state"
 phantom_backup="$base/phantom-policy.backup"
 boot_circuit_file="$base/boot-circuit.stamp"
 hardening_disabled_file="$base/system-hardening.disabled"
-boot_dir="/data/adb/service.d"
+adb_dir="/data/adb"
+boot_dir="$adb_dir/service.d"
 boot_script="$boot_dir/99-solbraid-chroot.sh"
-modules_dir="/data/adb/modules"
-modules_update_dir="/data/adb/modules_update"
+modules_dir="$adb_dir/modules"
+modules_update_dir="$adb_dir/modules_update"
 sys_mod_dir="$modules_dir/solbraid_systemize"
 sys_mod_update_dir="$modules_update_dir/solbraid_systemize"
 sys_wl_mounted="/system/etc/sysconfig/solbraid-whitelist.xml"
@@ -45,6 +48,7 @@ wake_unlock_file="/sys/power/wake_unlock"
 wlock_name="solbraid_chroot_turn"
 
 app_uid=$(stat -c %u "$base" 2>/dev/null || echo 0)
+case "$app_uid" in ''|*[!0-9]*) app_uid=0 ;; esac
 user_id=$((app_uid / 100000))
 
 # 防变砖硬边界：严禁触碰任何只读系统分区或挂载 OverlayFS 模块，所有状态仅限应用沙盒目录与 /data/adb/service.d 单文件脚本
@@ -1345,7 +1349,7 @@ stop_power_guard() {
 apply_system_policy() {
     [ "$(id -u)" = 0 ] || { echo '{"ok":false,"error":"需要 Root 权限"}' >&2; exit 1; }
     verify_zero_brick_invariants
-    rm -f "$hardening_disabled_file" "$boot_circuit_file" 2>/dev/null || true
+    rm -f "$hardening_disabled_file" 2>/dev/null || true
     phantom_mode="${1:-keep}"
     doze_ok=false
     sys_wl_ok=false
@@ -1354,25 +1358,25 @@ apply_system_policy() {
     bucket_ok=false
     phantom_action="unchanged"
 
-    if dumpsys deviceidle whitelist "+$PKG" >/dev/null 2>&1; then
+    if run_bounded 6 dumpsys deviceidle whitelist "+$PKG" >/dev/null 2>&1; then
         doze_ok=true
     fi
-    if cmd deviceidle sys-whitelist "+$PKG" >/dev/null 2>&1 || dumpsys deviceidle sys-whitelist "+$PKG" >/dev/null 2>&1; then
+    if run_bounded 6 cmd deviceidle sys-whitelist "+$PKG" >/dev/null 2>&1 || run_bounded 6 dumpsys deviceidle sys-whitelist "+$PKG" >/dev/null 2>&1; then
         sys_wl_ok=true
     fi
-    if [ "$app_uid" -ge 10000 ] && cmd netpolicy add restrict-background-whitelist "$app_uid" >/dev/null 2>&1; then
+    if [ "$app_uid" -ge 10000 ] && run_bounded 6 cmd netpolicy add restrict-background-whitelist "$app_uid" >/dev/null 2>&1; then
         net_ok=true
     fi
-    if cmd appops set --user "$user_id" "$PKG" RUN_IN_BACKGROUND allow >/dev/null 2>&1; then
+    if run_bounded 6 cmd appops set --user "$user_id" "$PKG" RUN_IN_BACKGROUND allow >/dev/null 2>&1; then
         appops_ok=true
     fi
-    cmd appops set --user "$user_id" "$PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
-    cmd appops set --user "$user_id" "$PKG" WAKE_LOCK allow >/dev/null 2>&1 || true
-    cmd appops set --user "$user_id" "$PKG" START_FOREGROUND allow >/dev/null 2>&1 || true
-    cmd appops set --user "$user_id" "$PKG" SYSTEM_EXEMPT_FROM_SUSPENSION allow >/dev/null 2>&1 || true
-    cmd appops set --user "$user_id" "$PKG" SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS allow >/dev/null 2>&1 || true
-    cmd appops set --user "$user_id" "$PKG" SYSTEM_EXEMPT_FROM_ACTIVITY_BG_START_RESTRICTION allow >/dev/null 2>&1 || true
-    if am set-standby-bucket --user "$user_id" "$PKG" active >/dev/null 2>&1; then
+    run_bounded 6 cmd appops set --user "$user_id" "$PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+    run_bounded 6 cmd appops set --user "$user_id" "$PKG" WAKE_LOCK allow >/dev/null 2>&1 || true
+    run_bounded 6 cmd appops set --user "$user_id" "$PKG" START_FOREGROUND allow >/dev/null 2>&1 || true
+    run_bounded 6 cmd appops set --user "$user_id" "$PKG" SYSTEM_EXEMPT_FROM_SUSPENSION allow >/dev/null 2>&1 || true
+    run_bounded 6 cmd appops set --user "$user_id" "$PKG" SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS allow >/dev/null 2>&1 || true
+    run_bounded 6 cmd appops set --user "$user_id" "$PKG" SYSTEM_EXEMPT_FROM_ACTIVITY_BG_START_RESTRICTION allow >/dev/null 2>&1 || true
+    if run_bounded 6 am set-standby-bucket --user "$user_id" "$PKG" active >/dev/null 2>&1; then
         bucket_ok=true
     fi
     harden_android_app_process
@@ -1380,38 +1384,63 @@ apply_system_policy() {
     case "$phantom_mode" in
         disable)
             if [ ! -f "$phantom_backup" ]; then
-                old_max=$(device_config get activity_manager max_phantom_processes) || return 1
-                old_monitor=$(settings get global settings_enable_monitor_phantom_procs) || return 1
-                case "$old_max" in ''|null) old_max=null ;; *[!0-9]*) echo '无法读取原子进程上限' >&2; return 1 ;; esac
-                case "$old_monitor" in null|true|false) ;; *) echo '无法读取原子进程监控状态' >&2; return 1 ;; esac
+                _raw_max=$(run_bounded 6 device_config get activity_manager max_phantom_processes 2>/dev/null) || {
+                    echo '读取原 max_phantom_processes 失败' >&2; return 1
+                }
+                _raw_mon=$(run_bounded 6 settings get global settings_enable_monitor_phantom_procs 2>/dev/null) || {
+                    echo '读取原 settings_enable_monitor_phantom_procs 失败' >&2; return 1
+                }
+                old_max=$(printf '%s' "$_raw_max" | tr -d '\r\n ')
+                old_monitor=$(printf '%s' "$_raw_mon" | tr -d '\r\n ')
+                case "$old_max" in ''|null) old_max=null ;; *[!0-9]*) echo "无法读取原子进程上限($old_max)" >&2; return 1 ;; esac
+                case "$old_monitor" in ''|null) old_monitor=null ;; true|false|1|0) ;; *) echo "无法读取原子进程监控状态($old_monitor)" >&2; return 1 ;; esac
                 (umask 077; printf '%s\n%s\n' "$old_max" "$old_monitor" > "$phantom_backup.tmp")
                 mv "$phantom_backup.tmp" "$phantom_backup"
             fi
-            device_config put activity_manager max_phantom_processes 2147483647 >/dev/null || return 1
-            settings put global settings_enable_monitor_phantom_procs false >/dev/null || return 1
-            [ "$(device_config get activity_manager max_phantom_processes)" = 2147483647 ] &&
-                [ "$(settings get global settings_enable_monitor_phantom_procs)" = false ] || {
-                    echo '子进程策略未生效，已保留原设置备份' >&2; return 1;
-                }
+            run_bounded 6 device_config put activity_manager max_phantom_processes 2147483647 >/dev/null || {
+                echo '写入 max_phantom_processes 失败' >&2; return 1
+            }
+            run_bounded 6 settings put global settings_enable_monitor_phantom_procs false >/dev/null || {
+                echo '写入 settings_enable_monitor_phantom_procs 失败' >&2; return 1
+            }
+            _cur_max=$(run_bounded 6 device_config get activity_manager max_phantom_processes 2>/dev/null | tr -d '\r\n ') || _cur_max=""
+            _cur_mon=$(run_bounded 6 settings get global settings_enable_monitor_phantom_procs 2>/dev/null | tr -d '\r\n ') || _cur_mon=""
+            [ "$_cur_max" = "2147483647" ] && [ "$_cur_mon" = "false" ] || {
+                echo "子进程策略未生效（max=$_cur_max, monitor=$_cur_mon），已保留原设置备份" >&2; return 1
+            }
             phantom_action="disabled"
             ;;
         restore)
             if [ -f "$phantom_backup" ]; then
-                { IFS= read -r old_max; IFS= read -r old_monitor; } < "$phantom_backup"
-                case "$old_max" in null) ;; ''|*[!0-9]*) echo '子进程策略备份无效' >&2; return 1 ;; esac
-                case "$old_monitor" in null|true|false) ;; *) echo '子进程策略备份无效' >&2; return 1 ;; esac
-                current_max=$(device_config get activity_manager max_phantom_processes) || return 1
-                current_monitor=$(settings get global settings_enable_monitor_phantom_procs) || return 1
-                case "$current_max" in null) ;; ''|*[!0-9]*) echo '无法读取当前子进程上限' >&2; return 1 ;; esac
-                case "$current_monitor" in null|true|false) ;; *) echo '无法读取当前子进程监控状态' >&2; return 1 ;; esac
+                { IFS= read -r old_max || true; IFS= read -r old_monitor || true; } < "$phantom_backup"
+                old_max=$(printf '%s' "$old_max" | tr -d '\r\n ')
+                old_monitor=$(printf '%s' "$old_monitor" | tr -d '\r\n ')
+                case "$old_max" in ''|null) old_max=null ;; *[!0-9]*) echo '子进程策略备份无效' >&2; return 1 ;; esac
+                case "$old_monitor" in ''|null) old_monitor=null ;; true|false|1|0) ;; *) echo '子进程策略备份无效' >&2; return 1 ;; esac
+                _cur_max_raw=$(run_bounded 6 device_config get activity_manager max_phantom_processes 2>/dev/null) || {
+                    echo '无法读取当前子进程上限' >&2; return 1
+                }
+                _cur_mon_raw=$(run_bounded 6 settings get global settings_enable_monitor_phantom_procs 2>/dev/null) || {
+                    echo '无法读取当前子进程监控状态' >&2; return 1
+                }
+                current_max=$(printf '%s' "$_cur_max_raw" | tr -d '\r\n ')
+                current_monitor=$(printf '%s' "$_cur_mon_raw" | tr -d '\r\n ')
+                case "$current_max" in ''|null) current_max=null ;; *[!0-9]*) echo '无法读取当前子进程上限' >&2; return 1 ;; esac
+                case "$current_monitor" in ''|null) current_monitor=null ;; true|false|1|0) ;; *) echo '无法读取当前子进程监控状态' >&2; return 1 ;; esac
                 # 仅撤销仍等于本应用所写值的设置，保留用户或系统后续调整。
                 if [ "$current_max" = 2147483647 ]; then
-                    if [ "$old_max" = null ]; then device_config delete activity_manager max_phantom_processes >/dev/null;
-                    else device_config put activity_manager max_phantom_processes "$old_max" >/dev/null; fi
+                    if [ "$old_max" = null ]; then
+                        run_bounded 6 device_config delete activity_manager max_phantom_processes >/dev/null || { echo '恢复子进程上限失败' >&2; return 1; }
+                    else
+                        run_bounded 6 device_config put activity_manager max_phantom_processes "$old_max" >/dev/null || { echo '恢复子进程上限失败' >&2; return 1; }
+                    fi
                 fi
                 if [ "$current_monitor" = false ]; then
-                    if [ "$old_monitor" = null ]; then settings delete global settings_enable_monitor_phantom_procs >/dev/null;
-                    else settings put global settings_enable_monitor_phantom_procs "$old_monitor" >/dev/null; fi
+                    if [ "$old_monitor" = null ]; then
+                        run_bounded 6 settings delete global settings_enable_monitor_phantom_procs >/dev/null || { echo '恢复子进程监控失败' >&2; return 1; }
+                    else
+                        run_bounded 6 settings put global settings_enable_monitor_phantom_procs "$old_monitor" >/dev/null || { echo '恢复子进程监控失败' >&2; return 1; }
+                    fi
                 fi
                 rm -f "$phantom_backup"
                 phantom_action="restored"
@@ -1505,6 +1534,131 @@ disable_system_hardening() {
     printf '{"ok":true,"systemHardeningEnabled":false,"revertedCount":%s}\n' "$reverted"
 }
 
+trusted_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    _td_uid=$(stat -c %u "$1" 2>/dev/null) || return 1
+    _td_gid=$(stat -c %g "$1" 2>/dev/null) || return 1
+    _td_mode=$(stat -c %a "$1" 2>/dev/null) || return 1
+    [ "$_td_uid" = 0 ] || return 1
+    case "$_td_mode" in ''|*[!0-7]*|*[2367]) return 1 ;; esac
+    if [ "$_td_gid" != 0 ]; then
+        case "$_td_mode" in *[2367]?) return 1 ;; esac
+    fi
+    return 0
+}
+
+verify_host_entries() {
+    trusted_dir "$local_dir" || { echo "不可信的 $local_dir 目录（$(stat -c '%u:%g:%a' "$local_dir" 2>/dev/null || echo missing)）" >&2; return 1; }
+    trusted_dir "$host_dir" || { echo "不可信的 $host_dir 目录（$(stat -c '%u:%g:%a' "$host_dir" 2>/dev/null || echo missing)）" >&2; return 1; }
+    if [ "$script_dir" != "$host_dir" ]; then
+        echo "脚本执行目录异常（$script_dir != $host_dir）" >&2
+        return 1
+    fi
+    for entry in "$host_dir/chroot-keepalive.sh" "$host_dir/run-linux.sh"; do
+        if [ ! -f "$entry" ] || [ -L "$entry" ]; then
+            echo "宿主脚本缺失或为符号链接：$entry" >&2
+            return 1
+        fi
+        _vhe_stat=$(stat -c %u:%g:%a "$entry" 2>/dev/null || echo missing)
+        case "$_vhe_stat" in
+            0:0:700|0:0:0700) ;;
+            *)
+                echo "宿主脚本权限异常：$entry（$_vhe_stat）" >&2
+                return 1
+                ;;
+        esac
+    done
+}
+
+migrate_boot_entries() {
+    _need_boot=0
+    _need_mod=0
+    if [ -f "$boot_script" ] && ! grep -qF -- '--verify-boot-health' "$boot_script" 2>/dev/null; then
+        _need_boot=1
+    fi
+    for module in "$sys_mod_dir" "$sys_mod_update_dir"; do
+        service="$module/service.sh"
+        if [ -f "$service" ] && grep -qF '/vm-runtime/' "$service" 2>/dev/null; then
+            _need_mod=1
+        fi
+    done
+    [ "$_need_boot" = 1 ] || [ "$_need_mod" = 1 ] || return 0
+    trusted_dir "$adb_dir" || { echo "不可信的 $adb_dir 目录（$(stat -c '%u:%g:%a' "$adb_dir" 2>/dev/null || echo missing)）" >&2; return 1; }
+    if [ "$_need_boot" = 1 ]; then
+        install_boot_script migrate >/dev/null || return 1
+    fi
+    for module in "$sys_mod_dir" "$sys_mod_update_dir"; do
+        service="$module/service.sh"
+        [ -f "$service" ] && grep -qF '/vm-runtime/' "$service" 2>/dev/null || continue
+        trusted_dir "$(dirname "$module")" && trusted_dir "$module" && verify_host_entries || {
+            echo "不可信的系统模块目录：$module（$(stat -c '%u:%g:%a' "$module" 2>/dev/null || echo missing)）" >&2
+            return 1
+        }
+        tmp_service=$(mktemp "$module/.service.XXXXXXXX") || return 1
+        emit_module_service > "$tmp_service" && chmod 700 "$tmp_service" && mv -f "$tmp_service" "$service" || return 1
+    done
+    return 0
+}
+
+emit_module_service() {
+    cat <<EOF
+#!/system/bin/sh
+export SOLBRAID_APP_FILES="$base"
+# Solbraid Systemless 模块开机初始化脚本（在确认 boot_completed=1 后执行开机策略；无法阻止当次挂载）
+MODDIR="\${0%/*}"
+(
+    [ "\$(getprop persist.sys.safemode 2>/dev/null)" = "1" ] && exit 0
+    [ "\$(getprop ro.boot.safemode 2>/dev/null)" = "1" ] && exit 0
+    [ -e /cache/.disable_magisk ] && exit 0
+    i=0
+    boot_ok=0
+    while [ "\$i" -lt 90 ]; do
+        if [ "\$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
+            boot_ok=1
+            break
+        fi
+        sleep 2
+        i=\$((i + 1))
+    done
+    [ "\$boot_ok" = "1" ] || exit 0
+    sleep 10
+    if [ -f "$host_dir/chroot-keepalive.sh" ] && [ ! -f "$hardening_disabled_file" ]; then
+        /system/bin/sh "$host_dir/chroot-keepalive.sh" --apply-system-policy keep >/dev/null 2>&1 || true
+        /system/bin/sh "$host_dir/chroot-keepalive.sh" --harden-host >/dev/null 2>&1 || true
+    fi
+) >/dev/null 2>&1 &
+EOF
+}
+
+verify_boot_health() {
+    guard_is_alive || return 1
+    [ -f "$base/native-lib.path" ] && [ -f "$host_dir/run-linux.sh" ] || return 1
+    # Connect to all four listening mux sockets without taking over an agent session.
+    timeout -k 2 35 /system/bin/sh "$host_dir/run-linux.sh" \
+        /opt/galiais-codex/usr/lib/chatgpt/resources/node -e '
+        const net = require("node:net");
+        const dir = process.env.GALIAIS_MUX_DIR || require("node:path").join(process.env.HOME, ".galiais/mux");
+        function connect(channel) {
+            return new Promise(resolve => {
+                const socket = net.connect(dir + "/" + channel + ".sock");
+                function finish(ok) { socket.destroy(); resolve(ok); }
+                socket.once("connect", () => finish(true));
+                socket.once("error", () => finish(false));
+                socket.setTimeout(1000, () => finish(false));
+            });
+        }
+        async function verify() {
+            for (let i = 0; i < 20; i++) {
+                const ready = await Promise.all(["gateway", "codex", "claude", "agent-hub"].map(connect));
+                if (ready.every(Boolean)) return;
+                await new Promise(resolve => setTimeout(resolve, 500));
+            }
+            process.exitCode = 1;
+        }
+        verify();
+    ' && guard_is_alive
+}
+
 install_boot_script() {
     [ "$(id -u)" = 0 ] || { echo '{"ok":false,"error":"需要 Root 权限"}' >&2; exit 1; }
     verify_zero_brick_invariants
@@ -1512,9 +1666,14 @@ install_boot_script() {
         echo '{"ok":false,"error":"未检测到 /data/adb/service.d（仅 Magisk / KernelSU / APatch 支持开机自启脚本）"}' >&2
         exit 1
     fi
-    rm -f "$boot_circuit_file" 2>/dev/null || true
-    cat > "$boot_script.tmp" <<EOF
+    trusted_dir "$adb_dir" && trusted_dir "$boot_dir" && verify_host_entries || {
+        echo '{"ok":false,"error":"开机脚本或宿主目录权限校验失败"}' >&2
+        exit 126
+    }
+    tmp_boot=$(mktemp "$boot_dir/.solbraid.XXXXXXXX")
+    cat > "$tmp_boot" <<EOF
 #!/system/bin/sh
+export SOLBRAID_APP_FILES="$base"
 # Solbraid Root chroot 开机低耗能预热脚本（含安全模式逃生与二次启动熔断防变砖保护）
 (
     [ "\$(getprop persist.sys.safemode 2>/dev/null)" = "1" ] && exit 0
@@ -1527,35 +1686,37 @@ install_boot_script() {
         i=\$((i + 1))
     done
     [ -f "$root/.galiais-ready" ] || exit 0
-    [ -f "$base/vm-runtime/chroot-keepalive.sh" ] || exit 0
+    [ -f "$host_dir/chroot-keepalive.sh" ] || exit 0
     strikes=0
     if [ -r "$boot_circuit_file" ]; then
         strikes=\$(cat "$boot_circuit_file" 2>/dev/null | tr -dc '0-9' || echo 0)
         case "\$strikes" in ''|*[!0-9]*) strikes=0 ;; esac
     fi
     [ "\$strikes" -ge 2 ] && exit 0
-    printf '%s\n' "\$((strikes + 1))" > "$boot_circuit_file" 2>/dev/null || true
+    strike_tmp=\$(mktemp "$base/.boot-strike.XXXXXXXX") || exit 1
+    printf '%s\n' "\$((strikes + 1))" > "\$strike_tmp" && mv -f "\$strike_tmp" "$boot_circuit_file" || exit 1
     sleep 15
     if [ ! -f "$hardening_disabled_file" ]; then
-        /system/bin/sh "$base/vm-runtime/chroot-keepalive.sh" --apply-system-policy keep >/dev/null 2>&1 || true
+        /system/bin/sh "$host_dir/chroot-keepalive.sh" --apply-system-policy keep >/dev/null 2>&1 || true
     fi
-    /system/bin/sh "$base/vm-runtime/chroot-keepalive.sh" --start-power-guard >/dev/null 2>&1 || true
-    if [ -f "$base/native-lib.path" ] && [ -f "$base/vm-runtime/run-linux.sh" ]; then
+    /system/bin/sh "$host_dir/chroot-keepalive.sh" --start-power-guard >/dev/null 2>&1 || exit 1
+    if [ -f "$base/native-lib.path" ] && [ -f "$host_dir/run-linux.sh" ]; then
         for ch in gateway codex claude agent-hub; do
-            setsid /system/bin/sh "$base/vm-runtime/run-linux.sh" \
+            setsid /system/bin/sh "$host_dir/run-linux.sh" \
                 /opt/galiais-codex/usr/lib/chatgpt/resources/node \
                 /opt/galiais-codex/android/guest-mux.mjs --daemon "\$ch" </dev/null >/dev/null 2>&1 &
         done
         sleep 2
         if [ ! -f "$hardening_disabled_file" ]; then
-            /system/bin/sh "$base/vm-runtime/chroot-keepalive.sh" --harden-daemons >/dev/null 2>&1 || true
+            /system/bin/sh "$host_dir/chroot-keepalive.sh" --harden-daemons >/dev/null 2>&1 || true
         fi
     fi
-    rm -f "$boot_circuit_file" 2>/dev/null || true
+    /system/bin/sh "$host_dir/chroot-keepalive.sh" --verify-boot-health || exit 1
+    rm -f "$boot_circuit_file"
 ) >/dev/null 2>&1 &
 EOF
-    chmod 755 "$boot_script.tmp"
-    mv -f "$boot_script.tmp" "$boot_script"
+    chmod 700 "$tmp_boot"
+    mv -f "$tmp_boot" "$boot_script"
     printf '{"ok":true,"installed":true,"path":"%s"}\n' "$boot_script"
 }
 
@@ -1578,9 +1739,17 @@ install_system_module() {
         echo '{"ok":false,"error":"未检测到 /data/adb/modules（需要 Magisk / KernelSU / APatch）"}' >&2
         exit 1
     fi
-    # 暂存目录始终位于应用私有目录内，避免暴露给 Root 模块管理器扫描
-    stage="$base/.sysmod-stage.$$"
-    rm -rf "$stage" 2>/dev/null || true
+    trusted_dir "$adb_dir" && trusted_dir "$modules_dir" && verify_host_entries || {
+        echo '{"ok":false,"error":"模块或宿主目录权限校验失败"}' >&2
+        exit 126
+    }
+    if [ -e "$modules_update_dir" ] || [ -L "$modules_update_dir" ]; then
+        trusted_dir "$modules_update_dir" || {
+            echo '{"ok":false,"error":"modules_update 目录权限校验失败"}' >&2
+            exit 126
+        }
+    fi
+    stage=$(mktemp -d "$host_dir/.module.XXXXXXXX")
     fail_stage() {
         rm -rf "$stage" 2>/dev/null || true
         printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$1")" >&2
@@ -1659,32 +1828,7 @@ EOF
         [ -f "$lib_dst/libproot.so" ] || fail_stage "缺少必需组件 libproot.so，已终止系统化模块安装"
     fi
 
-    cat > "$stage/service.sh" <<EOF || fail_stage "无法写入 service.sh"
-#!/system/bin/sh
-# Solbraid Systemless 模块开机初始化脚本（在确认 boot_completed=1 后执行开机策略；无法阻止当次挂载）
-MODDIR="\${0%/*}"
-(
-    [ "\$(getprop persist.sys.safemode 2>/dev/null)" = "1" ] && exit 0
-    [ "\$(getprop ro.boot.safemode 2>/dev/null)" = "1" ] && exit 0
-    [ -e /cache/.disable_magisk ] && exit 0
-    i=0
-    boot_ok=0
-    while [ "\$i" -lt 90 ]; do
-        if [ "\$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
-            boot_ok=1
-            break
-        fi
-        sleep 2
-        i=\$((i + 1))
-    done
-    [ "\$boot_ok" = "1" ] || exit 0
-    sleep 10
-    if [ -f "$base/vm-runtime/chroot-keepalive.sh" ] && [ ! -f "$hardening_disabled_file" ]; then
-        /system/bin/sh "$base/vm-runtime/chroot-keepalive.sh" --apply-system-policy keep >/dev/null 2>&1 || true
-        /system/bin/sh "$base/vm-runtime/chroot-keepalive.sh" --harden-host >/dev/null 2>&1 || true
-    fi
-) >/dev/null 2>&1 &
-EOF
+    emit_module_service > "$stage/service.sh" || fail_stage "无法写入 service.sh"
 
     # 显式统一属主、目录 0755、普通配置/APK 0644、原生 .so 与脚本 0755、SELinux system_file 上下文
     find "$stage" -type d -exec chmod 755 {} + || fail_stage "设置模块目录权限失败"
@@ -1905,7 +2049,7 @@ print_status() {
             if [ -r "/proc/$pid/status" ]; then
                 while read -r _sk _sv _sr; do
                     case "$_sk" in VmRSS:) rss_kb="${_sv:-0}"; break ;; esac
-                done < "/proc/$pid/status"
+                done < "/proc/$pid/status" 2>/dev/null || true
             fi
             case "$rss_kb" in ''|*[!0-9]*) rss_kb=0 ;; esac
             entry=$(printf '{"name":"%s","pid":%s,"oomScoreAdj":%s,"cgroup":"%s","escaped":%s,"rssKb":%s}' \
@@ -1939,10 +2083,12 @@ if [ "${SOLBRAID_KEEPALIVE_LIB_ONLY:-0}" != "1" ]; then
         --harden-host) harden_host_only ;;
         --harden-daemons) harden_all_daemons ;;
         --disable-system-hardening) disable_system_hardening ;;
+        --verify-boot-health) verify_boot_health ;;
         --start-power-guard) start_power_guard ;;
         --stop-power-guard) stop_power_guard ;;
         --guard-loop) run_guard_loop ;;
         --apply-system-policy) apply_system_policy "${2:-keep}" ;;
+        --migrate-boot-entries) migrate_boot_entries ;;
         --install-boot-script) install_boot_script ;;
         --remove-boot-script) remove_boot_script ;;
         --install-system-module) install_system_module "${2:-whitelist}" "${3:-}" ;;

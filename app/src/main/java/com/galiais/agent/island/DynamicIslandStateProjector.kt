@@ -1,15 +1,53 @@
 package com.galiais.agent.island
 
+import com.galiais.agent.ui.hasPendingAsyncQuestion
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.computeStats
+import com.galiais.agent.engine.isMidTurnTraceNotice
+import com.galiais.agent.engine.isSoftAgentErrorMessage
 import com.galiais.agent.ui.ToolCallKind
 import com.galiais.agent.ui.classifyCommandRun
 import com.galiais.agent.ui.describeToolCall
 import com.galiais.agent.ui.reasoningActivityLabel
+
+/** Only active/running sessions can introduce a question. Keep an idle session
+ * while its last turn still has an unanswered question. */
+internal class IslandObservedQuestions {
+    private val keys = LinkedHashSet<ConversationKey>()
+    private val tails = mutableMapOf<ConversationKey, Pair<List<TimelineItem>, String?>>()
+    fun pendingText(conv: ConversationState): String? {
+        val key = conv.summary.key
+        val cached = tails[key]
+        if (cached != null && cached.first === conv.items) return cached.second
+        val text = DynamicIslandStateProjector.pendingAsyncQuestionText(conv)
+        tails[key] = conv.items to text
+        return text
+    }
+
+    fun observe(key: ConversationKey) {
+        keys.remove(key)
+        keys.add(key)
+        if (keys.size > 64) {
+            val eldest = keys.first()
+            keys.remove(eldest)
+            tails.remove(eldest)
+        }
+    }
+
+    fun update(conversations: Map<ConversationKey, ConversationState>, active: ConversationKey?): Set<ConversationKey> {
+        if (active != null) observe(active)
+        keys.removeAll { key ->
+            val conv = conversations[key]
+            conv == null || (key != active && !conv.running && pendingText(conv) == null)
+        }
+        tails.keys.retainAll(keys)
+        return keys.toSet()
+    }
+}
 
 internal data class IslandCompletionBanner(
     val conversationKey: ConversationKey,
@@ -27,6 +65,14 @@ internal data class IslandCompletionBanner(
  */
 internal object DynamicIslandStateProjector {
 
+    fun publicStatus(phase: IslandPhase): String = when (phase) {
+        IslandPhase.APPROVAL -> "有待处理审批，请解锁查看"
+        IslandPhase.QUESTION -> "有待回答问题，请解锁查看"
+        IslandPhase.COMPLETED -> "任务已完成"
+        IslandPhase.FAILED -> "任务已结束，请解锁查看"
+        else -> "Solbraid 正在运行任务"
+    }
+
     private val whitespaceRe = Regex("\\s+")
 
     fun project(
@@ -37,6 +83,7 @@ internal object DynamicIslandStateProjector {
         sessionObservedKeys: Set<ConversationKey> = emptySet(),
         completionBanner: IslandCompletionBanner? = null,
         nowMs: Long = System.currentTimeMillis(),
+        pendingQuestion: (ConversationState) -> String? = ::pendingAsyncQuestionText,
     ): DynamicIslandState {
         if (!config.enabled) return DynamicIslandState()
 
@@ -97,7 +144,7 @@ internal object DynamicIslandStateProjector {
                 .mapNotNull { conversations[it] }
                 .filter { !it.running }
                 .mapNotNull { conv ->
-                    val q = pendingAsyncQuestionText(conv) ?: return@mapNotNull null
+                    val q = pendingQuestion(conv) ?: return@mapNotNull null
                     conv to q
                 }
                 .maxByOrNull { it.first.summary.updatedAt }
@@ -278,10 +325,10 @@ internal object DynamicIslandStateProjector {
         is PendingRequest.PermissionGrant -> compactLine(req.reason ?: "请求额外权限", 96)
     }
 
-    private fun pendingAsyncQuestionText(conv: ConversationState): String? {
+    internal fun pendingAsyncQuestionText(conv: ConversationState): String? {
         val lastUserIdx = conv.items.indexOfLast { it is TimelineItem.UserMessage }
         val tail = if (lastUserIdx >= 0) conv.items.subList(lastUserIdx + 1, conv.items.size) else conv.items
-        val msg = tail.lastOrNull { it is TimelineItem.AgentMessage && it.questions.isNotEmpty() } as? TimelineItem.AgentMessage
+        val msg = tail.lastOrNull { it is TimelineItem.AgentMessage && it.hasPendingAsyncQuestion() } as? TimelineItem.AgentMessage
             ?: return null
         return compactLine(msg.questions.firstOrNull()?.text.orEmpty(), 90).takeIf { it.isNotEmpty() }
     }
@@ -289,11 +336,13 @@ internal object DynamicIslandStateProjector {
     internal fun buildCompletionSummary(conv: ConversationState): Pair<Boolean, String> {
         val lastUserIdx = conv.items.indexOfLast { it is TimelineItem.UserMessage }
         val tail = if (lastUserIdx >= 0) conv.items.subList(lastUserIdx + 1, conv.items.size) else conv.items
-        val err = tail.lastOrNull { it is TimelineItem.Notice && it.error } as? TimelineItem.Notice
-        if (err != null) {
+        val lastTerminalErrIdx = tail.indexOfLast { it is TimelineItem.Notice && it.error && !isMidTurnTraceNotice(it) }
+        val lastAnswerIdx = tail.indexOfLast { it is TimelineItem.AgentMessage && it.text.isNotBlank() && !isSoftAgentErrorMessage(it.text) }
+        if (lastTerminalErrIdx >= 0 && lastTerminalErrIdx > lastAnswerIdx) {
+            val err = tail[lastTerminalErrIdx] as TimelineItem.Notice
             return true to compactLine(err.text, 88)
         }
-        val finalMsg = tail.lastOrNull { it is TimelineItem.AgentMessage && it.text.isNotBlank() } as? TimelineItem.AgentMessage
+        val finalMsg = if (lastAnswerIdx >= 0) tail[lastAnswerIdx] as TimelineItem.AgentMessage else null
         val snippet = finalMsg?.text?.lineSequence()?.firstOrNull { it.isNotBlank() }?.let { compactLine(it, 72) }.orEmpty()
         return false to snippet
     }

@@ -1,5 +1,10 @@
 package com.galiais.agent
 
+import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.ConversationSnapshotCache
+import com.galiais.agent.engine.ConversationState
+import com.galiais.agent.engine.ConversationSummary
+import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.NETWORK_CONTINUATION_PROMPT
 import com.galiais.agent.engine.NetworkRecoveryGate
@@ -9,16 +14,27 @@ import com.galiais.agent.engine.computeAgentRetryDelayMs
 import com.galiais.agent.engine.deduplicateTurnReasoningAndReplies
 import com.galiais.agent.engine.discardUncommittedTurnStepItems
 import com.galiais.agent.engine.evictClaudeAbandonedStreamBlocks
+import com.galiais.agent.engine.extractClaudeTaskExitCode
 import com.galiais.agent.engine.formatAgentNetworkReason
 import com.galiais.agent.engine.formatClaudeApiRetryFocus
 import com.galiais.agent.engine.formatCodexStreamRetryFocus
 import com.galiais.agent.engine.isClaudeApiErrorMessage
+import com.galiais.agent.engine.isMidTurnTraceNotice
 import com.galiais.agent.engine.isRetryableAgentNetworkError
+import com.galiais.agent.engine.isSoftAgentErrorMessage
 import com.galiais.agent.engine.isSyntheticNetworkContinuationPrompt
 import com.galiais.agent.engine.isTransientNetworkStatusFocus
 import com.galiais.agent.engine.needsNetworkRecoveryWait
+import com.galiais.agent.engine.normalizeSoftErrorAgentMessage
+import com.galiais.agent.engine.normalizeSoftErrorTimelineItems
+import com.galiais.agent.engine.resolveClaudeTaskIsBackgrounded
+import com.galiais.agent.engine.splitTrailingSoftAgentError
+import com.galiais.agent.engine.stripCurrentTurnSoftErrorAgentMessages
 import com.galiais.agent.engine.stripDuplicateErrorAgentMessages
+import com.galiais.agent.engine.stripSoftErrorPrefix
+import com.galiais.agent.ui.groupIntoTurnBlocks
 import com.galiais.agent.ui.hasBackgroundableClaudeForegroundTask
+import java.nio.file.Files
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -103,10 +119,18 @@ class NetworkResilienceTest {
         assertEquals("上游服务触发限流", formatAgentNetworkReason("429 Too Many Requests"))
         assertEquals("网络请求超时", formatAgentNetworkReason("ETIMEDOUT"))
 
-        assertEquals(2_500L, computeAgentRetryDelayMs(0))
-        assertEquals(5_000L, computeAgentRetryDelayMs(1))
-        assertEquals(10_000L, computeAgentRetryDelayMs(2))
-        assertEquals(10_000L, computeAgentRetryDelayMs(5))
+        assertEquals(10, com.galiais.agent.engine.MAX_AGENT_NETWORK_RETRIES)
+        val expectedDelays = listOf(
+            2_000L, 4_000L, 7_000L, 10_000L, 15_000L,
+            22_000L, 30_000L, 40_000L, 50_000L, 60_000L,
+        )
+        expectedDelays.forEachIndexed { idx, expected ->
+            assertEquals("Attempt $idx delay", expected, computeAgentRetryDelayMs(idx))
+            if (idx > 0) {
+                assertTrue("Attempt $idx delay must strictly increase", computeAgentRetryDelayMs(idx) > computeAgentRetryDelayMs(idx - 1))
+            }
+        }
+        assertEquals(60_000L, computeAgentRetryDelayMs(15))
     }
 
     @Test
@@ -438,8 +462,163 @@ class NetworkResilienceTest {
         // 历史轮次的遗留状态也不影响当前轮次
         assertFalse(hasBackgroundableClaudeForegroundTask(listOf(u1, runningBash, TimelineItem.UserMessage("u2", "下一轮")), running = true))
 
-        // 只有当前轮次存在真正运行中的 Bash 或子代理任务时才显示
+        // 只有当前活跃工具波次存在真正运行中的前景 Bash 或子代理任务时才显示
         assertTrue(hasBackgroundableClaudeForegroundTask(listOf(u1, runningBash), running = true))
         assertTrue(hasBackgroundableClaudeForegroundTask(listOf(u1, runningAgent), running = true))
+        // 同波次并发工具中即使 Read 已完成、Bash 仍在运行，仍应允许转后台
+        val readDone = TimelineItem.ToolCall("t-read-done", "Read", "{}", "ok", ItemStatus.COMPLETED)
+        assertTrue(hasBackgroundableClaudeForegroundTask(listOf(u1, runningBash, readDone), running = true))
+        // 已转入后台（run_in_background / Ctrl+B / task_started）的工具绝不能再显示「转入后台 (Ctrl+B)」
+        assertFalse(hasBackgroundableClaudeForegroundTask(listOf(u1, runningBash), running = true, backgroundedToolIds = setOf("c1")))
+        // 一旦模型在后续步骤已继续输出正文或思考，更早遗留的 RUNNING 工具不再阻塞前景
+        val laterMsg = TimelineItem.AgentMessage("m-later", "I can verify every file's content hash.", streaming = false)
+        val laterCmd = TimelineItem.CommandRun("c-later", "cd /opt/galiais-codex", null, "", 0, ItemStatus.COMPLETED)
+        val laterNotice = TimelineItem.Notice("task-1", "后台任务已失败 (1074s)：Background command \"Run debug assemble\" failed with exit code 144", error = true)
+        assertFalse(hasBackgroundableClaudeForegroundTask(listOf(u1, runningBash, laterMsg, laterCmd, laterNotice), running = true))
+    }
+
+    @Test
+    fun claudeTaskClassificationAndMidTurnErrorNoticesStayInChronologicalTrace() {
+        // 1. 区分 Claude 2.1.336 前景 local_bash 与真正后台任务，避免误报「后台任务已失败」
+        val fgStart = JSONObject()
+            .put("type", "system")
+            .put("subtype", "task_started")
+            .put("task_id", "b-fg")
+            .put("task_type", "local_bash")
+            .put("is_backgrounded", false)
+        assertFalse(resolveClaudeTaskIsBackgrounded("task_started", fgStart, null, false, "tool-fg", emptySet()))
+
+        val fgNotif = JSONObject()
+            .put("type", "system")
+            .put("subtype", "task_notification")
+            .put("task_id", "b-fg")
+            .put("status", "failed")
+            .put("summary", "Probe npm registry directly for plan")
+        assertFalse(resolveClaudeTaskIsBackgrounded("task_notification", fgNotif, false, false, "tool-fg", emptySet()))
+
+        val bgPromoted = JSONObject()
+            .put("type", "system")
+            .put("subtype", "task_updated")
+            .put("task_id", "b-fg")
+            .put("patch", JSONObject().put("is_backgrounded", true))
+        assertTrue(resolveClaudeTaskIsBackgrounded("task_updated", bgPromoted, false, false, "tool-fg", emptySet()))
+
+        val bgNotif = JSONObject()
+            .put("type", "system")
+            .put("subtype", "task_notification")
+            .put("task_id", "b-bg")
+            .put("status", "failed")
+            .put("summary", "Background command \"Run debug assemble\" failed with exit code 144")
+        assertTrue(resolveClaudeTaskIsBackgrounded("task_notification", bgNotif, null, false, null, emptySet()))
+        assertEquals(144, extractClaudeTaskExitCode(bgNotif.getString("summary")))
+        assertEquals(null, extractClaudeTaskExitCode("Probe npm registry directly for plan"))
+
+        // 2. 轮次执行中的 task-* / denied-* / guardian-* 通知必须留在 traceItems 原始时间位，绝不提到 trailingNotices 底部拼成红墙
+        val u1 = TimelineItem.UserMessage("u1", "完成项目构建")
+        val cmd1 = TimelineItem.CommandRun("c1", "./gradlew assembleDebug", null, "", 144, ItemStatus.FAILED)
+        val n1 = TimelineItem.Notice("task-1", "后台任务已失败（1074s）：Background command \"Run debug assemble\" failed with exit code 144", error = true)
+        val n2 = TimelineItem.Notice("task-2", "后台任务已失败（206s）：Background command \"Block until build process exits\" failed with exit code 144", error = true)
+        val midMsg = TimelineItem.AgentMessage("m1", "I can verify every file's content hash.", streaming = false)
+        val cmd2 = TimelineItem.CommandRun("c2", "cd /opt/galiais-codex/official-plan", null, "", 0, ItemStatus.COMPLETED)
+        val finalReply = TimelineItem.AgentMessage("m2", "构建已完成。", streaming = false)
+
+        assertTrue(isMidTurnTraceNotice(n1))
+        assertTrue(isMidTurnTraceNotice(TimelineItem.Notice("denied-1", "权限拦截（Bash）", error = true)))
+        assertTrue(isMidTurnTraceNotice(TimelineItem.Notice("guardian-1", "Guardian 自动审校拦截", error = true)))
+        assertFalse(isMidTurnTraceNotice(TimelineItem.Notice("result-1", "Claude Code 本轮失败：HTTP 502", error = true)))
+
+        // 运行中：n1/n2 留在 traceItems 原始位置（cmd1 之后、midMsg 与 cmd2 之前），trailingNotices 为空
+        val runningBlocks = groupIntoTurnBlocks(listOf(u1, cmd1, n1, n2, midMsg, cmd2), emptyMap(), running = true)
+        assertEquals(1, runningBlocks.size)
+        assertTrue(runningBlocks[0].trailingNotices.isEmpty())
+        assertEquals(listOf("c1", "task-1", "task-2", "m1", "c2"), runningBlocks[0].traceItems.map { it.id })
+
+        // 轮次成功完成后：n1/n2 仍留在可折叠 traceItems 中，不会把整轮误判为失败
+        val doneBlocks = groupIntoTurnBlocks(listOf(u1, cmd1, n1, n2, midMsg, cmd2, finalReply), emptyMap(), running = false)
+        assertEquals(1, doneBlocks.size)
+        assertTrue(doneBlocks[0].trailingNotices.isEmpty())
+        assertEquals(finalReply, doneBlocks[0].finalMessage)
+        assertEquals(listOf("c1", "task-1", "task-2", "m1", "c2"), doneBlocks[0].traceItems.map { it.id })
+
+        // 真正位于轮次末端的致命报错仍保留在 trailingNotices
+        val fatalErr = TimelineItem.Notice("result-99", "Claude Code 本轮失败：HTTP 502 Bad Gateway", error = true)
+        val failedBlocks = groupIntoTurnBlocks(listOf(u1, cmd1, n1, fatalErr), emptyMap(), running = false)
+        assertEquals(1, failedBlocks.size)
+        assertEquals(listOf(fatalErr), failedBlocks[0].trailingNotices)
+        assertEquals(listOf("c1", "task-1"), failedBlocks[0].traceItems.map { it.id })
+    }
+
+    @Test
+    fun antigravitySoftErrorMessagesUpgradeToErrorNoticesAcrossTimelineAndSnapshotCache() {
+        val locationErr = "⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+        val cleanLocationErr = "FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+        val notFoundErr = "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"
+        val cleanNotFoundErr = "NOT_FOUND (code 404): Requested entity was not found."
+
+        assertTrue(isSoftAgentErrorMessage(locationErr))
+        assertTrue(isSoftAgentErrorMessage(notFoundErr))
+        assertTrue(isSoftAgentErrorMessage(cleanLocationErr))
+        assertEquals(cleanLocationErr, stripSoftErrorPrefix(locationErr))
+        assertFalse(isSoftAgentErrorMessage("⚠️ 注意：操作前请先备份。"))
+        assertFalse(isSoftAgentErrorMessage("状态栏示例：\n```text\n⚠ 完全访问 ▾\n```"))
+        assertEquals(null, splitTrailingSoftAgentError("示例：\n```text\n⚠ FAILED_PRECONDITION (code 400): demo\n```"))
+
+        // 单独软错误消息升格为 error Notice；正文末尾拼接的 `\n⚠ ...` 拆分为正文 + error Notice
+        assertEquals(
+            listOf(TimelineItem.Notice("a1", cleanLocationErr, error = true)),
+            normalizeSoftErrorAgentMessage("a1", locationErr),
+        )
+        assertEquals(
+            listOf(
+                TimelineItem.AgentMessage("a2", "已完成前序步骤。", streaming = false),
+                TimelineItem.Notice("a2-err", cleanNotFoundErr, error = true),
+            ),
+            normalizeSoftErrorAgentMessage("a2", "已完成前序步骤。\n\n$notFoundErr"),
+        )
+
+        // 轮次分组对软错误自动升格：不作为普通黑色 finalMessage 展示，归入 trailingNotices 红色错误卡片
+        val user = TimelineItem.UserMessage("u1", "看视频分析设计规范")
+        val legacySoftErrMsg = TimelineItem.AgentMessage("a-err", locationErr, streaming = false)
+        val blocks = groupIntoTurnBlocks(listOf(user, legacySoftErrMsg), emptyMap(), running = false)
+        assertEquals(1, blocks.size)
+        assertEquals(null, blocks[0].finalMessage)
+        assertEquals(listOf(TimelineItem.Notice("a-err", cleanLocationErr, error = true)), blocks[0].trailingNotices)
+
+        // sessions/failed 到达时清理当前轮次残留的软错误普通气泡，杜绝上下重复两块，同时保留前序正常进度文本
+        val midProgress = TimelineItem.AgentMessage("a-ok", "已完成前序工具调用", streaming = false)
+        val straySoft = TimelineItem.AgentMessage("a-stray", locationErr, streaming = false)
+        assertEquals(
+            listOf(user, midProgress),
+            stripCurrentTurnSoftErrorAgentMessages(listOf(user, midProgress, straySoft), cleanLocationErr),
+        )
+
+        // 同一轮次已有重复 error Notice 时去重并清洗 `⚠ ` 前缀
+        val normalized = normalizeSoftErrorTimelineItems(
+            listOf(
+                user,
+                TimelineItem.AgentMessage("a-raw", locationErr, streaming = false),
+                TimelineItem.Notice("n-dup", locationErr, error = true),
+            ),
+            allTurns = true,
+        )
+        assertEquals(listOf(user, TimelineItem.Notice("a-raw", cleanLocationErr, error = true)), normalized)
+
+        // 旧快照缓存反序列化时即刻升格为错误 Notice，保证秒开首帧不闪现黑色 `⚠ ...`
+        val tmpDir = Files.createTempDirectory("solbraid-soft-err-snap").toFile()
+        try {
+            val cache = ConversationSnapshotCache(tmpDir)
+            val key = ConversationKey(EngineKind.of("antigravity"), "sess-err-render")
+            val state = ConversationState(
+                summary = ConversationSummary(key, "测试", "", "/home/agent/workspace", 1000L),
+                items = listOf(user, legacySoftErrMsg),
+                loaded = true,
+                running = false,
+            )
+            assertTrue(cache.save(key, state))
+            val loaded = cache.load(key)
+            assertEquals(listOf(user, TimelineItem.Notice("a-err", cleanLocationErr, error = true)), loaded?.items)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

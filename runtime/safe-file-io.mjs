@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import {constants, createReadStream, createWriteStream} from "node:fs";
+import {constants, createReadStream} from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import {createInterface} from "node:readline";
@@ -477,6 +477,35 @@ export function decodeTextBuffer(buf, encodingOverride = "") {
   return {text, encoding: enc, lineEnding, hasTrailingNewline, mixedLineEndings, sha256};
 }
 
+function gbFourBytes(pointer) {
+  return [
+    0x81 + Math.floor(pointer / 12600),
+    0x30 + Math.floor(pointer / 1260) % 10,
+    0x81 + Math.floor(pointer / 10) % 126,
+    0x30 + pointer % 10,
+  ];
+}
+
+// Invert ICU's BMP extension table once, using its installed GB18030 revision.
+let gbFourBmp;
+function gbFourFor(ch, code, decoder) {
+  if (code >= 0x10000) return gbFourBytes(189000 + code - 0x10000);
+  if (!gbFourBmp) {
+    gbFourBmp = new Map();
+    for (let i = 0; i <= 39419; i++) {
+      try {
+        gbFourBmp.set(decoder.decode(Uint8Array.from(gbFourBytes(i))), i);
+      } catch { /* Reserved by the installed decoder. */ }
+    }
+  }
+  const pointer = gbFourBmp.get(ch);
+  return pointer === undefined ? null : gbFourBytes(pointer);
+}
+
+function encodingError(enc, code, offset) {
+  return new Error(`${enc} 无法无损编码 U+${code.toString(16).toUpperCase()}（UTF-16 偏移 ${offset}），请检查字符或选择 UTF-8`);
+}
+
 export function encodeTextBuffer(text, encoding = "utf-8", lineEnding = "LF", preserveTrailingNewline = null) {
   const enc = normalizeEncodingName(encoding) || "utf-8";
   let norm = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -485,6 +514,14 @@ export function encodeTextBuffer(text, encoding = "utf-8", lineEnding = "LF", pr
   }
   const finalStr = String(lineEnding || "LF").toUpperCase() === "CRLF" ? norm.replace(/\n/g, "\r\n") : norm;
 
+  let index = 0;
+  for (const ch of String(text ?? "")) {
+    const code = ch.codePointAt(0);
+    if ((code >= 0xd800 && code <= 0xdfff) || (enc === "iso-8859-1" && code > 0xff)) {
+      throw encodingError(enc, code, index);
+    }
+    index += ch.length;
+  }
   if (enc === "utf-8") return Buffer.from(finalStr, "utf8");
   if (enc === "utf-8-bom") return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(finalStr, "utf8")]);
   if (enc === "iso-8859-1") return Buffer.from(finalStr, "latin1");
@@ -497,23 +534,25 @@ export function encodeTextBuffer(text, encoding = "utf-8", lineEnding = "LF", pr
   if (enc === "gb18030") {
     const map = getGbkEncodeMap();
     const out = [];
+    const decoder = new TextDecoder("gb18030", {fatal: true});
+    let offset = 0;
     for (const ch of finalStr) {
-      const code = ch.charCodeAt(0);
-      if (ch.length === 1 && code < 0x80) {
+      const code = ch.codePointAt(0);
+      if (code < 0x80) {
         out.push(code);
+      } else if (map.has(ch)) {
+        const pair = map.get(ch);
+        out.push(pair >> 8, pair & 0xff);
       } else {
-        const mapped = map.get(ch);
-        if (mapped !== undefined) {
-          out.push((mapped >> 8) & 0xff, mapped & 0xff);
-        } else {
-          // 非 GBK 罕见字符回退为 '?' 避免静默截断整个缓冲
-          out.push(0x3f);
-        }
+        const bytes = gbFourFor(ch, code, decoder);
+        if (!bytes || decoder.decode(Uint8Array.from(bytes)) !== ch) throw encodingError(enc, code, offset);
+        out.push(...bytes);
       }
+      offset += ch.length;
     }
     return Buffer.from(out);
   }
-  return Buffer.from(finalStr, "utf8");
+  throw new Error(`不支持写入目标编码 ${enc}，请选择 UTF-8 或其他受支持的编码`);
 }
 
 async function probeFileMetadata(targetPath) {
@@ -1057,6 +1096,7 @@ export async function atomicWriteTextFile(targetPath, content, options = {}) {
   }
   encoding = encoding || "utf-8";
   lineEnding = lineEnding || "LF";
+  const outBuf = encodeTextBuffer(content, encoding, lineEnding, options.preserveTrailingNewline ?? null);
 
   let checkpoint = null;
   if (options.captureCheckpoint !== false && options.sessionId) {
@@ -1067,7 +1107,6 @@ export async function atomicWriteTextFile(targetPath, content, options = {}) {
   }
 
   const targetMode = origMode != null ? origMode : defaultModeForPath(resolvedTarget, content, options.defaultMode);
-  const outBuf = encodeTextBuffer(content, encoding, lineEnding, options.preserveTrailingNewline ?? null);
   await writeBufferAtomic(resolvedTarget, outBuf, targetMode);
   const sha256 = crypto.createHash("sha256").update(outBuf).digest("hex");
   return {path: resolvedTarget, mode: targetMode, encoding, lineEnding, sha256, checkpoint};
@@ -1189,79 +1228,92 @@ async function streamPatchLargeLineRange(resolvedTarget, {
   const nlSeq = lineEnding === "CRLF" ? "\r\n" : "\n";
   const tmpName = `.${path.basename(resolvedTarget)}.solbraid.patch.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const tmpPath = path.join(path.dirname(resolvedTarget), tmpName);
-  const removedLines = [];
-  const addedLines = splitNormalizedLines(newText);
-  const normalizedReplacement = String(newText ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const replacementChunk = normalizedReplacement.length === 0
-    ? ""
-    : (normalizedReplacement.endsWith("\n") ? normalizedReplacement : normalizedReplacement + "\n").replace(/\n/g, nlSeq);
-
-  let lineNo = 0;
-  let replaced = false;
-  const outStream = createWriteStream(tmpPath, {flags: "wx", mode: origMode});
+  const input = await fs.open(resolvedTarget, "r");
+  let out;
+  let diff;
   try {
-    await new Promise((resolve, reject) => {
-      const inStream = createReadStream(resolvedTarget, {encoding: "utf8", highWaterMark: 65_536});
-      const rl = createInterface({input: inStream, crlfDelay: Infinity});
-      let failed = false;
-      const fail = err => {
-        if (failed) return;
-        failed = true;
-        try { rl.close(); } catch {}
-        try { inStream.destroy(); } catch {}
-        try { outStream.destroy(); } catch {}
-        reject(err);
-      };
-      inStream.once("error", fail);
-      rl.once("error", fail);
-      outStream.once("error", fail);
-      let waitingDrain = false;
-      const writeWithBackpressure = data => {
-        if (!outStream.write(data) && !waitingDrain) {
-          waitingDrain = true;
-          rl.pause();
-          outStream.once("drain", () => {
-            waitingDrain = false;
-            if (!failed) rl.resume();
-          });
-        }
-      };
-      if (encoding === "utf-8-bom") writeWithBackpressure(Buffer.from([0xef, 0xbb, 0xbf]));
-      rl.on("line", rawLine => {
-        lineNo++;
-        const line = (lineNo === 1 && encoding === "utf-8-bom" && rawLine.charCodeAt(0) === 0xfeff) ? rawLine.slice(1) : rawLine;
-        if (lineNo < startLine || lineNo > endLine) {
-          writeWithBackpressure(line + nlSeq);
-        } else {
-          if (removedLines.length < 200) removedLines.push(line);
-          if (!replaced) {
-            replaced = true;
-            if (replacementChunk) writeWithBackpressure(replacementChunk);
-          }
-        }
-      });
-      rl.once("close", () => {
-        if (failed) return;
-        if (!replaced && startLine === lineNo + 1 && replacementChunk) {
-          replaced = true;
-          outStream.write(replacementChunk);
-        }
-        outStream.end(() => resolve());
-      });
-    });
-    if (!replaced) {
-      throw new Error(`行号范围超出文件总行数（文件共 ${lineNo} 行，请求 L${startLine}..L${endLine}）`);
+    const {size} = await input.stat();
+    const bom = encoding === "utf-8-bom" ? 3 : 0;
+    const buf = Buffer.allocUnsafe(65536);
+    let pos = bom;
+    let line = 1;
+    let lineStart = bom;
+    let start = startLine === 1 ? bom : -1;
+    let end = -1;
+    let ending = "";
+    let pendingCr = false;
+    function finishLine(next, delimiter) {
+      if (line === endLine) {
+        end = next;
+        ending = delimiter;
+      }
+      lineStart = next;
+      if (++line === startLine) start = next;
     }
-    const fh = await fs.open(tmpPath, "r+");
-    try { await fh.sync(); } finally { await fh.close(); }
-    await fs.chmod(tmpPath, origMode).catch(() => {});
+    while (pos < size && end < 0) {
+      const {bytesRead} = await input.read(buf, 0, Math.min(size - pos, buf.length), pos);
+      if (!bytesRead) throw new Error("读取期间文件被截短");
+      for (let i = 0; i < bytesRead && end < 0; i++) {
+        const byte = buf[i];
+        if (pendingCr) {
+          pendingCr = false;
+          if (byte === 10) {
+            finishLine(pos + i + 1, "\r\n");
+            continue;
+          }
+          finishLine(pos + i, "\r");
+          if (end >= 0) break;
+        }
+        if (byte === 13) pendingCr = true;
+        else if (byte === 10) finishLine(pos + i + 1, "\n");
+      }
+      pos += bytesRead;
+    }
+    if (end < 0 && pendingCr) finishLine(size, "\r");
+    const hadTrailing = lineStart === size;
+    if (end < 0 && lineStart < size) finishLine(size, "");
+    const append = end < 0 && start === size && startLine === endLine;
+    if (append) end = size;
+    if (start < 0 || end < start) throw new Error(`行号范围越界：L${startLine}..L${endLine}`);
+
+    const normalized = String(newText ?? "").replace(/\r\n?/g, "\n");
+    let replacement = "";
+    if (normalized) {
+      replacement = normalized.replace(/\n$/, "").replace(/\n/g, nlSeq);
+      if (append && !hadTrailing) replacement = nlSeq + replacement;
+      replacement += append && hadTrailing ? nlSeq : ending;
+    }
+    // Bound the diff preview independently of the bytes copied to the destination.
+    const preview = Buffer.alloc(Math.min(65536, end - start));
+    const {bytesRead} = await input.read(preview, 0, preview.length, start);
+    diff = computeUnifiedDiff(resolvedTarget, preview.toString("utf8", 0, bytesRead), replacement.slice(0, 65536));
+
+    out = await fs.open(tmpPath, "wx", origMode);
+    async function copyRange(from, until) {
+      while (from < until) {
+        const {bytesRead} = await input.read(buf, 0, Math.min(buf.length, until - from), from);
+        if (!bytesRead) throw new Error("读取期间文件被截短");
+        await out.writeFile(buf.subarray(0, bytesRead));
+        from += bytesRead;
+      }
+    }
+    await copyRange(0, start);
+    await out.writeFile(replacement);
+    await copyRange(end, size);
+    await out.chmod(origMode);
+    await out.sync();
+    await out.close();
     await fs.rename(tmpPath, resolvedTarget);
-  } catch (e) {
-    await fs.rm(tmpPath, {force: true}).catch(() => {});
-    throw e;
+  } catch (error) {
+    if (out) {
+      await out.close().catch(() => {});
+      await fs.rm(tmpPath, {force: true}).catch(() => {});
+    }
+    throw error;
+  } finally {
+    await input.close();
   }
 
-  const diff = computeUnifiedDiff(resolvedTarget, removedLines.join("\n") + "\n", addedLines.join("\n") + "\n");
   const stats = countUnifiedDiffStats(diff);
   const stAfter = await fs.stat(resolvedTarget);
   return {

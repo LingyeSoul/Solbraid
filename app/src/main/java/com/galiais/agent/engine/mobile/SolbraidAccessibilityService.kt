@@ -55,6 +55,7 @@ class SolbraidAccessibilityService : AccessibilityService() {
     data class UiTreeDump(
         val packageName: String,
         val nodes: List<UiTreeNode>,
+        val filteredWindowCount: Int = 0,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -91,8 +92,8 @@ class SolbraidAccessibilityService : AccessibilityService() {
     }
 
     fun currentForegroundPackage(): String {
-        val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString()?.trim() }.getOrNull()
-        return rootPkg?.takeIf { it.isNotEmpty() } ?: lastWindowPackage
+        val rootPkg = runCatching { displayRoot(null, null)?.packageName?.toString()?.trim() }.getOrNull()
+        return rootPkg.orEmpty()
     }
 
     /** Android 11+ 原生无障碍截屏并返回原始软位图（供裁剪与 SoM 标注）。 */
@@ -156,45 +157,93 @@ class SolbraidAccessibilityService : AccessibilityService() {
 
     /** 毫秒级遍历当前活动窗口（可选遍历全部交互窗口，含输入法、弹窗、画中画与分屏）返回统一精简节点列表。 */
     private fun displayRoot(id: Int?, pkg: String?): AccessibilityNodeInfo? {
-        if (id == null) return rootInActiveWindow
+        if (id == null) {
+            val root = rootInActiveWindow ?: return null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && windowsOnAllDisplays[Display.DEFAULT_DISPLAY].orEmpty().none { it.id == root.windowId }) return null
+            return root
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || id <= 0) return null
         return windowsOnAllDisplays[id].orEmpty().sortedByDescending { it.layer }
-            .firstOrNull { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION && it.root?.packageName?.toString() == pkg }?.root
+            .firstOrNull { it.isFocused && it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION && it.root?.packageName?.toString() == pkg }?.root
     }
 
-    suspend fun dumpUiTree(maxNodes: Int = 160, allWindows: Boolean = false, displayId: Int? = null, targetPackage: String? = null): UiTreeDump = withContext(Dispatchers.Main) {
+    internal suspend fun windowScope(displayId: Int): Set<Pair<Int, String>> = withContext(Dispatchers.Main) {
+        val visible = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) windowsOnAllDisplays[displayId].orEmpty()
+            else windows.orEmpty()
+        check(visible.isNotEmpty()) { "无法确认可见窗口范围" }
+        visible.map { it.id to it.root?.packageName?.toString().orEmpty() }.toSet()
+    }
+
+    suspend fun dumpUiTree(
+        maxNodes: Int = 160,
+        allWindows: Boolean = false,
+        displayId: Int? = null,
+        targetPackage: String? = null,
+        windowPackageFilter: ((String) -> Boolean)? = null,
+        expectedWindows: Set<Pair<Int, String>>? = null,
+    ): UiTreeDump = withContext(Dispatchers.Main) {
         val activeRoot = displayRoot(displayId, targetPackage)
+        if (windowPackageFilter != null) check(activeRoot != null) { "无法确认当前活动窗口" }
+        val activeRootPkg = activeRoot?.packageName?.toString()?.trim().orEmpty()
+        if (windowPackageFilter != null) check(windowPackageFilter(activeRootPkg)) { "活动窗口缺少本次授权" }
+        if (activeRootPkg.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(activeRootPkg)) {
+            throw SecurityException("安全策略硬拒绝读取高敏感凭据/锁屏窗口（$activeRootPkg）")
+        }
+        fun isWindowAllowed(pkgName: String): Boolean {
+            val clean = pkgName.trim()
+            if (clean.isEmpty() || MobileUseLogic.isHardDeniedPackage(clean)) return false
+            if (windowPackageFilter != null && !windowPackageFilter(clean)) return false
+            return true
+        }
+
         val roots = ArrayList<AccessibilityNodeInfo>()
-        if (allWindows && displayId == null) {
-            val winList = runCatching { windows.orEmpty() }.getOrDefault(emptyList())
-                .sortedByDescending { it.layer }
+        var filteredWindowCount = 0
+        if (allWindows || expectedWindows != null) {
+            val id = displayId ?: Display.DEFAULT_DISPLAY
+            val winList = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) windowsOnAllDisplays[id].orEmpty()
+                else windows.orEmpty()).sortedByDescending { it.layer }
+            if (expectedWindows != null) {
+                MobileUseSecurityPolicy.requireSameWindows(expectedWindows, winList.map { it.id to it.root?.packageName?.toString().orEmpty() }.toSet())
+            }
             for (win in winList) {
+                if (!allWindows && win.id != activeRoot?.windowId) continue
                 if (win.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && win.displayId != id) continue
                 val r = runCatching { win.root }.getOrNull() ?: continue
+                val winPkg = r.packageName?.toString()?.trim().orEmpty()
+                if (expectedWindows != null) check((win.id to winPkg) in expectedWindows) { "采集窗口已变化" }
+                if ((displayId != null && winPkg != targetPackage) || !isWindowAllowed(winPkg)) {
+                    filteredWindowCount++
+                    continue
+                }
                 if (roots.none { it == r }) roots += r
             }
         }
         if (roots.isEmpty()) {
             val fallback = activeRoot
                 ?: throw IllegalStateException("无法获取当前活动窗口，请确保屏幕已亮起且无障碍服务处于开启状态")
+            if (!isWindowAllowed(activeRootPkg)) {
+                throw SecurityException("安全策略拒绝读取未授权敏感或未知窗口（${activeRootPkg.ifBlank { "unknown" }}）")
+            }
             roots += fallback
         }
         val nodes = ArrayList<UiTreeNode>(minOf(maxNodes, 160))
-        val pkg = activeRoot?.packageName?.toString()?.trim().orEmpty()
-            .ifEmpty { roots.firstOrNull()?.packageName?.toString()?.trim().orEmpty() }
-            .ifEmpty { lastWindowPackage }
+        val pkg = activeRootPkg.takeIf { it.isNotEmpty() && isWindowAllowed(it) }
+            ?: roots.firstOrNull()?.packageName?.toString()?.trim().orEmpty()
+                .ifEmpty { lastWindowPackage.takeIf { isWindowAllowed(it) }.orEmpty() }
         val rect = Rect()
         var idx = 0
 
         fun visit(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 48 || nodes.size >= maxNodes) return
             if (!node.isVisibleToUser) return
+            val nodePkg = node.packageName?.toString()?.trim().orEmpty()
+            if (!isWindowAllowed(nodePkg)) return
             node.getBoundsInScreen(rect)
             val text = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val resId = node.viewIdResourceName?.trim().orEmpty().substringAfterLast('/')
             val cls = node.className?.toString()?.trim().orEmpty()
-            val nodePkg = node.packageName?.toString()?.trim().orEmpty()
             val clickable = node.isClickable
             val editable = node.isEditable || cls.contains("EditText", ignoreCase = true)
             val scrollable = node.isScrollable
@@ -237,7 +286,7 @@ class SolbraidAccessibilityService : AccessibilityService() {
             if (nodes.size >= maxNodes) break
             visit(r, 0)
         }
-        UiTreeDump(packageName = pkg, nodes = nodes)
+        UiTreeDump(packageName = pkg, nodes = nodes, filteredWindowCount = filteredWindowCount)
     }
 
     suspend fun performTap(x: Int, y: Int, durationMs: Long = 80L, beforeAction: () -> Unit = {}): Boolean {
@@ -381,15 +430,34 @@ class SolbraidAccessibilityService : AccessibilityService() {
     suspend fun performTextInput(text: String, clearFirst: Boolean, submit: Boolean, beforeAction: () -> Unit = {}, displayId: Int? = null, targetPackage: String? = null): Boolean =
         withContext(Dispatchers.Main) {
             val root = displayRoot(displayId, targetPackage) ?: return@withContext false
+            val rootPkg = root.packageName?.toString()?.trim().orEmpty()
+            if (rootPkg.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(rootPkg)) {
+                throw SecurityException("安全策略硬拒绝向高敏感凭据/锁屏窗口注入文本（$rootPkg）")
+            }
             val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 ?.takeIf { it.isEditable && (displayId == null || it.windowId == root.windowId) }
                 ?: findFirstEditable(root, 0)
                 ?: return@withContext false
+            fun checkTarget() {
+                beforeAction()
+                MobileUseSecurityPolicy.assertNotHardDenied(target.packageName?.toString(), context = "文本输入")
+                if (displayId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val focused = windowsOnAllDisplays[displayId].orEmpty().firstOrNull { it.isFocused }
+                    val actual = focused?.root?.packageName?.toString()
+                    MobileUseSecurityPolicy.assertNotHardDenied(actual, context = "独立副屏文本输入")
+                    check(actual == targetPackage && target.packageName?.toString() == actual && focused?.id == target.windowId) {
+                        "副屏输入窗口已变化"
+                    }
+                }
+            }
+            if (target.isPassword) {
+                throw SecurityException("安全护栏拦截：当前焦点位于密码输入框，禁止自动化注入文本")
+            }
 
             if (!target.isFocused) {
-                beforeAction()
+                checkTarget()
                 target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                beforeAction()
+                checkTarget()
                 target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             }
             val finalText = if (clearFirst) text else {
@@ -399,10 +467,10 @@ class SolbraidAccessibilityService : AccessibilityService() {
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
             }
-            beforeAction()
+            checkTarget()
             val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             if (ok && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                beforeAction()
+                checkTarget()
                 target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
             }
             ok

@@ -3,6 +3,7 @@ package com.galiais.agent.engine
 import android.content.Context
 import android.os.Build
 import com.galiais.agent.RootShell
+import com.galiais.agent.buildRootVerifyAndKillCommand
 import com.galiais.agent.launchPlatformProcess
 import com.galiais.agent.quote
 import kotlinx.coroutines.Dispatchers
@@ -10,7 +11,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 internal data class LinuxExecResult(val code: Int, val stdout: String, val stderr: String)
@@ -57,7 +57,15 @@ internal object LinuxEnvOps {
     }
 
     /** 写入该环境专属的自定义绑定挂载清单，供 run-linux.sh / run-proot.sh 读取。 */
+    fun validateMounts(env: LinuxEnvConfig) {
+        require(env.backend != RUNTIME_MODE_PROOT || env.mounts.none { it.enabled && it.readOnly }) {
+            "PRoot 不支持内核级只读挂载，请切换为读写或 Root 模式"
+        }
+        require(env.mounts.none { it.enabled && (it.hostPath + it.guestPath).any { c -> c in "|\n\r" } }) { "挂载路径包含非法分隔符" }
+    }
+
     fun writeExtraMountsFile(context: Context, env: LinuxEnvConfig): File {
+        validateMounts(env)
         val file = File(context.filesDir, "lx-mounts-${env.id}.list")
         val lines = buildList {
             for (m in env.mounts) {
@@ -68,13 +76,16 @@ internal object LinuxEnvOps {
                     else -> m.hostPath.trim()
                 }
                 val guest = m.guestPath.trim()
-                if (host.startsWith("/") && guest.startsWith("/") && !host.contains('\n') && !guest.contains('\n')) {
-                    val mode = if (m.readOnly) "ro" else "rw"
-                    add("$host|$guest|$mode")
-                }
+                require(host.startsWith("/") && guest.startsWith("/")) { "绑定挂载需要绝对路径" }
+                val mode = if (m.readOnly) "ro" else "rw"
+                add("$host|$guest|$mode")
             }
         }
-        file.writeText(lines.joinToString("\n") + if (lines.isNotEmpty()) "\n" else "", Charsets.UTF_8)
+        val pending = File.createTempFile("mounts-", ".tmp", context.filesDir)
+        try {
+            pending.writeText(lines.joinToString("\n", postfix = if (lines.isEmpty()) "" else "\n"))
+            android.system.Os.rename(pending.absolutePath, file.absolutePath)
+        } finally { pending.delete() }
         return file
     }
 
@@ -87,7 +98,7 @@ internal object LinuxEnvOps {
         map["GALIAIS_ENV_ID"] = env.id
         map["GALIAIS_ENV_ROOT"] = root.absolutePath
         map["GALIAIS_EXTRA_MOUNTS_FILE"] = mountsFile.absolutePath
-        map["GALIAIS_RUN_USER"] = env.tuning.defaultUser
+        map["GALIAIS_RUN_USER"] = requireLinuxLogin(env.tuning.defaultUser)
         map["GALIAIS_ENV_USER"] = env.tuning.defaultUser
         map["GALIAIS_ENV_UID"] = env.tuning.uid.toString()
         if (env.isMusl) map["GALIAIS_IS_MUSL"] = "1"
@@ -200,40 +211,10 @@ internal object LinuxEnvOps {
         val script = File(context.filesDir, "vm-runtime/$scriptName")
         check(script.isFile) { "缺少启动脚本 $scriptName，请先初始化主运行环境" }
         val envMap = buildEnvVars(context, env)
+        val started = System.nanoTime()
         val managed = launchPlatformProcess(context, env.backend, script, commandArgs, envMap)
-        try {
-            val stdout = StringBuilder()
-            val stderr = StringBuilder()
-            val outReader = BufferedReader(InputStreamReader(managed.process.inputStream, Charsets.UTF_8))
-            managed.acknowledge(outReader)
-            val errThread = kotlin.concurrent.thread(start = true, isDaemon = true) {
-                runCatching {
-                    managed.process.errorStream.bufferedReader(Charsets.UTF_8).use { r ->
-                        val buf = CharArray(4096)
-                        while (true) {
-                            val n = r.read(buf)
-                            if (n < 0) break
-                            if (stderr.length < 256_000) stderr.append(buf, 0, n)
-                        }
-                    }
-                }
-            }
-            val buf = CharArray(4096)
-            while (true) {
-                val n = outReader.read(buf)
-                if (n < 0) break
-                if (stdout.length < 512_000) stdout.append(buf, 0, n)
-            }
-            val finished = managed.process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-            errThread.join(2000)
-            if (!finished) {
-                managed.close(1)
-                return@withContext LinuxExecResult(124, stdout.toString(), stderr.toString() + "\n命令执行超时")
-            }
-            LinuxExecResult(managed.process.exitValue(), stdout.toString(), stderr.toString())
-        } finally {
-            runCatching { managed.close(1) }
-        }
+        runDrained(managed.process, started, timeoutSeconds, managed::acknowledge,
+                abortGroup = { managed.close(0) }, cleanup = { managed.close(0) })
     }
 
     /**
@@ -316,20 +297,104 @@ internal object LinuxEnvOps {
 
     fun hostArch(): String = when (Build.SUPPORTED_ABIS.firstOrNull()?.lowercase()) {
         "x86_64" -> "amd64"
+        "x86" -> "386"
         "armeabi-v7a" -> "armhf"
-        else -> "arm64"
+        "arm64-v8a" -> "arm64"
+        else -> error("不支持的设备架构：${Build.SUPPORTED_ABIS.joinToString()}")
     }
 
     fun runRootOneShot(scriptBody: String, timeoutSeconds: Long = 60): LinuxExecResult {
-        val cmd = RootShell.cleanCommand(scriptBody)
-        val proc = RootShell.process(cmd).start()
-        val out = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
-        val err = proc.errorStream.bufferedReader(Charsets.UTF_8).readText()
-        val ok = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-        if (!ok) {
-            proc.destroyForcibly()
-            return LinuxExecResult(124, out, err + "\n操作超时")
+        val key = java.util.UUID.randomUUID().toString()
+        val group = java.util.concurrent.atomic.AtomicLong()
+        val body = RootShell.metadataCommand(key) + "; IFS= read -r ack && test \"\$ack\" = " +
+            quote(key) + " || exit 125; " + scriptBody
+        val started = System.nanoTime()
+        val proc = RootShell.process(RootShell.cleanCommand(body, key, ownGroup = true)).start()
+        return runDrained(proc, started, timeoutSeconds, acknowledge = { reader ->
+            val metadata = RootShell.readHandshake(reader, key)
+            RootShell.validate(metadata)
+            val pid = metadata.getLong("galiaisProcessGroup")
+            check(pid in 2..Int.MAX_VALUE.toLong())
+            group.set(pid)
+            proc.outputStream.bufferedWriter().use { it.write(key + "\n") }
+        }, abortGroup = {
+            val pid = group.get()
+            if (pid > 1) {
+                val kill = buildRootVerifyAndKillCommand(pid, key, Build.VERSION.SDK_INT >= 30)
+                val stopper = RootShell.process(RootShell.cleanCommand(kill)).start()
+                if (!stopper.waitFor(6, TimeUnit.SECONDS)) stopper.destroyForcibly()
+            }
+        })
+    }
+
+    fun runLocalOneShot(context: Context, body: String, timeoutSeconds: Long): LinuxExecResult {
+        val script = File.createTempFile("linux-env-", ".sh", context.cacheDir)
+        try {
+            script.writeText(body)
+            val started = System.nanoTime()
+            val managed = launchPlatformProcess(context, RUNTIME_MODE_PROOT, script)
+            return runDrained(managed.process, started, timeoutSeconds, managed::acknowledge,
+                abortGroup = { managed.close(0) }, cleanup = { managed.close(0) })
+        } finally {
+            script.delete()
         }
-        return LinuxExecResult(proc.exitValue(), out, err)
+    }
+}
+
+internal fun runDrained(
+    process: Process,
+    started: Long,
+    timeoutSeconds: Long,
+    acknowledge: (BufferedReader) -> Unit = {},
+    abortGroup: () -> Unit = {},
+    cleanup: () -> Unit = {},
+): LinuxExecResult {
+    val deadline = started + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+    fun remaining() = (deadline - System.nanoTime()).coerceAtLeast(0)
+    fun drain(reader: BufferedReader, limit: Int, handshake: (BufferedReader) -> Unit): java.util.concurrent.FutureTask<String> {
+        val task = java.util.concurrent.FutureTask<String> {
+            reader.use {
+                handshake(it)
+                val output = StringBuilder()
+                val buffer = CharArray(8192)
+                while (true) {
+                    val count = it.read(buffer)
+                    if (count < 0) break
+                    output.append(buffer, 0, minOf(count, limit - output.length))
+                }
+                output.toString()
+            }
+        }
+        kotlin.concurrent.thread(isDaemon = true, name = "linux-env-pipe") { task.run() }
+        return task
+    }
+    val err = drain(process.errorStream.bufferedReader(), 256_000) {}
+    val out = drain(process.inputStream.bufferedReader(), 512_000, acknowledge)
+    var finished = false
+    try {
+        val stdout = out.get(remaining(), TimeUnit.NANOSECONDS)
+        val stderr = err.get(remaining(), TimeUnit.NANOSECONDS)
+        if (!process.waitFor(remaining(), TimeUnit.NANOSECONDS)) throw java.util.concurrent.TimeoutException()
+        finished = true
+        return LinuxExecResult(process.exitValue(), stdout, stderr)
+    } catch (_: java.util.concurrent.TimeoutException) {
+        return LinuxExecResult(124, "", "操作超时")
+    } finally {
+        fun closePipes() {
+            try { cleanup() } finally {
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
+                runCatching { process.outputStream.close() }
+            }
+        }
+        if (finished) closePipes() else {
+            // An inherited pipe can keep a JVM reader locked after the launcher dies.
+            kotlin.concurrent.thread(isDaemon = true, name = "linux-env-abort") {
+                // Stop the verified group while its leader can still identify descendants.
+                runCatching { abortGroup() }
+                runCatching { process.destroyForcibly() }
+                runCatching { closePipes() }
+            }
+        }
     }
 }

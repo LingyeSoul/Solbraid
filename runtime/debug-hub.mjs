@@ -77,6 +77,18 @@ function decodeIpv4Hex(hex) {
   return `${b0}.${b1}.${b2}.${b3}`;
 }
 
+export function decodeIpv6Hex(hex) {
+  if (!/^[0-9a-f]{32}$/i.test(hex)) return null;
+  const bytes = Buffer.from(hex, "hex").swap32();
+  const networkHex = bytes.toString("hex");
+  if (networkHex.startsWith("00000000000000000000ffff")) {
+    return "::ffff:" + bytes.subarray(12).join(".");
+  }
+  // URL serializes IPv6 using the longest run of zero groups.
+  const groups = networkHex.match(/.{4}/g);
+  return new URL(`http://[${groups.join(":")}]/`).hostname.slice(1, -1);
+}
+
 export function createDebugHub({home}) {
   async function getMetrics() {
     const {memTotalMb, memUsedMb} = await readMemInfoMb();
@@ -163,7 +175,8 @@ export function createDebugHub({home}) {
         const [addrHex, portHex] = cols[1].split(":");
         const port = parseInt(portHex, 16);
         if (!Number.isFinite(port) || port <= 0) continue;
-        const addr = isV6 ? "::" : decodeIpv4Hex(addrHex);
+        const addr = isV6 ? decodeIpv6Hex(addrHex) : decodeIpv4Hex(addrHex);
+        if (!addr) continue;
         const owner = inodeMap.get(cols[9]) || null;
         const key = `${proto}:${addr}:${port}:${owner?.pid || 0}`;
         if (seen.has(key)) continue;
@@ -183,7 +196,7 @@ export function createDebugHub({home}) {
   }
 
   async function readLogs({source = "agent-hub", lines = 200} = {}) {
-    const n = Math.min(Math.max(Number(lines) || 200, 20), 500);
+    const n = Math.trunc(Math.min(Math.max(Number(lines) || 200, 20), 500));
     const logDirs = [path.join(home, ".galiais", "logs"), "/tmp"];
     const nameMap = {
       "agent-hub": ["agent-hub.log", "solbraid-hub.log"],
@@ -196,9 +209,30 @@ export function createDebugHub({home}) {
       for (const file of candidates) {
         const full = path.join(dir, file);
         try {
-          const content = await fs.readFile(full, "utf8");
-          const sliced = content.split("\n").slice(-n).join("\n");
-          return {ok: true, path: full, text: redactDebugText(sliced, 16_000)};
+          const handle = await fs.open(full, "r");
+          try {
+            let end = (await handle.stat()).size;
+            const floor = Math.max(0, end - 512 * 1024);
+            const chunks = [];
+            let breaks = 0;
+            while (end > floor && breaks < n) {
+              const start = Math.max(floor, end - 16 * 1024);
+              const chunk = Buffer.alloc(end - start);
+              const {bytesRead} = await handle.read(chunk, 0, chunk.length, start);
+              const data = chunk.subarray(0, bytesRead);
+              if (chunks.length === 0 && data.at(-1) === 10) breaks--;
+              for (const byte of data) if (byte === 10) breaks++;
+              chunks.push(data);
+              end = start;
+            }
+            const content = Buffer.concat(chunks.reverse()).toString("utf8");
+            const terminated = content.endsWith("\n");
+            const lines = (terminated ? content.slice(0, -1) : content).split("\n");
+            const tail = lines.slice(-n).join("\n") + (terminated ? "\n" : "");
+            return {ok: true, path: full, text: redactDebugText(tail, 16_000)};
+          } finally {
+            await handle.close();
+          }
         } catch {}
       }
     }
@@ -221,7 +255,17 @@ export function createDebugHub({home}) {
     };
   }
 
-  async function networkProbe({mode = "http", target = "", method = "GET"} = {}) {
+  async function networkProbe(params) {
+    const started = Date.now();
+    const executedOn = `机内 Linux · ${os.hostname()}`;
+    try {
+      return {...await runNetworkProbe(params), executedOn};
+    } catch (error) {
+      return {ok: false, executedOn, totalMs: Date.now() - started, summary: error.message};
+    }
+  }
+
+  async function runNetworkProbe({mode = "http", target = "", method = "GET"} = {}) {
     const t0 = Date.now();
     const raw = String(target || "").trim();
     if (!raw) throw new Error("缺少目标地址");

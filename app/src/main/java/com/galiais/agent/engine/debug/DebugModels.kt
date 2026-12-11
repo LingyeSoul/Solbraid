@@ -25,8 +25,8 @@ enum class DebugOsKind(val label: String) {
         fun fromRaw(raw: String?): DebugOsKind {
             val s = raw.orEmpty().trim().lowercase()
             return when {
-                s.contains("win") || s.contains("mingw") || s.contains("cygwin") -> WINDOWS
                 s.contains("darwin") || s.contains("mac") || s.contains("osx") -> MACOS
+                s.contains("win") || s.contains("mingw") || s.contains("cygwin") -> WINDOWS
                 s.contains("android") -> ANDROID
                 s.contains("freebsd") || s.contains("openbsd") || s.contains("netbsd") || s.contains("bsd") -> BSD
                 s.contains("linux") || s.contains("ubuntu") || s.contains("debian") -> LINUX
@@ -250,6 +250,48 @@ object DebugRedactor {
         "(?i)(\"?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|relaySecret|cookie|set-cookie|token)\"?\\s*[:=]\\s*\"?)([^\"\\s,;\\]\\}]{6,})(\"?)",
     )
     private val BASE64_BLOB_RE = Regex("(?i)(\"(?:imageBase64|_mcpImageBase64|data|base64)\"\\s*:\\s*\")([A-Za-z0-9+/=]{120,})(\")")
+
+    private val rpcFields = setOf("ok", "status", "code", "action", "params", "result", "error",
+        "text", "clipboard", "password", "token", "data", "dataBase64", "imageBase64", "_mcpImageBase64")
+
+    internal fun computerInputKind(method: String, params: Any?): String? {
+        if (method != "computerUse/execute") return null
+        return when ((params as? org.json.JSONObject)?.opt("action") as? String) {
+            "keyboard" -> "keyboard"
+            "clipboard" -> "clipboard"
+            "screenshot" -> "screenshot"
+            else -> null
+        }
+    }
+
+    internal fun rpcSummary(method: String, payload: Any?, inputKind: String? = null): String {
+        if (payload == null) return ""
+        var remaining = if (method == "computerUse/execute") 32 else 24
+        fun describe(value: Any?, depth: Int, key: String): String {
+            remaining--
+            return when (value) {
+                is String -> "string(chars=${value.length})"
+                is Boolean -> if (key == "ok") value.toString() else "boolean"
+                is Number -> if (key == "code" && value is Int) value.toString() else "number"
+                is org.json.JSONArray -> "array(items=${value.length()})"
+                is org.json.JSONObject -> {
+                    if (depth >= 4) return "object(fields=${value.length()})"
+                    val fields = mutableListOf<String>()
+                    val keys = value.keys()
+                    while (remaining > 0 && keys.hasNext()) {
+                        val name = keys.next()
+                        val label = if (name.length <= 16 && name in rpcFields) name else "field"
+                        fields += label + "=" + describe(value.opt(name), depth + 1, label)
+                    }
+                    if (keys.hasNext()) fields += "…"
+                    fields.joinToString(prefix = "{", postfix = "}")
+                }
+                else -> "value"
+            }
+        }
+        val shape = describe(payload, 0, "")
+        return (if (inputKind == null) shape else "$inputKind $shape").take(1200)
+    }
 
     fun redact(raw: String, maxLength: Int = 8192): String {
         if (raw.isEmpty()) return raw

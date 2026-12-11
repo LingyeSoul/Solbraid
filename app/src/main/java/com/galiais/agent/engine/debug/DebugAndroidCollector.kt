@@ -438,7 +438,7 @@ internal class DebugAndroidCollector(private val app: GaliaisApplication) {
     }
 
     suspend fun dumpUiTree(): Pair<String, List<DebugUiNodeItem>> {
-        val (pkg, nodes) = app.mobileUse.dumpUiTreeForDebug(140)
+        val (pkg, nodes) = app.mobileUse.dumpUiTreeForDebug(140, com.galiais.agent.engine.mobile.MobileUseEngine.DisplayTarget.MAIN_DISPLAY)
         return pkg to nodes.map { n ->
             DebugUiNodeItem(
                 index = n.index,

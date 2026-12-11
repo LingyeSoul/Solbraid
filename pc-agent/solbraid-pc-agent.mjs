@@ -8,8 +8,9 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import https from "node:https";
-import {createHash, createHmac, randomBytes, timingSafeEqual} from "node:crypto";
-import {collectSystemInfo, handleDebugAction, handleFilesAction, runShellCommand} from "./backends/common.mjs";
+import {fileURLToPath} from "node:url";
+import {createPrivateKey, X509Certificate, createHash, createHmac, randomBytes, timingSafeEqual} from "node:crypto";
+import {collectSystemInfo, normalizeFileAction, fileActionPolicy, handleDebugAction, handleFilesAction, runShellCommand} from "./backends/common.mjs";
 import {handleBrowserCdp, closeAllCdpConnections} from "./backends/browser-cdp.mjs";
 import {createUsbPhoneWatcher} from "./usb-watcher.mjs";
 import * as winBackend from "./backends/windows.mjs";
@@ -56,6 +57,8 @@ function parseCliArgs(argv) {
     else if (a === "--port") opts.port = Number(argv[++i]);
     else if (a === "--token") opts.token = argv[++i];
     else if (a === "--permission") opts.permissionLevel = argv[++i];
+    else if (a === "--print-pairing") opts.printPairing = true;
+    else if (a === "--rotate-secrets") opts.rotateSecrets = true;
     else if (a === "--tls") opts.tls = true;
     else if (a === "--cert") opts.certFile = argv[++i];
     else if (a === "--key") opts.keyFile = argv[++i];
@@ -108,11 +111,7 @@ function requiredTierFor(method, params = {}) {
     if (!act || ["os_info", "logs", "ports", "services", "containers"].includes(act)) return {tier: "observe", highRisk: false};
     return {tier: "admin", highRisk: true};
   }
-  if (method === "pc/files") {
-    if (!act || ["list", "stat", "read", "read_base64", "read_chunk", "search"].includes(act)) return {tier: "observe", highRisk: false};
-    if (act === "delete") return {tier: "admin", highRisk: true};
-    return {tier: "operate", highRisk: false};
-  }
+  if (method === "pc/files") return fileActionPolicy(params.action);
   if (method === "pc/shell") {
     if (params?.elevated === true || HIGH_RISK_SHELL_RE.test(String(params?.command || ""))) {
       return {tier: "admin", highRisk: true};
@@ -133,7 +132,12 @@ export function createPcAgentApp(options = {}) {
 
   fs.mkdirSync(cfgDir, {recursive: true, mode: 0o700});
   let saved = {};
-  try { saved = JSON.parse(fs.readFileSync(cfgFile, "utf8")); } catch {}
+  try {
+    saved = JSON.parse(fs.readFileSync(cfgFile, "utf8").replace(/^\uFEFF/, ""));
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("invalid configuration");
+  } catch (err) {
+    if (err.code !== "ENOENT") throw new Error("无法读取 PC Agent 配置，请检查文件内容和权限");
+  }
 
   const config = {
     host: options.host || saved.host || "127.0.0.1",
@@ -150,11 +154,11 @@ export function createPcAgentApp(options = {}) {
     certFile: options.certFile || saved.certFile || "",
     keyFile: options.keyFile || saved.keyFile || "",
   };
-  if (config.relayUrl && !config.relaySecret.trim()) throw new Error("公网中继需要 --relay-secret，请填写中继服务器使用的密钥");
-  if (!options.ephemeralConfig) {
-    fs.writeFileSync(cfgFile, JSON.stringify(config, null, 2) + "\n", {mode: 0o600});
+  if (options.rotateSecrets) {
+    config.token = randomBytes(32).toString("hex");
+    config.relaySecret = randomBytes(32).toString("hex");
   }
-
+  if (config.relayUrl && !config.relaySecret.trim()) throw new Error("公网中继需要 --relay-secret，请填写中继服务器使用的密钥");
   const backend = options.backend || selectPlatformBackend();
   const seenNonces = new Map(); // nonce -> ts
   const pruneNonces = now => {
@@ -162,6 +166,32 @@ export function createPcAgentApp(options = {}) {
       if (now - ts > 180_000) seenNonces.delete(k);
     }
   };
+
+  const instanceId = randomBytes(16).toString("hex");
+  const operations = new Map();
+  function executeOperation(req, method, params) {
+    if (!req.opId) return dispatchRpc(method, params);
+    if (typeof req.opId !== "string" || req.opId.length > 128 || (req.instanceId && req.instanceId !== instanceId)) {
+      throw new Error("执行结果未知（电脑代理实例已变化或操作标识无效）");
+    }
+    const now = Date.now();
+    for (const [key, entry] of operations) if (entry.expires <= now) operations.delete(key);
+    const fingerprint = createHash("sha256").update(JSON.stringify([method, params])).digest("hex");
+    const cached = operations.get(req.opId);
+    if (method === "agent/operationResult") {
+      if (!cached || req.instanceId !== instanceId) throw new Error("执行结果未知（操作记录不可用）");
+      return cached.result.catch(cause => { throw Object.assign(new Error(cause.message, {cause}), {status: cause.status, cachedOperationError: true}); });
+    }
+    if (cached) {
+      if (cached.fingerprint !== fingerprint) throw new Error("操作标识冲突");
+      return cached.result;
+    }
+    if (operations.size >= 2048) throw new Error("电脑操作缓存已满，请稍后再试");
+    const entry = {fingerprint, expires: Infinity};
+    entry.result = dispatchRpc(method, params).finally(() => { entry.expires = Date.now() + 300_000; });
+    operations.set(req.opId, entry);
+    return entry.result;
+  }
 
   function verifyAuth(headers, rawBody) {
     const tsRaw = String(headers["x-solbraid-timestamp"] || "").trim();
@@ -218,6 +248,7 @@ export function createPcAgentApp(options = {}) {
       if (!["screenshot", "ui_tree", "window", "mouse", "keyboard"].includes(action)) throw new Error("未知独立桌面操作");
       method = "pc/" + action;
     }
+    if (method === "pc/files") params = {...params, action: normalizeFileAction(params?.action)};
     const reqPolicy = requiredTierFor(method, params);
     if (tierRank(config.permissionLevel) < tierRank(reqPolicy.tier)) {
       throw Object.assign(
@@ -239,6 +270,7 @@ export function createPcAgentApp(options = {}) {
     switch (method) {
       case "agent/ping":
         return {
+          opIdInstance: instanceId,
           ok: true,
           version: "1.1.0",
           engine: "node",
@@ -270,7 +302,7 @@ export function createPcAgentApp(options = {}) {
       case "pc/system":
         return await backend.systemAction(params);
       case "pc/files":
-        return await handleFilesAction(params);
+        return await handleFilesAction(params, params.action);
       case "pc/clipboard":
         return await backend.clipboardAction(params);
       case "pc/browser":
@@ -300,13 +332,13 @@ export function createPcAgentApp(options = {}) {
     };
     const started = Date.now();
     try {
-      const data = await dispatchRpc(method, params);
+      const data = await executeOperation(req, method, params);
       await logAudit({method, ok: true, ms: Date.now() - started});
       return reply(200, {ok: true, id: req.id, data});
     } catch (err) {
       const status = Number(err?.status) || 500;
       await logAudit({method, ok: false, status, ms: Date.now() - started, error: err?.message || String(err)});
-      return reply(status, {ok: false, id: req.id, error: err?.message || String(err)});
+      return reply(status, {ok: false, id: req.id, cachedOperationError: err?.cachedOperationError === true, error: err?.message || String(err)});
     }
   }
 
@@ -323,7 +355,7 @@ export function createPcAgentApp(options = {}) {
         arch: process.arch,
         hostname: os.hostname(),
         permissionLevel: config.permissionLevel,
-        tls: Boolean(config.tls),
+        tls: tlsEnabled,
         tlsFingerprint,
         usbAutoDetect: Boolean(usbWatcher),
         usbDevices: usbWatcher ? usbWatcher.snapshot() : [],
@@ -350,7 +382,7 @@ export function createPcAgentApp(options = {}) {
         port: config.port,
         lanAddress: sys.networks[0]?.address || "",
         mac: sys.networks[0]?.mac || "",
-        tls: Boolean(config.tls),
+        tls: tlsEnabled,
         tlsFingerprint,
         pairId: config.pairId,
         permissionLevel: config.permissionLevel,
@@ -383,16 +415,28 @@ export function createPcAgentApp(options = {}) {
 
   let server;
   let tlsFingerprint = "";
-  if (config.tls && config.certFile && config.keyFile) {
+  if (config.tls) {
+    if (!config.certFile || !config.keyFile) throw new Error("TLS 需要同时配置证书与私钥文件");
     const cert = fs.readFileSync(config.certFile);
     const key = fs.readFileSync(config.keyFile);
+    const leaf = new X509Certificate(cert);
+    if (!leaf.checkPrivateKey(createPrivateKey(key))) throw new Error("TLS 证书与私钥不匹配");
+    if (Date.now() < Date.parse(leaf.validFrom) || Date.now() > Date.parse(leaf.validTo)) throw new Error("TLS 证书不在有效期内");
     server = https.createServer({cert, key}, handler);
-    const pemBody = cert.toString("utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
-    tlsFingerprint = createHash("sha256").update(Buffer.from(pemBody, "base64")).digest("hex").toUpperCase();
+    tlsFingerprint = leaf.fingerprint256.replaceAll(":", "");
   } else {
     server = http.createServer(handler);
   }
 
+  if (!options.ephemeralConfig) {
+    const tmp = cfgFile + "." + randomBytes(12).toString("hex") + ".tmp";
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", {mode: 0o600, flag: "wx"});
+      fs.renameSync(tmp, cfgFile);
+    } finally { fs.rmSync(tmp, {force: true}); }
+  }
+
+  const tlsEnabled = server instanceof https.Server;
   let relayStopped = false;
   function relayAuthHeaders(endpoint) {
     if (!config.relaySecret) return {};
@@ -476,36 +520,46 @@ export function createPcAgentApp(options = {}) {
           });
           usbWatcher.start();
         }
-        resolve({host: config.host, port: actualPort, tlsFingerprint, config});
+        resolve({host: config.host, port: actualPort, tlsFingerprint, tlsEnabled, config});
       });
     }),
-    stop: () => {
+    stop: async () => {
       relayStopped = true;
-      if (usbWatcher) { try { usbWatcher.stop(); } catch {} usbWatcher = null; }
+      let cleanupError;
+      try { await usbWatcher?.stop(); } catch (error) { cleanupError = error; }
+      usbWatcher = null;
       closeAllCdpConnections();
       if (typeof backend.close === "function") { try { backend.close(); } catch {} }
-      return new Promise(resolve => server.close(() => resolve()));
+      await new Promise(resolve => server.close(resolve));
+      if (cleanupError) throw cleanupError;
     },
   };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const cli = parseCliArgs(process.argv.slice(2));
+  if (cli.rotateSecrets && cli.ephemeralConfig) throw new Error("密钥轮换需要持久配置");
+  if (cli.printPairing && !(process.stdin.isTTY && process.stdout.isTTY)) throw new Error("配对信息仅可在交互终端显示");
   const app = createPcAgentApp(cli);
-  app.start().then(({host, port, tlsFingerprint, config}) => {
+  if (cli.rotateSecrets) {
+    console.log("密钥已轮换，请重启现有服务并同步中继密钥。");
+    process.exit(0);
+  }
+  app.start().then(({host, port, tlsFingerprint, tlsEnabled, config}) => {
     const sys = collectSystemInfo();
     const lanIp = sys.networks[0]?.address || "127.0.0.1";
     console.log("========================================");
     console.log("Solbraid PC Agent 已启动");
     console.log(`平台: ${process.platform} (${process.arch}) | 主机: ${os.hostname()}`);
-    console.log(`监听: ${config.tls ? "https" : "http"}://${host}:${port} | 权限档位: ${config.permissionLevel}`);
+    console.log(`监听: ${tlsEnabled ? "https" : "http"}://${host}:${port} | 权限档位: ${config.permissionLevel}`);
     if (tlsFingerprint) console.log(`TLS SHA-256 指纹: ${tlsFingerprint}`);
-    if (config.relayUrl) console.log(`公网中继: ${config.relayUrl} (pairId=${config.pairId})`);
-    console.log(`配对令牌: ${config.token}`);
     if (sys.networks[0]?.mac) console.log(`局域网 IP / MAC (WoL): ${lanIp} / ${sys.networks[0].mac}`);
+    console.log("配置文件:", path.join(cli.configDir || CONFIG_DIR, "config.json"));
     console.log(`急停方式: 创建 ${app.stopFile} 或按 Ctrl+C`);
     console.log("----------------------------------------");
+    console.log("如需配对参数，请在交互终端使用 --print-pairing 启动。");
+    if (!cli.printPairing) return;
     const pairPayload = {
       action: "add",
       id: os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
@@ -527,7 +581,7 @@ if (isMain) {
       pairPayload.transport = "lan";
       pairPayload.address = lanIp;
     }
-    if (config.tls && !config.relayUrl) {
+    if (tlsEnabled && !config.relayUrl) {
       pairPayload.tls = true;
       if (tlsFingerprint) pairPayload.tlsFingerprint = tlsFingerprint;
     }

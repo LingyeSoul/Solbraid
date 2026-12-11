@@ -1,5 +1,7 @@
 package com.galiais.agent.engine
 
+import kotlinx.coroutines.flow.receiveAsFlow
+
 import androidx.compose.runtime.Immutable
 
 import android.app.Application
@@ -50,6 +52,7 @@ data class EngineKind(val id: String, val label: String) {
     val isCodexFamily: Boolean get() = baseEngineId == "codex"
     val isClaudeFamily: Boolean get() = baseEngineId == "claude"
     val isAntigravityFamily: Boolean get() = baseEngineId == "antigravity"
+    val isPiFamily: Boolean get() = baseEngineId == "pi"
 
     override fun equals(other: Any?): Boolean = other is EngineKind && other.id == id
     override fun hashCode(): Int = id.hashCode()
@@ -57,6 +60,7 @@ data class EngineKind(val id: String, val label: String) {
     companion object {
         val CODEX = EngineKind("codex", "Codex")
         val CLAUDE = EngineKind("claude", "Claude Code")
+        val PI = EngineKind("pi", "Pi")
         val HUB = EngineKind("agent-hub", "Agent Hub")
         val entries: List<EngineKind> get() = AgentCatalog.allEngineKinds()
         fun of(id: String): EngineKind = AgentCatalog.engineKindOf(id)
@@ -92,6 +96,12 @@ data class EngineEvent(val engine: EngineKind, val data: JSONObject) {
     val params: JSONObject get() = data.optJSONObject("params") ?: JSONObject()
     val isRequest: Boolean get() = data.has("id") && data.has("method")
 }
+
+internal fun historyMethod(engine: EngineKind) = if (engine.isClaudeFamily) "session/history" else "sessions/load"
+
+internal fun awaitingSubmitReceipt(method: String, cause: Throwable): Boolean =
+    method in setOf("turn/start", "turn/steer") && cause !is CliRpcException &&
+        cause !is IllegalArgumentException && cause.message?.startsWith("请求未发送") != true
 
 class EngineException(val code: Int, message: String) : Exception(message)
 
@@ -170,7 +180,7 @@ class RuntimeClient(val app: Application) {
     private val hubEventFlow = MutableSharedFlow<JSONObject>(extraBufferCapacity = 4096, onBufferOverflow = BufferOverflow.SUSPEND)
     val hubEvents: SharedFlow<JSONObject> = hubEventFlow.asSharedFlow()
     private val hubEventQueue = Channel<JSONObject>(4096)
-    /** 高吞吐流式数据通道（pty/output、tcp/data），采用有界通道防止长时间背压引发 OOM，同时与审批/控制事件严格隔离。 */
+    /** 高吞吐流式数据通道（pty/output），采用有界通道防止长时间背压引发 OOM，同时与审批/控制事件严格隔离。 */
     private val hubStreamChannel = Channel<JSONObject>(2048)
     private val pendingPtyFrames = AtomicInteger(0)
     private val hubStreamFlow = MutableSharedFlow<JSONObject>(extraBufferCapacity = 2048, onBufferOverflow = BufferOverflow.SUSPEND)
@@ -188,7 +198,10 @@ class RuntimeClient(val app: Application) {
     val keepAlive: StateFlow<KeepAliveDiagnostics> = keepAliveFlow.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val tcpStreamOverflow = BoundedOverflowBridge("TCP流通道", hubStreamChannel, maxOverflow = 512, scope = scope)
+    // Service notifications arrive on the main thread. Abort an overloaded connection without blocking it.
+    private val tcpFrames = Channel<JSONObject>(256)
+    @Volatile internal var onTcpOverflow: ((String) -> Unit)? = null
+    internal val tcpEvents = tcpFrames.receiveAsFlow()
     private val hubEventOverflow = BoundedOverflowBridge("Agent Hub事件通道", hubEventQueue, maxOverflow = 2048, scope = scope)
     private val engineEventOverflow = BoundedOverflowBridge("引擎事件通道", engineEventQueue, maxOverflow = 2048, scope = scope)
     @Volatile private var lastAppForeground: Boolean = true
@@ -274,19 +287,21 @@ class RuntimeClient(val app: Application) {
                 val data = packet.data
                 if (engId == "agent-hub" && data.optString("method") !in setOf("galiais/daemonRestarting", "galiais/daemonRecovered")) {
                     val method = data.optString("method")
-                    if (method == "pty/output" || method == "tcp/data") {
-                        if (method == "pty/output") {
-                            if (pendingPtyFrames.get() >= 1024) {
-                                Log.w("GALIAIS", "终端输出突发过快，已丢弃一帧过载 PTY 数据以保护主通道")
-                                return
-                            }
-                            pendingPtyFrames.incrementAndGet()
-                            if (!hubStreamChannel.trySend(data).isSuccess) {
-                                pendingPtyFrames.decrementAndGet()
-                                Log.w("GALIAIS", "流通道已满，已丢弃过载 PTY 帧防止 OOM")
-                            }
-                        } else {
-                            tcpStreamOverflow.offer(data)
+                    if (method == "tcp/data" || method == "tcp/closed") {
+                        if (tcpFrames.trySend(data).isFailure) {
+                            data.optJSONObject("params")?.optString("connId")?.let { onTcpOverflow?.invoke(it) }
+                        }
+                        return
+                    }
+                    if (method == "pty/output") {
+                        if (pendingPtyFrames.get() >= 1024) {
+                            Log.w("GALIAIS", "终端输出突发过快，已丢弃一帧过载 PTY 数据以保护主通道")
+                            return
+                        }
+                        pendingPtyFrames.incrementAndGet()
+                        if (!hubStreamChannel.trySend(data).isSuccess) {
+                            pendingPtyFrames.decrementAndGet()
+                            Log.w("GALIAIS", "流通道已满，已丢弃过载 PTY 帧防止 OOM")
                         }
                         return
                     }
@@ -558,7 +573,14 @@ class RuntimeClient(val app: Application) {
         val trace = com.galiais.agent.engine.debug.DebugWiretap.enabled
         val started = if (trace) System.nanoTime() else 0L
         return try {
-            val res = connected().request(method, params, engine.id).await()
+            val future = connected().request(method, params, engine.id)
+            val res = try {
+                future.await()
+            } catch (failure: Exception) {
+                val cause = (failure as? java.util.concurrent.CompletionException)?.cause ?: failure
+                if (!awaitingSubmitReceipt(method, cause)) throw failure
+                throw SubmitResultUnknown("提交结果未知，请核对会话历史", cause)
+            }
             if (trace) {
                 com.galiais.agent.engine.debug.DebugWiretap.record(
                     channel = engine.id,
@@ -631,8 +653,9 @@ class RuntimeClient(val app: Application) {
     internal suspend fun historyRequest(key: ConversationKey, cwd: String?, cursor: String?): JSONObject {
         suspend fun fetch(params: JSONObject): JSONObject {
             params.put("sessionId", key.id)
-            return if (key.engine == EngineKind.CLAUDE) requestObject(key.engine, "session/history", params)
-            else hubRequest("sessions/load", params.put("agentId", key.engine.id))
+            val method = historyMethod(key.engine)
+            return if (key.engine.isClaudeFamily) requestObject(key.engine, method, params)
+            else hubRequest(method, params.put("agentId", key.engine.id))
         }
         val first = fetch(jsonOf("cwd" to cwd, "cursor" to cursor,
             "turnLimit" to if (cursor == null) INITIAL_HISTORY_TURNS else HISTORY_PAGE_TURNS))

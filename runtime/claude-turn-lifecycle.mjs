@@ -27,10 +27,13 @@ export async function interruptClaudeTurn(session, {closeSession, onClosed, ackn
     }
   } catch { /* Closing the query below also handles a failed control channel. */ }
   if (acknowledged && stillRunning()) await bounded(finished, graceMs);
+  if (session.remoteTransport && (stillRunning() || session.closed)) {
+    throw new Error("远端 Claude 回合中断未确认，请核对远端状态后重试");
+  }
   if (stillRunning()) {
     closeSession(session);
     onClosed(session);
-    return {interrupted: true, closed: true, stillQueued};
+    return {interrupted: true, closed: true, ...(stillQueued.length ? {stillQueued} : {})};
   }
-  return {interrupted: true, stillQueued};
+  return {interrupted: true, ...(stillQueued.length ? {stillQueued} : {})};
 }

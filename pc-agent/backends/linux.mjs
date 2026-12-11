@@ -269,6 +269,10 @@ export async function processAction(params = {}) {
   }
   if (act === "launch") {
     const child = spawn(String(params.target || ""), Array.isArray(params.args) ? params.args : [], {detached: true, stdio: "ignore"});
+    await new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.once("spawn", resolve);
+    });
     child.unref();
     return {ok: true, launched: params.target, pid: child.pid};
   }

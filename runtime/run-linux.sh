@@ -2,7 +2,7 @@
 # Root 原生直跑执行器：支持默认主环境与任意多发行版 chroot，零 QEMU 开销。
 set -eu
 script_dir=$(cd "$(dirname "$0")" && pwd)
-base=$(dirname "$script_dir")
+base="${SOLBRAID_APP_FILES:-$(dirname "$script_dir")}"
 case "$base" in
     /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) ;;
     *) base=/data/user/0/com.galiais.agent/files ;;
@@ -11,6 +11,97 @@ env_id="${GALIAIS_ENV_ID:-default}"
 root="${GALIAIS_ENV_ROOT:-$base/linux}"
 test "$(id -u)" = 0
 test "$#" -gt 0
+uid=$(stat -c %u "$base")
+app_id=$((uid % 100000))
+test "$app_id" -ge 10000 || { echo "无效的 Android 应用 UID" >&2; exit 126; }
+
+# Load only APK-supplied code before chroot, bind-remount, and the credential transition.
+ensure_trusted_perl() {
+    case "$(uname -m)" in
+        aarch64) abi=arm64; triplet=aarch64-linux-gnu; loader=ld-linux-aarch64.so.1 ;;
+        x86_64) abi=x86_64; triplet=x86_64-linux-gnu; loader=ld-linux-x86-64.so.2 ;;
+        *) echo "不支持该架构的宿主降权程序" >&2; exit 126 ;;
+    esac
+    apk=$(/system/bin/cmd package path com.galiais.agent | sed -n '1s/^package://p')
+    test -n "$apk" && test -f "$apk" || { echo "无法定位已安装的可信 APK" >&2; exit 126; }
+    payload="$(dirname "$apk")/lib/$abi/libpayload_rootfs.so"
+    test -f "$payload" || { echo "安装包缺少可信宿主降权组件" >&2; exit 126; }
+    cache=/data/local/solbraid-credentials
+    test ! -L /data/local && test "$(stat -c %u /data/local)" = 0 || { echo "不可信的宿主缓存目录" >&2; exit 126; }
+    _dl_gid=$(stat -c %g /data/local 2>/dev/null || echo 0)
+    mode=$(stat -c %a /data/local)
+    case "$mode" in
+        ''|*[!0-7]*|*[2367]) echo "宿主缓存目录权限异常 ($mode)" >&2; exit 126 ;;
+    esac
+    if [ "$_dl_gid" != 0 ]; then
+        case "$mode" in
+            *[2367]?) echo "宿主缓存目录权限异常 ($mode)" >&2; exit 126 ;;
+        esac
+    fi
+    if ! test -d "$cache"; then
+        mkdir -m 700 "$cache" && chown 0:0 "$cache" && chmod 700 "$cache" || test -d "$cache"
+    elif [ ! -L "$cache" ] && [ "$(stat -c %u "$cache" 2>/dev/null || echo 1)" = 0 ]; then
+        chown 0:0 "$cache" 2>/dev/null || true
+        chmod 700 "$cache" 2>/dev/null || true
+    fi
+    _cache_stat=$(stat -c %u:%g:%a "$cache" 2>/dev/null || echo missing)
+    case "$_cache_stat" in
+        0:0:700|0:0:0700) ;;
+        *) echo "降权组件缓存权限异常 ($_cache_stat)" >&2; exit 126 ;;
+    esac
+    bundle="$cache/$(stat -c '%d-%i-%s-%Y' "$payload")"
+    if ! test -f "$bundle/ready"; then
+        (
+            set -eu
+            umask 077
+            flock -x 9 9<&9
+            if test -f "$bundle/ready"; then exit 0; fi
+            tmp=$(mktemp -d "$cache/.install.XXXXXXXX")
+            trap 'rm -rf -- "$tmp"' EXIT
+            lib=./usr/lib/$triplet
+            tar -xzf "$payload" -C "$tmp" ./usr/bin/perl "$lib/$loader" "$lib/libc.so.6" "$lib/libm.so.6" "$lib/libcrypt.so.1.1.0"
+            stage="$tmp/bundle"
+            mkdir -m 700 "$stage"
+            for name in "$loader" libc.so.6 libm.so.6; do mv -f "$tmp/$lib/$name" "$stage/$name"; done
+            mv -f "$tmp/$lib/libcrypt.so.1.1.0" "$stage/libcrypt.so.1"
+            mv -f "$tmp/usr/bin/perl" "$stage/perl"
+            touch "$stage/ready"
+            rm -rf -- "$bundle"
+            mv "$stage" "$bundle"
+        ) 9<"$cache"
+    fi
+}
+
+drop_and_exec() {
+    ensure_trusted_perl
+    exec /system/bin/env -i "$bundle/$loader" --library-path "$bundle" "$bundle/perl" -f -e '
+        my ($abi, $root, $uid) = splice(@ARGV, 0, 3);
+        die "invalid app uid" unless $uid =~ /^\d+$/ && $uid % 100000 >= 10000;
+        $uid = int($uid);
+        my ($prctl, $setgroups, $setresgid, $setresuid) =
+            $abi eq "arm64" ? (167,159,149,147) : (157,116,119,117);
+        syscall($prctl, 38, 1, 0, 0, 0) == 0 or die "no_new_privs: $!";
+        chroot($root) && chdir("/") or die "chroot: $!";
+        my $groups = pack("I2", 3003, $uid);
+        syscall($setgroups, 2, $groups) == 0 or die "setgroups: $!";
+        syscall($setresgid, $uid, $uid, $uid) == 0 or die "setresgid: $!";
+        syscall($setresuid, $uid, $uid, $uid) == 0 or die "setresuid: $!";
+        my $caps = pack("II", 0x20080522, 0);
+        my $empty = pack("I6", (0) x 6);
+        syscall(($abi eq "arm64" ? 91 : 126), $caps, $empty) == 0 or die "capset: $!";
+        my ($gid, @groups) = split(/ /, $));
+        die "credential mismatch" unless $> == $uid && $< == $uid && $gid == $uid &&
+            join(",", sort {$a <=> $b} @groups) eq "3003,$uid";
+        exec {$ARGV[0]} @ARGV or die "exec: $!";
+    ' -- "$abi" "$root" "$uid" "$@"
+}
+
+if test "$1" = --verify-install; then
+    root=$2
+    case "$root" in "$base"/linux-install-*) ;; *) exit 126 ;; esac
+    drop_and_exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/agent /bin/sh /tmp/galiais-verify.sh
+fi
+
 test -f "$root/.galiais-ready"
 test -f "$base/native-lib.path"
 IFS= read -r nlib < "$base/native-lib.path"
@@ -21,10 +112,21 @@ if test -f "$base/vm-runtime/runtime-generation"; then
     if test -n "$runtime_hash"; then runtime_generation="$nlib:$runtime_hash"; fi
 fi
 
-uid=$(stat -c %u "$base")
-# 允许主用户及工作资料/多用户（appId = uid % 100000 位于 10000..99999）
-app_id=$((uid % 100000))
-test "$app_id" -ge 10000 && test "$app_id" -lt 100000
+run_user="${SOLBRAID_TARGET_USER:-${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}}"
+case "$run_user" in
+    ''|[!a-z_]*|*[!a-z0-9_-]*) echo "非法 Linux 登录名" >&2; exit 126 ;;
+esac
+test "${#run_user}" -le 32 || { echo "Linux 登录名过长" >&2; exit 126; }
+if test "$run_user" = root && test "${GALIAIS_ENV_UID:-0}" != 0; then
+    echo "root 登录名与非零目标 UID 冲突" >&2; exit 126
+fi
+if test "$run_user" != root; then
+    # 1000 is the historical guest default. The host kernel identity is the app UID.
+    case "${GALIAIS_ENV_UID:-1000}" in
+        1000|"$uid") ;;
+        *) echo "普通 chroot 登录须映射到应用 UID $uid（默认配置值 1000）" >&2; exit 126 ;;
+    esac
+fi
 
 is_mounted() {
     local sub="$1"
@@ -37,9 +139,37 @@ is_mounted() {
             grep -qF " ${alt_root}${sub} " /proc/mounts
             return $?
             ;;
+        /data/user/0/*)
+            alt_root="/data/data/${root#/data/user/0/}"
+            grep -qF " ${alt_root}${sub} " /proc/mounts
+            return $?
+            ;;
     esac
     return 1
 }
+
+mount_options() (
+    # fdinfo identifies the visible mount even with stacked mounts and Android path aliases.
+    exec 8<"$1" || exit 1
+    id=
+    while read -r field value rest; do
+        if test "$field" = mnt_id:; then id=$value; break; fi
+    done < /proc/self/fdinfo/8
+    test -n "$id" || exit 1
+    point=$(readlink -f "$1") || exit 1
+    alt=$point
+    case "$point" in
+        /data/data/*) alt=/data/user/0/${point#/data/data/} ;;
+        /data/user/0/*) alt=/data/data/${point#/data/user/0/} ;;
+    esac
+    while read -r mid parent dev subtree encoded flags rest; do
+        test "$mid" = "$id" || continue
+        mounted=$(printf '%b' "$encoded")
+        if test "$mounted" = "$point" || test "$mounted" = "$alt"; then printf '%s' "$flags"; fi
+        exit 0
+    done < /proc/self/mountinfo
+    exit 1
+)
 
 bind_custom_mount() {
     local src="$1"
@@ -48,9 +178,9 @@ bind_custom_mount() {
     local extra_opts="${4:-}"
     case "$dst_rel" in
         /*) ;;
-        *) return 0 ;;
+        *) test "$ro_flag" != ro; return ;;
     esac
-    test -e "$src" || return 0
+    test -e "$src" || { test "$ro_flag" != ro; return; }
     local dst="${root}${dst_rel}"
     if test -d "$src"; then
         mkdir -p "$dst"
@@ -58,15 +188,74 @@ bind_custom_mount() {
         mkdir -p "$(dirname "$dst")"
         test -e "$dst" || : > "$dst"
     fi
-    if ! is_mounted "$dst_rel"; then
-        mount -o bind "$src" "$dst" 2>/dev/null || return 0
-        remount_opts="remount,bind"
-        test "$ro_flag" = "ro" && remount_opts="${remount_opts},ro"
-        test -n "$extra_opts" && remount_opts="${remount_opts},${extra_opts}"
-        if test "$remount_opts" != "remount,bind"; then
-            mount -o "$remount_opts" "$dst" 2>/dev/null || true
-        fi
+    local created=0
+    local opts
+    if test "$ro_flag" = ro; then
+        opts=$(mount_options "$dst") || { echo "无法读取挂载信息：$dst" >&2; exit 1; }
+    elif is_mounted "$dst_rel"; then
+        opts=mounted
+    else
+        opts=""
     fi
+    if test -z "$opts"; then
+        mount -o bind "$src" "$dst" || { test "$ro_flag" != ro; return; }
+        created=1
+    fi
+    if test "$ro_flag" = ro; then
+        local already_ro=0
+        if test "$created" = 0 && test -z "$extra_opts" && test "$dst" -ef "$src" &&
+            printf '%s' "$opts" | grep -qE '(^|,)ro(,|$)'; then
+            already_ro=1
+        fi
+        if test "$already_ro" = 0; then
+            if ! test "$dst" -ef "$src" || ! remount_bind_mount "$dst" ro "$extra_opts" ||
+                ! mount_options "$dst" | grep -qE '(^|,)ro(,|$)'; then
+                test "$created" = 0 || umount "$dst"
+                echo "无法确认只读绑定挂载：$dst" >&2
+                exit 1
+            fi
+        fi
+    elif test -n "$extra_opts"; then
+        remount_bind_mount "$dst" "" "$extra_opts"
+    fi
+}
+
+remount_bind_mount() {
+    local dst="$1"
+    local ro_flag="$2"
+    local extra_opts="${3:-}"
+    local opt_str="remount"
+    test "$ro_flag" = ro && opt_str="${opt_str},ro"
+    opt_str="${opt_str},bind${extra_opts:+,$extra_opts}"
+    if mount -o "$opt_str" "$dst" 2>/dev/null; then
+        return 0
+    fi
+    # Android Toybox 0.8.12 mount cannot remount a bind mount read-only (attempts superblock remount -> EBUSY).
+    # Invoke Linux mount(2) directly with MS_BIND|MS_REMOUNT via the APK-trusted Perl bundle while preserving VFS flags.
+    test -x /system/bin/cmd && command -v ensure_trusted_perl >/dev/null 2>&1 || return 1
+    local cur_opts
+    cur_opts=$(mount_options "$dst" 2>/dev/null || true)
+    ensure_trusted_perl
+    /system/bin/env -i "$bundle/$loader" --library-path "$bundle" "$bundle/perl" -f -e '
+        my ($abi, $dst, $cur, $ro, $extra) = @ARGV;
+        my $sys_mount = ($abi eq "arm64") ? 40 : 165;
+        my $flags = 4096 | 32;
+        my %map = (
+            ro => 1, nosuid => 2, nodev => 4, noexec => 8,
+            sync => 16, noatime => 1024, nodiratime => 2048,
+            relatime => 2097152, strictatime => 16777216,
+        );
+        for my $o (split(/,/, $cur)) {
+            $flags |= $map{$o} if exists $map{$o} && $o ne "ro";
+        }
+        $flags |= 1 if $ro eq "ro";
+        for my $o (split(/,/, $extra)) {
+            $flags |= $map{$o} if exists $map{$o};
+        }
+        my $src = "";
+        my $fstype = "";
+        syscall($sys_mount, $src, $dst, $fstype, $flags, 0) == 0 or die "mount(remount,bind): $!";
+    ' -- "$abi" "$dst" "$cur_opts" "$ro_flag" "$extra_opts"
 }
 
 write_musl_aware_wrapper() {
@@ -88,10 +277,8 @@ EOF
 }
 
 setup_mounts() {
-    run_user_dir="${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}"
-    case "$run_user_dir" in
-        ''|root|*/*|.*|*[!A-Za-z0-9._-]*) run_user_dir="agent" ;;
-    esac
+    run_user_dir="$run_user"
+    if test "$run_user_dir" = root; then run_user_dir=agent; fi
     mkdir -p "$root/proc" "$root/dev" "$root/tmp" "$root/opt/galiais-native" "$root/opt/solbraid-profiles" "$root/home/$run_user_dir/workspace" "$base/ap"
     chmod 1777 "$root/tmp"
     if ! is_mounted "/proc"; then
@@ -157,10 +344,11 @@ setup_mounts() {
     # 统一托管的克隆 Agent 分身目录（Android filesDir/ap -> /opt/solbraid-profiles）
     bind_custom_mount "$base/ap" "/opt/solbraid-profiles" "rw"
 
-    # 仅主环境挂载 OCI/RootFS 暂存交换目录（绝不包含任何已挂载子环境，保障零挂载传播风险）
+    # 仅主环境挂载 OCI/RootFS 暂存交换目录与只读宿主 vm-runtime（供离线自编译直接复用内置 .tgz 资产，零挂载传播风险）
     if test "$env_id" = "default"; then
         mkdir -p "$base/lx-stage"
         bind_custom_mount "$base/lx-stage" "/opt/solbraid-oci-stage" "rw"
+        bind_custom_mount "$base/vm-runtime" "/opt/galiais-codex/vm-runtime" "ro"
     fi
 
     # Alpine / Void musl / OpenWrt 等 musl 发行版按需只读挂载独立轻量 glibc 兼容层
@@ -173,9 +361,14 @@ setup_mounts() {
     test "${GALIAIS_MOUNT_NOEXEC:-0}" = "1" && extra_mount_opts="${extra_mount_opts:+${extra_mount_opts},}noexec"
     test "${GALIAIS_MOUNT_NOSUID:-0}" = "1" && extra_mount_opts="${extra_mount_opts:+${extra_mount_opts},}nosuid"
     test "${GALIAIS_MOUNT_NODEV:-0}" = "1" && extra_mount_opts="${extra_mount_opts:+${extra_mount_opts},}nodev"
-    if test -n "${GALIAIS_EXTRA_MOUNTS_FILE:-}" && test -f "$GALIAIS_EXTRA_MOUNTS_FILE"; then
+    if test -z "${GALIAIS_EXTRA_MOUNTS_FILE:-}" && test -f "$base/lx-mounts-${env_id}.list"; then
+        GALIAIS_EXTRA_MOUNTS_FILE="$base/lx-mounts-${env_id}.list"
+    fi
+    if test -n "${GALIAIS_EXTRA_MOUNTS_FILE:-}"; then
+        test -f "$GALIAIS_EXTRA_MOUNTS_FILE" || exit 1
         while IFS='|' read -r _m_src _m_dst _m_mode || test -n "${_m_src:-}"; do
-            test -n "${_m_src:-}" && test -n "${_m_dst:-}" || continue
+            test -n "${_m_src:-}" && test -n "${_m_dst:-}" || exit 1
+            case "$_m_mode" in ro|rw) ;; *) echo "挂载模式无效" >&2; exit 1 ;; esac
             bind_custom_mount "$_m_src" "$_m_dst" "${_m_mode:-rw}" "$extra_mount_opts"
         done < "$GALIAIS_EXTRA_MOUNTS_FILE"
     fi
@@ -206,48 +399,11 @@ EOF
     fi
 }
 
-# 用原子目录锁串行化并发挂载，并具备死进程/超时锁自愈能力，消除多通道同时启动时的 mount/mknod 竞态与残留锁死锁
-lock_dir="$base/.linux-mount-${env_id}.lock"
-lock_acquired=0
-for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if mkdir "$lock_dir" 2>/dev/null; then
-        printf '%s\n' "$$" > "$lock_dir/pid" 2>/dev/null || true
-        lock_acquired=1
-        break
-    fi
-    # 检测陈旧锁：持锁进程已退出或锁目录存在超过 30 秒则自动回收
-    if test -d "$lock_dir"; then
-        owner_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
-        lock_mtime=$(stat -c %Y "$lock_dir" 2>/dev/null || echo 0)
-        now_sec=$(date +%s 2>/dev/null || echo 0)
-        stale=0
-        case "$owner_pid" in
-            ''|*[!0-9]*)
-                if test "$now_sec" -gt 0 && test "$lock_mtime" -gt 0 && test $((now_sec - lock_mtime)) -ge 15; then stale=1; fi
-                ;;
-            *)
-                if ! kill -0 "$owner_pid" 2>/dev/null; then stale=1; fi
-                if test "$now_sec" -gt 0 && test "$lock_mtime" -gt 0 && test $((now_sec - lock_mtime)) -ge 30; then stale=1; fi
-                ;;
-        esac
-        if test "$stale" = 1; then
-            rm -f "$lock_dir/pid" 2>/dev/null || true
-            rmdir "$lock_dir" 2>/dev/null || true
-            continue
-        fi
-    fi
-    sleep 0.1 2>/dev/null || sleep 1
-done
-if test "$lock_acquired" = 1; then
-    trap 'rm -f "$lock_dir/pid" 2>/dev/null || true; rmdir "$lock_dir" 2>/dev/null || true' EXIT
+# Lock the root directory inode. Closing fd 9 releases the lock on every exit path.
+(
+    flock -x 9 || exit 1
     setup_mounts
-    rm -f "$lock_dir/pid" 2>/dev/null || true
-    rmdir "$lock_dir" 2>/dev/null || true
-    trap - EXIT
-else
-    echo '等待 chroot 挂载锁超时，拒绝无锁挂载' >&2
-    exit 1
-fi
+) 9<"$root"
 
 # 系统级保活加固：将本进程迁出 Android 应用 cgroup（防 Freezer 冻结与划卡/killUid 连坐）并设置内核 oom_score_adj
 for _cg in /sys/fs/cgroup/cgroup.procs /sys/fs/cgroup/system/cgroup.procs; do
@@ -261,7 +417,6 @@ for _cg in \
     /dev/freezer/cgroup.procs \
     /sys/fs/cgroup/freezer/cgroup.procs \
     /dev/cpuctl/cgroup.procs \
-    /dev/cpuctl/top-app/cgroup.procs \
     /dev/cpuset/cgroup.procs \
     /dev/memcg/cgroup.procs \
     /sys/fs/cgroup/memory/cgroup.procs \
@@ -286,10 +441,6 @@ ca_cert="${GALIAIS_CA_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
 if ! test -f "$root$ca_cert" && test -f "$root/etc/pki/tls/certs/ca-bundle.crt"; then
     ca_cert="/etc/pki/tls/certs/ca-bundle.crt"
 fi
-run_user="${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}"
-case "$run_user" in
-    ''|*/*|.*|*[!A-Za-z0-9._-]*) run_user="agent" ;;
-esac
 if test "$run_user" = "root"; then
     run_home="/root"
     start_cwd="/root"
@@ -329,11 +480,6 @@ set -- \
 
 if test "$run_user" = "root"; then
     exec chroot "$root" "$env_bin" -i "$@"
-elif test -x "$root/usr/bin/setpriv"; then
-    exec chroot "$root" /usr/bin/setpriv --reuid="$uid" --regid="$uid" --groups=3003,"$uid" "$env_bin" -i "$@"
-elif test -x "$root/bin/setpriv"; then
-    exec chroot "$root" /bin/setpriv --reuid="$uid" --regid="$uid" --groups=3003,"$uid" "$env_bin" -i "$@"
 else
-    # 极简发行版（如 Alpine / Void / OpenWrt）未内置 setpriv 时，避免调用 Android toybox 不支持的 chroot --userspec
-    exec chroot "$root" "$env_bin" -i "$@"
+    drop_and_exec "$env_bin" -i "$@"
 fi

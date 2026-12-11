@@ -153,9 +153,56 @@ function formatMoney(amount, currency = "USD") {
   return `${formatted} ${currency}`;
 }
 
-async function fetchBalanceJson(fetcher, url, headers, method = "GET", timeoutMs = 8000) {
+/** Compute exact origin (scheme + lowercase hostname + explicit/default port); null if invalid or contains userinfo. */
+export function exactOriginOf(rawUrl) {
+  try {
+    const input = String(rawUrl || "").trim();
+    const authority = /^https?:\/\/([^/?#]+)/i.exec(input)?.[1];
+    if (!authority || authority.includes("@") || /[\s\\]/.test(input)) return null;
+    const u = new URL(input);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (u.username || u.password) return null;
+    const host = u.hostname.toLowerCase();
+    if (!host || u.port === "0") return null;
+    const port = u.port || (u.protocol === "https:" ? "443" : "80");
+    return `${u.protocol}//${host}:${port}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Strictly verify two HTTP(S) URLs share the exact same origin (protocol + lowercase host + effective port). */
+export function isSameExactOrigin(urlA, urlB) {
+  const originA = exactOriginOf(urlA);
+  const originB = exactOriginOf(urlB);
+  return Boolean(originA && originB && originA === originB);
+}
+
+/** Select the first enabled API key respecting keyMeta.enabled !== false. */
+export function keyMatchesProtocol(meta, protocol) {
+  return meta?.enabled !== false && (!meta?.protocol || meta.protocol === protocol);
+}
+
+export function selectBalanceApiKey(provider) {
+  const rawKeys = Array.isArray(provider?.apiKeys) && provider.apiKeys.length > 0
+    ? provider.apiKeys.map(k => String(k || "").trim())
+    : (typeof provider?.apiKey === "string" && provider.apiKey.trim() ? [provider.apiKey.trim()] : []);
+  if (!rawKeys.some(Boolean)) return {key: "", hasConfiguredKeys: false, allDisabled: false};
+  const metaList = Array.isArray(provider?.keyMeta) ? provider.keyMeta : [];
+  for (let i = 0; i < rawKeys.length; i++) {
+    const meta = metaList[i];
+    if (!rawKeys[i] || !keyMatchesProtocol(meta, provider.protocol)) continue;
+    return {key: rawKeys[i], hasConfiguredKeys: true, allDisabled: false};
+  }
+  return {key: "", hasConfiguredKeys: true, allDisabled: true};
+}
+
+async function fetchBalanceJson(fetcher, url, headers, method = "GET", timeoutMs = 8000, expectedBaseUrl = "") {
+  if (expectedBaseUrl && !isSameExactOrigin(url, expectedBaseUrl)) {
+    throw new Error("余额查询目标地址与服务商主地址不同源，已拒绝附带主 API Key");
+  }
   const signal = AbortSignal.timeout(timeoutMs);
-  const resp = await fetcher(url, {method, headers, signal});
+  const resp = await fetcher(url, {method, headers, signal, redirect: "error"});
   if (!resp || !resp.ok) {
     resp?.body?.cancel?.().catch(() => {});
     return null;
@@ -175,7 +222,7 @@ function originOf(baseUrl) {
 
 function authHeaderFor(provider, key) {
   const h = {...(provider.headers || {})};
-  if (key) h["Authorization"] = `Bearer ${key}`;
+  if (key && provider?.authMode !== "none") h["Authorization"] = `Bearer ${key}`;
   return h;
 }
 
@@ -186,7 +233,7 @@ async function probeBuiltInVendorBalance(provider, key, fetcher) {
   const headers = authHeaderFor(provider, key);
 
   if (host === "api.deepseek.com") {
-    const data = await fetchBalanceJson(fetcher, "https://api.deepseek.com/user/balance", headers);
+    const data = await fetchBalanceJson(fetcher, `${u.origin}/user/balance`, headers, "GET", 8000, provider.baseUrl);
     const infos = Array.isArray(data?.balance_infos) ? data.balance_infos : [];
     const pick = infos.find(b => b.currency === "CNY") || infos[0];
     if (pick && pick.total_balance !== undefined) {
@@ -196,7 +243,7 @@ async function probeBuiltInVendorBalance(provider, key, fetcher) {
   }
 
   if (host === "api.moonshot.cn" || host === "api.moonshot.ai") {
-    const data = await fetchBalanceJson(fetcher, `${u.origin}/v1/users/me/balance`, headers);
+    const data = await fetchBalanceJson(fetcher, `${u.origin}/v1/users/me/balance`, headers, "GET", 8000, provider.baseUrl);
     const avail = data?.data?.available_balance;
     if (avail !== undefined && Number.isFinite(Number(avail))) {
       const currency = host.endsWith(".cn") ? "CNY" : "USD";
@@ -206,7 +253,7 @@ async function probeBuiltInVendorBalance(provider, key, fetcher) {
   }
 
   if (host === "openrouter.ai") {
-    const data = await fetchBalanceJson(fetcher, "https://openrouter.ai/api/v1/credits", headers);
+    const data = await fetchBalanceJson(fetcher, `${u.origin}/api/v1/credits`, headers, "GET", 8000, provider.baseUrl);
     const total = Number(data?.data?.total_credits);
     const used = Number(data?.data?.total_usage);
     if (Number.isFinite(total) && Number.isFinite(used)) {
@@ -216,7 +263,7 @@ async function probeBuiltInVendorBalance(provider, key, fetcher) {
   }
 
   if (host === "api.siliconflow.cn" || host === "api.siliconflow.com") {
-    const data = await fetchBalanceJson(fetcher, `${u.origin}/v1/user/info`, headers);
+    const data = await fetchBalanceJson(fetcher, `${u.origin}/v1/user/info`, headers, "GET", 8000, provider.baseUrl);
     const bal = data?.data?.totalBalance ?? data?.data?.balance;
     if (bal !== undefined && Number.isFinite(Number(bal))) {
       const currency = host.endsWith(".cn") ? "CNY" : "USD";
@@ -226,7 +273,7 @@ async function probeBuiltInVendorBalance(provider, key, fetcher) {
   }
 
   if (host === "api.stepfun.com" || host === "api.stepfun.ai") {
-    const data = await fetchBalanceJson(fetcher, `${u.origin}/v1/users/balance`, headers);
+    const data = await fetchBalanceJson(fetcher, `${u.origin}/v1/users/balance`, headers, "GET", 8000, provider.baseUrl);
     const bal = data?.balance ?? data?.data?.balance;
     if (bal !== undefined && Number.isFinite(Number(bal))) {
       const currency = host.endsWith(".com") ? "CNY" : "USD";
@@ -308,14 +355,14 @@ async function probeCustomRelayBalance(provider, key, fetcher, force = false) {
     if (cached.kind === "none") return null;
     const probe = RELAY_PROBES.find(p => p.kind === cached.kind);
     if (probe) {
-      const data = await fetchBalanceJson(fetcher, origin + probe.path, headers);
+      const data = await fetchBalanceJson(fetcher, origin + probe.path, headers, "GET", 8000, provider.baseUrl);
       const parsed = parseRelayBalancePayload(probe.kind, data);
       if (parsed) return parsed;
     }
   }
 
   for (const probe of RELAY_PROBES) {
-    const data = await fetchBalanceJson(fetcher, origin + probe.path, headers, "GET", 6000);
+    const data = await fetchBalanceJson(fetcher, origin + probe.path, headers, "GET", 6000, provider.baseUrl);
     const parsed = parseRelayBalancePayload(probe.kind, data);
     if (parsed) {
       cache[origin] = {kind: probe.kind, at: Date.now()};
@@ -334,22 +381,31 @@ export async function queryProviderBalance(provider, fetcher, {force = false} = 
   const mode = String(cfg.mode || "auto");
   if (mode === "off") return {ok: false, mode: "off", error: "已关闭余额查询"};
 
-  const cacheKey = `${provider.id}:${mode}:${cfg.url || ""}:${cfg.jsonPath || ""}`;
+  const keyInfo = selectBalanceApiKey(provider);
+  const key = keyInfo.key;
+  const cacheKey = `${provider.id}:${provider.baseUrl || ""}:${mode}:${cfg.url || ""}:${cfg.jsonPath || ""}:${keyInfo.allDisabled ? "disabled" : (key ? "has" : "none")}`;
   if (!force) {
     const hit = resultCache.get(cacheKey);
     if (hit && Date.now() - hit.at < RESULT_CACHE_MS) return hit.data;
   }
 
-  const key = provider.apiKey || provider.apiKeys?.[0] || "";
+  if (keyInfo.allDisabled) {
+    return {ok: false, mode, error: "没有已启用且匹配当前协议的 API Key，无法查询余额"};
+  }
+
   let out = null;
 
   if (mode === "custom") {
     const customUrl = String(cfg.url || "").trim();
     const formula = String(cfg.jsonPath || "").trim();
     if (!customUrl) return {ok: false, mode: "custom", error: "请填写自定义余额查询地址"};
+    if (!exactOriginOf(customUrl)) return {ok: false, mode: "custom", error: "自定义余额查询地址格式无效"};
+    if (!isSameExactOrigin(customUrl, provider.baseUrl)) {
+      return {ok: false, mode: "custom", error: "自定义余额地址与服务商主地址不同源（协议/主机/端口必须一致），已拒绝发送主 API Key"};
+    }
     const method = String(cfg.method || "GET").toUpperCase() === "POST" ? "POST" : "GET";
     const headers = authHeaderFor(provider, key);
-    const data = await fetchBalanceJson(fetcher, customUrl, headers, method, 10_000);
+    const data = await fetchBalanceJson(fetcher, customUrl, headers, method, 10_000, provider.baseUrl);
     if (!data) return {ok: false, mode: "custom", error: "余额接口未返回有效 JSON"};
     const val = formula ? evaluateBalanceFormula(data, formula) : null;
     if (val === null) return {ok: false, mode: "custom", error: `无法按表达式「${formula || "(空)"}」解析数值`, sample: JSON.stringify(data).slice(0, 240)};

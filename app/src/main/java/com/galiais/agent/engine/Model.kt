@@ -42,8 +42,8 @@ data class ConversationKey(val engine: EngineKind, val id: String) {
 
     companion object {
         private val UUID_RE = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-        private val ENGINE_TO_SHORT = mapOf("antigravity" to "agy", "claude" to "cc", "codex" to "cx")
-        private val SHORT_TO_ENGINE = mapOf("agy" to "antigravity", "cc" to "claude", "cx" to "codex")
+        private val ENGINE_TO_SHORT = mapOf("antigravity" to "agy", "claude" to "cc", "codex" to "cx", "pi" to "pi")
+        private val SHORT_TO_ENGINE = mapOf("agy" to "antigravity", "cc" to "claude", "cx" to "codex", "pi" to "pi")
 
         val SESSION_LINK_RE = Regex(
             """(?:solbraid://session|sb://s)/([a-zA-Z0-9_-]{1,48})/([^\s\]\)"'<>`「」『』【】（）《》，。；：！？、]+)""",
@@ -326,6 +326,8 @@ data class SkillSummary(
     val description: String,
     val path: String? = null,
     val enabled: Boolean = true,
+    val scope: String = "",
+    val pluginId: String? = null,
 )
 
 @Immutable
@@ -500,10 +502,137 @@ data class CodexPluginSummary(
     val name: String,
     val description: String = "",
     val installed: Boolean = false,
+    val enabled: Boolean = true,
     val version: String = "",
     val pluginName: String = name,
+    val marketplaceName: String = "",
+    val category: String = "",
     val marketplacePath: String? = null,
     val remoteMarketplaceName: String? = null,
+)
+
+@Immutable
+data class CodexPluginDetail(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val skills: List<String> = emptyList(),
+    val mcpServers: List<String> = emptyList(),
+    val hooks: List<String> = emptyList(),
+    val apps: List<String> = emptyList(),
+)
+
+@Immutable
+data class CodexAppSummary(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val isAccessible: Boolean = false,
+    val isEnabled: Boolean = true,
+    val installUrl: String? = null,
+)
+
+@Immutable
+data class PiSettingsSnapshot(
+    val steeringMode: String = "one-at-a-time",
+    val followUpMode: String = "one-at-a-time",
+    val autoCompaction: Boolean = true,
+    val autoRetry: Boolean = true,
+    val codemode: String = "on",
+    val cacheWarming: String = "idle",
+    val enableSkillCommands: Boolean = true,
+    val defaultThinkingLevel: String = "medium",
+)
+
+@Immutable
+data class PiAuthProviderEntry(
+    val provider: String,
+    val type: String = "api_key",
+    val hasExpiry: Boolean = false,
+    val expires: Long = 0L,
+)
+
+/** 统一跨 Agent 生态项（供 Codex / Claude Code / Antigravity / Pi 详情页共用）。 */
+@Immutable
+data class AgentEcosystemSkill(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val path: String = "",
+    val dirPath: String = "",
+    val source: String = "user", // managed | plugin | builtin | user | workspace
+    val enabled: Boolean = true,
+    val managedId: String? = null,
+    val toggleable: Boolean = false,
+)
+
+@Immutable
+data class AgentEcosystemMcp(
+    val name: String,
+    val transport: String = "stdio",
+    val target: String = "",
+    val enabled: Boolean = true,
+    val exposure: String = "",
+    val managedId: String? = null,
+    val source: String = "native",
+)
+
+@Immutable
+data class AgentEcosystemHook(
+    val name: String,
+    val event: String = "",
+    val matcher: String = "*",
+    val command: String = "",
+    val enabled: Boolean = true,
+    val source: String = "global",
+)
+
+@Immutable
+data class ClaudeNativePlugin(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val version: String = "",
+    val scope: String = "user",
+    val category: String = "",
+    val enabled: Boolean = true,
+    val installed: Boolean = true,
+    val builtin: Boolean = false,
+    val marketplace: String = "",
+)
+
+@Immutable
+data class PiPackageEntry(
+    val source: String,
+    val scope: String = "global",
+    val enabled: Boolean = true,
+)
+
+@Immutable
+data class PiExtensionEntry(
+    val name: String,
+    val path: String,
+    val scope: String = "global",
+)
+
+@Immutable
+data class PiPromptEntry(
+    val name: String,
+    val description: String = "",
+    val path: String = "",
+    val scope: String = "global",
+)
+
+@Immutable
+data class AgentEcosystemSnapshot(
+    val agentId: String,
+    val baseEngineId: String,
+    val skills: List<AgentEcosystemSkill> = emptyList(),
+    val mcpServers: List<AgentEcosystemMcp> = emptyList(),
+    val hooks: List<AgentEcosystemHook> = emptyList(),
+    val piPackages: List<PiPackageEntry> = emptyList(),
+    val piExtensions: List<PiExtensionEntry> = emptyList(),
+    val piPrompts: List<PiPromptEntry> = emptyList(),
 )
 
 /** Claude Code 会话内插件热重载结果（`reloadPlugins`）。 */
@@ -518,12 +647,39 @@ data class PluginReloadResult(
     val lspChange: String? = null,
 )
 
-/** Claude Code 子代理独立消息记录（`listSubagents` / `getSubagentMessages`）。 */
+/** 子代理独立消息记录（供 Claude Code、Antigravity、Codex 及通用 Agent 统一展示）。 */
 @Immutable
 data class SubagentMessageEntry(
     val role: String,
     val title: String,
     val body: String,
+)
+
+/** 统一子代理描述符（用于多引擎子代理列表展示与多维匹配）。 */
+@Immutable
+data class SubagentDescriptor(
+    val id: String,
+    val title: String,
+    val role: String? = null,
+    val agentType: String? = null,
+    val status: String? = null,
+    val preview: String? = null,
+    val promptPreview: String? = null,
+    val toolCallId: String? = null,
+    val remoteId: String? = null,
+    val updatedAt: Long = 0L,
+    val fallbackEntries: List<SubagentMessageEntry> = emptyList(),
+)
+
+/** 点击任意子代理入口（时间线 / 代理抽屉 / 委派抽屉）时传递的结构化目标线索。 */
+@Immutable
+data class SubagentInspectTarget(
+    val hintId: String? = null,
+    val toolCallId: String? = null,
+    val title: String? = null,
+    val role: String? = null,
+    val prompt: String? = null,
+    val fallbackEntries: List<SubagentMessageEntry> = emptyList(),
 )
 
 @Immutable
@@ -602,6 +758,8 @@ sealed interface TimelineItem {
         val durationMs: Long? = null,
         val images: List<MessageImage> = emptyList(),
         val executionPlan: ExecutionPlanOutput? = null,
+        val documents: List<MessageDocument> = emptyList(),
+        val submissionUnknown: Boolean = false,
     ) : TimelineItem
 
     /** [phase]: Codex v2 `commentary`（过程旁白）/ `partial_answer` / `final_answer`。 */
@@ -1084,6 +1242,8 @@ data class ConversationState(
     val revertedAttachments: List<ImageAttachment> = emptyList(),
     val queuedSubmissions: List<QueuedSubmission> = emptyList(),
     val backgroundTasks: List<BackgroundTaskEntry> = emptyList(),
+    /** 当前会话中已确认为后台运行的 Claude tool_use_id 集合，避免误触发「转入后台 (Ctrl+B)」。 */
+    val claudeBackgroundedToolIds: Set<String> = emptySet(),
     val guardianDenied: GuardianDeniedAction? = null,
     val activeGoal: String? = null,
     val nextPromptPrediction: String? = null,
@@ -1100,22 +1260,30 @@ data class ConversationState(
     val claudeCapabilities: Set<String> = emptySet(),
     val claudePluginErrors: List<String> = emptyList(),
     val safetyBufferingMessage: String? = null,
+    /** 用户主动点击「暂停」后进入可续跑状态（全 Agent 通用）。 */
+    val paused: Boolean = false,
+    val pausedAtMs: Long? = null,
 )
 
 internal fun ConversationState.mergeHistoryItems(before: ConversationState?, page: List<TimelineItem>): List<TimelineItem> {
     val previous = items.associateBy { it.id }
     val restored = page.map { it.preserveUserImages(previous[it.id]) }
-    if (items.isEmpty() || (items === before?.items && !running)) {
+    val hasUnknown = items.any { it is TimelineItem.UserMessage && it.submissionUnknown }
+    if (items.isEmpty() || (items === before?.items && !running && !hasUnknown)) {
         return if (restored.size == items.size && restored == items) items else restored
     }
     val old = before?.items.orEmpty().associateBy { it.id }
     val activeStart = if (running) items.indexOfLast { it is TimelineItem.UserMessage } else -1
     val changed = items.filterIndexed { index, item ->
-        (activeStart >= 0 && index >= activeStart) || old[item.id] !== item
+        (item is TimelineItem.UserMessage && item.submissionUnknown) || (activeStart >= 0 && index >= activeStart) || old[item.id] !== item
     }.associateByTo(LinkedHashMap()) { it.id }
     if (changed.isEmpty()) return restored
     return deduplicateTurnReasoningAndReplies(
-        restored.map { changed.remove(it.id)?.preserveUserImages(it) ?: it } + changed.values,
+        restored.map { authoritative ->
+            val live = changed.remove(authoritative.id)
+            if (live is TimelineItem.UserMessage && live.submissionUnknown) authoritative.preserveUserImages(live)
+            else live?.preserveUserImages(authoritative) ?: authoritative
+        } + changed.values,
     )
 }
 

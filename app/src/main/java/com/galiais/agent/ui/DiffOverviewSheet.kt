@@ -14,6 +14,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.engine.FileDiff
+import com.galiais.agent.ui.ds.SolBadge
+import com.galiais.agent.ui.ds.SolSingleLineText
+import com.galiais.agent.ui.ds.SolTone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -90,20 +93,37 @@ fun DiffOverviewSheet(
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("文件改动", style = MaterialTheme.typography.titleLarge, color = G.ink)
                     files?.let { entries ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("${entries.size} 个文件", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SolSingleLineText(
+                                text = "${entries.size} 个文件",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = G.inkMuted,
+                                tabularNumbers = true,
+                            )
                             totals?.let { (added, removed) ->
-                                Text("+$added", color = G.success, style = MaterialTheme.typography.labelSmall)
-                                Text("-$removed", color = G.danger, style = MaterialTheme.typography.labelSmall)
-                            } ?: Text("统计中…", color = G.inkMuted, style = MaterialTheme.typography.labelSmall)
+                                SolBadge(text = "+$added", tone = SolTone.Success, tabularNumbers = true)
+                                SolBadge(text = "-$removed", tone = SolTone.Danger, tabularNumbers = true)
+                            } ?: SolSingleLineText(
+                                text = "统计中…",
+                                color = G.inkMuted,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
                         }
                     }
                 }
                 SecondaryPillButton("关闭", onClick = onDismiss)
             }
             if (loadingHistory) {
-                Text("正在补充更早改动 · 已读取 $historyPages 页，可先查看下方文件", color = G.inkMuted, style = MaterialTheme.typography.labelSmall)
-                LinearProgressIndicator(Modifier.fillMaxWidth())
+                SolSingleLineText(
+                    text = "正在补充更早改动 · 已读取 $historyPages 页，可先查看下方文件",
+                    color = G.inkMuted,
+                    style = MaterialTheme.typography.labelSmall,
+                    tabularNumbers = true,
+                )
+                GaliaisProgressBar(Modifier.fillMaxWidth())
             }
             historyError?.let { error ->
                 Text(error, color = G.danger, style = MaterialTheme.typography.bodySmall)

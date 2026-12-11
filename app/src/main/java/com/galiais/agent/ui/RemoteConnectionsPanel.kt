@@ -145,6 +145,7 @@ fun RemoteConnectionsPanel(
 
     fun openExternalUrl(url: String) {
         runCatching {
+            require(RemoteQrParser.officialWebService(url) != null) { "远控地址未通过官方域名与路径校验" }
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -319,7 +320,7 @@ fun RemoteConnectionsPanel(
                             busyId = null
                         }
                     },
-                    onOpenWeb = ep.webUrl.takeIf { it.isNotBlank() }?.let { u -> { openExternalUrl(u) } },
+                    onOpenWeb = ep.webUrl.takeIf { RemoteQrParser.officialWebService(it) == ep.engine }?.let { u -> { openExternalUrl(u) } },
                     onDelete = {
                         scope.launch {
                             runCatching { app.remoteConnections.remove(ep.id) }
@@ -556,7 +557,7 @@ private fun EngineDiscoveryRow(
                                 enabled = runtimeReady && busyId == null,
                                 onClick = { onConnectItem(item) },
                             )
-                        } else if (item.webUrl.isNotBlank()) {
+                        } else if (RemoteQrParser.officialWebService(item.webUrl) == item.engine) {
                             CompactActionButton(
                                 text = "打开远控页",
                                 tonal = true,

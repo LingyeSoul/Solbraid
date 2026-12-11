@@ -35,12 +35,29 @@ object ArchiveEngine {
     }
 
     /** 免解压列出 ZIP / APK / JAR 内部目录与文件条目。 */
-    fun listZipEntries(file: File): List<ArchiveItem> {
+    data class ZipPreview(val items: List<ArchiveItem>, val truncated: Boolean)
+
+    fun listZipEntries(file: File): List<ArchiveItem> = previewZip(file).items
+
+    fun previewZip(file: File): ZipPreview {
+        var scanned = 0
+        var nameBytes = 0
+        var truncated = false
         val items = mutableListOf<ArchiveItem>()
         ZipFile(file).use { zf ->
             val entries = zf.entries()
             while (entries.hasMoreElements()) {
+                if (scanned >= minOf(MAX_EXTRACT_ENTRIES, 8192) || items.size >= 2000) {
+                    truncated = true
+                    break
+                }
+                scanned++
                 val e = entries.nextElement()
+                nameBytes += e.name.toByteArray(Charsets.UTF_8).size
+                if (nameBytes > 512 * 1024) {
+                    truncated = true
+                    break
+                }
                 val rel = normalizeEntryPath(e.name) ?: continue
                 if (rel.startsWith("__MACOSX/") || rel.substringAfterLast('/') == ".DS_Store") continue
                 items += ArchiveItem(
@@ -52,7 +69,7 @@ object ArchiveEngine {
                 )
             }
         }
-        return items.sortedWith(compareBy<ArchiveItem> { !it.isDirectory }.thenBy { it.path.lowercase() })
+        return ZipPreview(items.sortedWith(compareBy<ArchiveItem> { !it.isDirectory }.thenBy { it.path.lowercase() }), truncated)
     }
 
     /** 免解压读取 ZIP 内单个文件内容用于预览（默认上限 4 MB）。 */

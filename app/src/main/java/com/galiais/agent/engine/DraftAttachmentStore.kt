@@ -49,25 +49,27 @@ class DraftAttachmentStore(private val baseDir: File) {
     }
 
     private fun editable(route: String, state: RouteDraftLedger): DraftAttachments =
-        state.editable ?: (if (state.persist && !state.retired) readDraft(route) else DraftAttachments())
+        state.editable ?: (if (!state.retired) recoverPending(route, state) else DraftAttachments())
             .also { state.editable = it }
 
     /** Explicit disk reads remain bounded, including across store instances. */
     fun load(route: String): DraftAttachments = synchronized(lock) {
         val state = ledger(route)
-        if (!state.persist || state.retired) editable(route, state) else readDraft(route)
+        if (!state.persist || state.retired) editable(route, state) else recoverPending(route, state)
     }
 
     fun setPersistenceEnabled(route: String, enabled: Boolean): DraftAttachmentSnapshot = synchronized(lock) {
         val state = ledger(route)
-        if (!enabled) {
-            // Disabling on first open must never hydrate an old disk draft.
-            if (state.editable == null) state.editable = DraftAttachments()
-            directory(route).deleteRecursively()
-        }
         if (state.persist != enabled) {
             if (enabled && !state.retired) writeDraft(route, editable(route, state))
             state.persist = enabled
+            if (!enabled) {
+                val manifest = File(directory(route), "manifest.json")
+                val protected = manifest.isFile && JSONObject(readBytesBounded(manifest, MAX_MANIFEST_BYTES)
+                    .toString(Charsets.UTF_8)).optBoolean("recoveryOnly")
+                if (!protected) clearEditable(directory(route))
+                if (state.editable == null) state.editable = recoverPending(route, state)
+            } else state.protectedDraft = DraftAttachments()
             state.revision.value = revisionCounter.incrementAndGet()
         }
         snapshot(route)
@@ -92,12 +94,16 @@ class DraftAttachmentStore(private val baseDir: File) {
         operationId: String,
         images: List<ImageAttachment>,
         document: PendingClaudeDocument?,
+        clientMessageId: String = operationId,
     ): DraftAttachmentSnapshot = synchronized(lock) {
         val state = ledger(route)
         check(!state.retired && operationId !in state.inFlight) { "附件发送操作已失效" }
         val current = editable(route, state)
         val sentIds = images.mapTo(hashSetOf()) { it.id }
         val remaining = DraftAttachments(current.images.filterNot { it.id in sentIds }, current.document.takeUnless { it == document })
+        if (images.isNotEmpty() || document != null) {
+            writeDraft(route, DraftAttachments(images, document), pendingDirectory(route, operationId), operationId, clientMessageId)
+        }
         val saved = commit(route, state, remaining)
         state.inFlight[operationId] = saved.revision
         saved
@@ -113,13 +119,34 @@ class DraftAttachmentStore(private val baseDir: File) {
         val state = ledger(route)
         if (operationId !in state.inFlight) return@synchronized snapshot(route)
         val result = if (failedImages.isNotEmpty() || failedDoc != null) {
-            commit(route, state, mergeDrafts(editable(route, state), DraftAttachments(failedImages, failedDoc)))
+            val failed = DraftAttachments(failedImages, failedDoc)
+            val merged = mergeDrafts(editable(route, state), failed)
+            if (!state.persist) state.protectedDraft = mergeDrafts(state.protectedDraft, failed)
+            commit(route, state, merged)
         } else {
-            // beginSend already removed its payload from disk. Never delete a newer manifest.
+            // Acknowledgement only releases this operation.
             snapshot(route)
+        }
+        val restored = result.attachments
+        if (failedImages.all { old -> restored.images.any { it.id == old.id } } &&
+            (failedDoc == null || failedDoc == restored.document)) {
+            deletePending(route, operationId)
         }
         state.inFlight.remove(operationId)
         result
+    }
+
+    fun confirmHistory(route: String, clientMessageId: String) = synchronized(lock) {
+        val state = ledgers[ledgerKey to route]
+        for (dir in File(directory(route), "inflight").listFiles().orEmpty()) {
+            val manifest = File(dir, "manifest.json")
+            if (!manifest.isFile) continue
+            val entry = JSONObject(readBytesBounded(manifest, MAX_MANIFEST_BYTES).toString(Charsets.UTF_8))
+            if (entry.optString("clientMessageId") != clientMessageId) continue
+            val op = entry.getString("operationId")
+            deletePending(route, op)
+            state?.inFlight?.remove(op)
+        }
     }
 
     /** Transfer ownership before navigation; retire the old route against delayed screen writes. */
@@ -127,8 +154,15 @@ class DraftAttachmentStore(private val baseDir: File) {
         if (fromRoute == toRoute) return@synchronized snapshot(toRoute)
         val from = ledger(fromRoute)
         val to = ledger(toRoute)
+        if (from.retired) return@synchronized snapshot(toRoute)
         check(!to.retired) { "目标附件草稿已迁移" }
         val migrated = commit(toRoute, to, mergeDrafts(editable(toRoute, to), editable(fromRoute, from)))
+        val pending = File(directory(fromRoute), "inflight")
+        for (record in pending.listFiles().orEmpty()) {
+            val destination = File(File(directory(toRoute), "inflight"), record.name)
+            destination.parentFile!!.mkdirs()
+            check(record.renameTo(destination)) { "无法迁移待发附件" }
+        }
         to.inFlight.putAll(from.inFlight)
         from.inFlight.clear()
         directory(fromRoute).deleteRecursively()
@@ -149,14 +183,63 @@ class DraftAttachmentStore(private val baseDir: File) {
     )
 
     private fun commit(route: String, state: RouteDraftLedger, draft: DraftAttachments): DraftAttachmentSnapshot {
-        if (state.persist && !state.retired) writeDraft(route, draft)
+        if (!state.retired) {
+            if (state.persist) writeDraft(route, draft)
+            else if (state.protectedDraft != DraftAttachments()) {
+                val protected = state.protectedDraft
+                val keep = DraftAttachments(draft.images.filter { img -> protected.images.any { it.id == img.id } },
+                    draft.document?.takeIf { it == protected.document })
+                writeDraft(route, keep, recoveryOnly = true)
+                state.protectedDraft = keep
+            }
+        }
         state.editable = draft
         state.revision.value = revisionCounter.incrementAndGet()
         return DraftAttachmentSnapshot(state.revision.value, draft)
     }
 
-    private fun readDraft(route: String): DraftAttachments {
-        val directory = directory(route)
+    private fun pendingDirectory(route: String, operationId: String) =
+        File(File(directory(route), "inflight"), sha256(operationId.toByteArray()))
+
+    private fun deletePending(route: String, operationId: String) {
+        val record = pendingDirectory(route, operationId)
+        if (!record.isDirectory) return
+        check(record.deleteRecursively()) { "无法清理待发附件" }
+        record.parentFile?.delete()
+        directory(route).delete()
+    }
+
+    private fun clearEditable(dir: File) {
+        val manifest = File(dir, "manifest.json")
+        if (manifest.exists()) check(manifest.delete())
+        dir.listFiles()?.filter { it.isFile }?.forEach { check(it.delete()) }
+        dir.delete()
+    }
+
+    private fun recoverPending(route: String, state: RouteDraftLedger): DraftAttachments {
+        var current = readDraft(directory(route))
+        for (record in File(directory(route), "inflight").listFiles().orEmpty()) {
+            val file = File(record, "manifest.json")
+            if (!file.isFile) continue
+            val manifest = JSONObject(readBytesBounded(file, MAX_MANIFEST_BYTES).toString(Charsets.UTF_8))
+            val op = manifest.getString("operationId")
+            if (op in state.inFlight) continue
+            val pending = readDraft(record)
+            check(pending.images.size == manifest.getJSONArray("images").length() &&
+                (!manifest.has("document") || pending.document != null)) { "待发附件损坏，请检查附件存储" }
+            val merged = mergeDrafts(current, pending)
+            if (merged != current) {
+                writeDraft(route, merged, recoveryOnly = !state.persist)
+                current = merged
+            }
+            if (pending.images.all { old -> merged.images.any { it.id == old.id } } &&
+                (pending.document == null || pending.document == merged.document)) deletePending(route, op)
+        }
+        if (!state.persist) state.protectedDraft = current
+        return current
+    }
+
+    private fun readDraft(directory: File): DraftAttachments {
         val manifest = runCatching {
             JSONObject(readBytesBounded(File(directory, "manifest.json"), MAX_MANIFEST_BYTES).toString(Charsets.UTF_8))
         }.getOrNull() ?: return DraftAttachments()
@@ -213,13 +296,12 @@ class DraftAttachmentStore(private val baseDir: File) {
         require(size <= MAX_ROUTE_BYTES) { "附件草稿总大小超限" }
     }
 
-    private fun writeDraft(route: String, draft: DraftAttachments) {
+    private fun writeDraft(route: String, draft: DraftAttachments, directory: File = directory(route), operationId: String? = null, clientMessageId: String? = null, recoveryOnly: Boolean = false) {
         validateDraft(draft)
         if (draft.images.isEmpty() && draft.document == null) {
-            directory(route).deleteRecursively()
+            clearEditable(directory)
             return
         }
-        val directory = directory(route)
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("无法创建附件草稿目录")
         val written = mutableListOf<File>()
         try {
@@ -229,7 +311,8 @@ class DraftAttachmentStore(private val baseDir: File) {
                 written += file
                 return JSONObject().put("fileName", file.name).put("sha256", sha256(bytes))
             }
-            val manifest = JSONObject().put("version", 1).put("images", JSONArray().apply {
+            val manifest = JSONObject().put("version", 1).put("engineId", route.substringBefore('/'))
+                .put("recoveryOnly", recoveryOnly).put("operationId", operationId).put("clientMessageId", clientMessageId).put("images", JSONArray().apply {
                 draft.images.forEach { image ->
                     put(writePayload(Base64.getMimeDecoder().decode(image.base64), "image")
                         .put("id", image.id).put("name", image.name).put("mimeType", image.mimeType).put("bytes", image.bytes))
@@ -252,6 +335,19 @@ class DraftAttachmentStore(private val baseDir: File) {
         }
         val retained = written.mapTo(hashSetOf("manifest.json")) { it.name }
         directory.listFiles()?.filter { it.isFile && it.name !in retained }?.forEach { it.delete() }
+    }
+
+    fun purgeEngine(engineId: String, knownRoutes: Collection<String> = emptyList()) = synchronized(lock) {
+        val keys = ledgers.keys.filter { it.first == ledgerKey && it.second.substringBefore('/') == engineId }
+        (knownRoutes + keys.map { it.second }).forEach { check(directory(it).deleteRecursively()) }
+        keys.forEach { ledgers.remove(it) }
+        for (dir in baseDir.listFiles().orEmpty()) {
+            val manifests = sequenceOf(File(dir, "manifest.json")) +
+                File(dir, "inflight").listFiles().orEmpty().asSequence().map { File(it, "manifest.json") }
+            if (manifests.any { it.isFile && JSONObject(it.readText()).optString("engineId") == engineId }) {
+                check(dir.deleteRecursively())
+            }
+        }
     }
 
     private fun directory(route: String): File = File(baseDir, sha256(route.toByteArray(Charsets.UTF_8)))
@@ -303,12 +399,20 @@ class DraftAttachmentStore(private val baseDir: File) {
     private class RouteDraftLedger {
         val revision = MutableStateFlow(revisionCounter.incrementAndGet())
         var editable: DraftAttachments? = null
+        var protectedDraft = DraftAttachments()
         val inFlight = mutableMapOf<String, Long>()
         var persist = true
         var retired = false
     }
 
     companion object {
+        internal fun forApp(context: android.content.Context): DraftAttachmentStore = synchronized(lock) {
+            val target = File(context.filesDir, "draft_attachments")
+            val legacy = File(context.cacheDir, "draft_attachments")
+            if (legacy.isDirectory && !target.exists()) check(legacy.renameTo(target)) { "无法迁移附件草稿" }
+            DraftAttachmentStore(target)
+        }
+
         private const val MAX_MANIFEST_BYTES = 256 * 1024
         const val MAX_IMAGES = 9
         private const val MAX_IMAGE_BYTES = 4_500_000

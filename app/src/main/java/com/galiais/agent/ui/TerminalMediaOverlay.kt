@@ -26,8 +26,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -296,18 +294,15 @@ internal fun TerminalVideoPlayerOverlay(
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             ) {
                 if (durationMs > 0) {
-                    Slider(
+                    GaliaisSlider(
                         value = positionMs.coerceIn(0, durationMs).toFloat(),
                         onValueChange = { v ->
                             positionMs = v.roundToInt()
                             runCatching { videoViewRef?.seekTo(positionMs) }
                         },
                         valueRange = 0f..durationMs.toFloat(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = scheme.accentColor,
-                            activeTrackColor = scheme.accentColor,
-                            inactiveTrackColor = DarkOverlayTokens.trackInactive,
-                        ),
+                        activeColor = scheme.accentColor,
+                        inactiveTrackColor = DarkOverlayTokens.trackInactive,
                         modifier = Modifier.fillMaxWidth().height(24.dp),
                     )
                 }

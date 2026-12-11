@@ -910,9 +910,11 @@ export class PluginKernel {
             toUpstream: spec.toUpstream,
             fromUpstream: typeof spec?.fromUpstream === "function" ? spec.fromUpstream : null,
           };
+          const owner = kernel.translators.get(tid)?.pluginId;
+          if (owner && owner !== pluginId) throw new Error(`协议转换器 ${tid} 已由插件 ${owner} 注册`);
           kernel.translators.set(tid, entry);
           registerEffect(() => {
-            if (kernel.translators.get(tid)?.pluginId === pluginId) kernel.translators.delete(tid);
+            if (kernel.translators.get(tid) === entry) kernel.translators.delete(tid);
           }, `translator:${tid}`);
         },
       });
@@ -2009,6 +2011,57 @@ export class PluginKernel {
     }
   }
 
+  async #activateStagedPlugin(id, dir, stageDir, options, enable) {
+    const previousEnabled = this.state.enabled[id];
+    const expectedStatus = enabled => this.state.safeMode ? "safe_mode_skipped" : enabled ? "active" : "disabled";
+    const reloadChecked = async (enabled, present = true) => {
+      const result = await this.reloadPlugin(id);
+      const expected = present ? expectedStatus(enabled) : undefined;
+      if (result.plugin?.status !== expected) {
+        const error = new Error(result.plugin?.error || "插件状态异常：" + (result.plugin?.status ?? "missing"));
+        error.logs = result.plugin?.recentLogs || [];
+        throw error;
+      }
+      return result;
+    };
+
+    let swap;
+    try {
+      swap = await this.#atomicSwapPluginDir(dir, stageDir, options);
+      if (enable) {
+        this.state.enabled[id] = true;
+        await this.saveState();
+      }
+      const result = await reloadChecked(enable || (previousEnabled ?? true));
+      if (swap.backupDir) await fs.rm(swap.backupDir, {recursive: true, force: true}).catch(() => {});
+      return {ok: true, rolledBack: false, ...result,
+        ...(result.plugin.status === "safe_mode_skipped" ? {safeModeSkipped: true} : {})};
+    } catch (error) {
+      if (!swap) return {ok: false, error: error.message, rolledBack: Boolean(error.rollbackSucceeded), rollbackError: error.rollbackError};
+      const errors = [];
+      let directoryRestored = false;
+      try {
+        for (const name of swap.movedIntoDir) await fs.rename(path.join(dir, name), path.join(swap.backupDir, name));
+        await fs.rename(dir, stageDir);
+        if (swap.backupDir) await fs.rename(swap.backupDir, dir);
+        directoryRestored = true;
+        await fs.rm(stageDir, {recursive: true, force: true});
+      } catch (err) { errors.push("还原目录失败：" + err.message); }
+      if (enable) {
+        if (previousEnabled === undefined) delete this.state.enabled[id];
+        else this.state.enabled[id] = previousEnabled;
+        try { await this.saveState(); }
+        catch (err) { errors.push("还原启用状态失败：" + err.message); }
+      }
+      if (directoryRestored) {
+        try { await reloadChecked(previousEnabled ?? true, options.existedBefore || this.builtinMap.has(id)); }
+        catch (err) { errors.push("重新加载原版本失败：" + err.message); }
+      }
+      return {ok: false, error: error.message || String(error), logs: error.logs || [],
+        rolledBack: !errors.length, rollbackError: errors.join("；") || null};
+    }
+  }
+
   /** Agent 自升级原子流水线：预检 → 归档源码快照 → 完整写暂存目录 → 原子目录切换 → 单插件增量热重载 → 激活失败真回滚并如实报告结果。 */
   async applyPluginSourceUpdate({pluginId, manifest: rawManifest, files = {}, note = "", dryRun = false}) {
     const cleanId = String(pluginId || rawManifest?.id || "").trim();
@@ -2056,116 +2109,9 @@ export class PluginKernel {
       };
     }
 
-    // 第二阶段：同盘原子目录切换
-    let swapInfo;
-    try {
-      swapInfo = await this.#atomicSwapPluginDir(dir, stageDir, {
-        existedBefore,
-        preservePackageJson: !hasExplicitPkgJson,
-      });
-    } catch (swapErr) {
-      return {
-        ok: false,
-        rolledBack: Boolean(swapErr?.rollbackSucceeded),
-        rollbackError: swapErr?.rollbackError || null,
-        snapshotId,
-        error: `原子切换插件目录失败：${swapErr?.message || swapErr}`,
-        validation,
-      };
-    }
-
-    const prevEnabledExisted = Object.prototype.hasOwnProperty.call(this.state.enabled, cleanId);
-    const prevEnabledValue = this.state.enabled[cleanId];
-    this.state.enabled[cleanId] = true;
-    await this.saveState();
-    const reloaded = await this.reloadPlugin(cleanId);
-
-    // 安全模式下跳过了扩展激活属于预期行为，不误判为激活失败
-    if (this.state.safeMode && reloaded.plugin?.status === "safe_mode_skipped") {
-      if (swapInfo.backupDir) await fs.rm(swapInfo.backupDir, {recursive: true, force: true}).catch(() => {});
-      return {
-        ok: true,
-        rolledBack: false,
-        safeModeSkipped: true,
-        snapshotId,
-        plugin: reloaded.plugin,
-        generationId: reloaded.generationId,
-        validation,
-      };
-    }
-
-    // 激活失败：从同盘备份目录原子还原（或清理新建坏目录），如实报告回滚是否成功
-    if (!reloaded.plugin || reloaded.plugin.status !== "active") {
-      const failError = reloaded.plugin?.error || `插件未成功激活（status=${reloaded.plugin?.status || "unknown"}）`;
-      const failLogs = reloaded.plugin?.recentLogs || [];
-      let rolledBack = false;
-      let rollbackError = null;
-      try {
-        if (prevEnabledExisted) this.state.enabled[cleanId] = prevEnabledValue;
-        else delete this.state.enabled[cleanId];
-        await this.saveState();
-
-        if (swapInfo.backupDir) {
-          for (const name of swapInfo.movedIntoDir) {
-            const cur = path.join(dir, name);
-            if (await fs.lstat(cur).then(() => true).catch(() => false)) {
-              await fs.rename(cur, path.join(swapInfo.backupDir, name));
-            }
-          }
-          await fs.rm(dir, {recursive: true, force: true});
-          await fs.rename(swapInfo.backupDir, dir);
-          const restored = await this.reloadPlugin(cleanId);
-          if (restored.plugin && (restored.plugin.status === "active" || restored.plugin.status === "disabled" || restored.plugin.status === "safe_mode_skipped")) {
-            rolledBack = true;
-          } else {
-            rollbackError = restored.plugin?.error || `回滚后插件状态异常（status=${restored.plugin?.status || "unknown"}）`;
-          }
-        } else if (snapshotId) {
-          const rb = await this.rollbackSourceSnapshot(cleanId, snapshotId);
-          rolledBack = Boolean(rb?.ok && rb?.plugin && rb.plugin.status === "active");
-          if (!rolledBack) rollbackError = rb?.plugin?.error || "回滚快照后插件未能激活";
-        } else {
-          await fs.rm(dir, {recursive: true, force: true});
-          await this.reloadPlugin(cleanId);
-          rolledBack = true;
-        }
-      } catch (rbErr) {
-        rolledBack = false;
-        rollbackError = rbErr?.message || String(rbErr);
-        // 若直接备份还原失败且存在持久化快照，做一次兜底快照恢复（同样不吞错误）
-        if (snapshotId && swapInfo.backupDir) {
-          try {
-            const rb = await this.rollbackSourceSnapshot(cleanId, snapshotId);
-            if (rb?.ok && rb?.plugin?.status === "active") {
-              rolledBack = true;
-              rollbackError = null;
-              await fs.rm(swapInfo.backupDir, {recursive: true, force: true}).catch(() => {});
-            }
-          } catch (snapErr) {
-            rollbackError = `${rollbackError}；快照兜底恢复失败：${snapErr?.message || snapErr}`;
-          }
-        }
-      }
-      return {
-        ok: false,
-        rolledBack,
-        ...(rollbackError ? {rollbackError} : {}),
-        snapshotId,
-        error: failError,
-        logs: failLogs,
-        validation,
-      };
-    }
-
-    if (swapInfo.backupDir) await fs.rm(swapInfo.backupDir, {recursive: true, force: true}).catch(() => {});
-    return {
-      ok: true,
-      rolledBack: false,
-      snapshotId,
-      plugin: reloaded.plugin,
-      generationId: reloaded.generationId,
-      validation,
-    };
+    const result = await this.#activateStagedPlugin(cleanId, dir, stageDir,
+      {existedBefore, preservePackageJson: !hasExplicitPkgJson}, true);
+    return {...result, snapshotId, validation};
   }
 
   /** 将插件源码恢复至指定历史快照并立即增量热重载（先写暂存目录再原子切换，保留已安装的 node_modules）。 */
@@ -2191,13 +2137,9 @@ export class PluginKernel {
       await fs.rm(stageDir, {recursive: true, force: true}).catch(() => {});
       throw cpErr;
     }
-    const swapInfo = await this.#atomicSwapPluginDir(dstDir, stageDir, {
-      existedBefore,
-      preservePackageJson: !snapHasPkg,
-    });
-    if (swapInfo.backupDir) await fs.rm(swapInfo.backupDir, {recursive: true, force: true}).catch(() => {});
-    const reloaded = await this.reloadPlugin(cleanId);
-    return {ok: true, snapshotId: target.id, restoredVersion: target.version, plugin: reloaded.plugin, snapshot: reloaded.snapshot};
+    const result = await this.#activateStagedPlugin(cleanId, dstDir, stageDir,
+      {existedBefore, preservePackageJson: !snapHasPkg}, false);
+    return {...result, snapshotId: target.id, ...(result.ok ? {restoredVersion: target.version} : {})};
   }
 
   /** 移除非 core 内置插件的磁盘覆写目录并恢复 APK 原版内置插件。 */
@@ -2597,6 +2539,7 @@ export class PluginKernel {
     onHostInstallApk = null,
     onHostRollbackApk = null,
     onHostStatus = null,
+    onHostCleanup = null,
   } = {}) {
     const act = String(action || "status").trim().toLowerCase();
     const cfg = await this.getSelfBuildConfig();
@@ -2835,7 +2778,13 @@ export class PluginKernel {
       return await onHostRollbackApk();
     }
 
-    throw new Error(`不支持的自构建动作：${act}（可选 status | bootstrap | build | apply | rollback）`);
+    if (act === "cleanup") {
+      if (process.platform === "win32") throw new Error("清理看门狗缓存仅支持 Android Root 环境");
+      if (typeof onHostCleanup !== "function") throw new Error("Android 看门狗维护服务未连接，请重新连接应用");
+      return await onHostCleanup();
+    }
+
+    throw new Error(`不支持的自构建动作：${act}（可选 status | bootstrap | build | apply | rollback | cleanup）`);
   }
 
   /** 安全管理 Artifact Studio 渲染器热覆写（~/.galiais/studio-overrides/）：白名单 + 语法校验 + 自动快照与一键恢复原版。 */
@@ -3121,6 +3070,7 @@ export async function startPluginControlServer(kernel, options = {}) {
             return {ok: true, restoredBuiltin: true, plugin: res.plugin};
           }
           const res = await kernel.rollbackSourceSnapshot(params.pluginId, params.snapshotId || null);
+          if (!res.ok) return res;
           return {ok: true, snapshotId: res.snapshotId, restoredVersion: res.restoredVersion, plugin: res.plugin};
         });
       case "installDeps":
@@ -3143,6 +3093,7 @@ export async function startPluginControlServer(kernel, options = {}) {
           source: "agent",
           onHostInstallApk: options.onHostInstallApk || null,
           onHostStatus: options.onHostStatus || null,
+          onHostCleanup: options.onHostCleanup || null,
         }));
       case "selfBuildRequestRollback": {
         if (typeof options.onHostRollbackRequest !== "function") throw new Error("Android 回滚服务未连接");

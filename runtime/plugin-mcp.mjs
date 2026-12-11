@@ -546,10 +546,12 @@ export const PLUGIN_MCP_TOOLS = [
       type: "object",
       properties: {
         operation: {type: "string", enum: ["list", "pull", "push", "delete", "media_scan"], description: "操作类型（默认 list）"},
-        hostPath: {type: "string", description: "手机侧路径（如 /sdcard/Download/a.pdf 或 Root 任意路径）"},
+        hostPath: {type: "string", description: "仅 list 可省略。delete 递归删除指定绝对路径及全部子项，禁止系统和共享存储根目录。"},
         guestPath: {type: "string", description: "Linux 容器侧绝对路径（如 /home/agent/workspace/a.pdf）"},
         limit: {type: "integer", description: "list 最大条目数（默认 100）"},
       },
+      if: {required: ["operation"], properties: {operation: {enum: ["delete", "push", "pull", "media_scan"]}}},
+      then: {required: ["hostPath"], properties: {hostPath: {type: "string", pattern: "^/"}}},
       additionalProperties: false,
     },
   },

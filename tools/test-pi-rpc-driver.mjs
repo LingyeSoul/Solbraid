@@ -1,198 +1,322 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import http from "node:http";
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import {execFileSync} from "node:child_process";
-import {PiRpcDriver} from "../runtime/pi-rpc-driver.mjs";
+import {PiRpcDriver, preparePiGatewayAgentDir} from "../runtime/pi-rpc-driver.mjs";
+import {createAgentConfigStore} from "../runtime/agent-config.mjs";
+import {inspectAgentEcosystem} from "../runtime/extension-sync.mjs";
 
-const PI_BIN = process.env.SOLBRAID_PI_BIN || "pi";
-try {
-  execFileSync(PI_BIN, ["--version"], {stdio: "ignore"});
-} catch {
-  console.log("pi-rpc-driver: skipped (pi is not installed)");
-  process.exit(0);
+const MOCK_CHILD_SOURCE = `
+let buf = Buffer.alloc(0);
+let state = {
+  sessionId: "pi-sess-1",
+  sessionFile: "/tmp/pi-sess-1.jsonl",
+  model: {provider: "openai", id: "gpt-5", name: "GPT-5", contextWindow: 200000},
+  thinkingLevel: "medium",
+  steeringMode: "one-at-a-time",
+  followUpMode: "one-at-a-time",
+};
+const seen = {steers: [], followUps: [], uiReplies: [], cleared: 0, compacted: 0, aborted: 0};
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
 }
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rpc-driver-"));
-const agentDir = path.join(root, "agent");
-const project = path.join(root, "project");
-fs.mkdirSync(agentDir, {recursive: true});
-fs.mkdirSync(project, {recursive: true});
-
-let turn = 0;
-const requests = [];
-const server = http.createServer((req, res) => {
-  const chunks = [];
-  req.on("data", chunk => chunks.push(chunk));
-  req.on("end", () => {
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-    requests.push(body);
-    turn++;
-    res.writeHead(200, {"content-type": "text/event-stream; charset=utf-8"});
-    const frame = data => `data: ${JSON.stringify(data)}\n\n`;
-    const messages = Array.isArray(body.messages) ? body.messages : [];
-    const lastUser = [...messages].reverse().find(message => message.role === "user");
-    const lastUserText = JSON.stringify(lastUser?.content ?? "");
-    const wantsEditSmoke = lastUserText.includes("edit smoke");
-    const editRan = messages.some(message => message.role === "tool" && message.tool_call_id === "call_smoke_edit");
-    const wantsCancel = lastUserText.includes("cancel-smoke");
-    if (wantsEditSmoke) {
-      if (!editRan) {
-        res.write(frame({
-          id: "ce",
-          object: "chat.completion.chunk",
-          choices: [{
-            index: 0,
-            delta: {tool_calls: [{index: 0, id: "call_smoke_edit", type: "function", function: {name: "edit", arguments: JSON.stringify({path: "target.txt", edits: [{oldText: "old line", newText: "new line"}]})}}]},
-            finish_reason: "tool_calls",
-          }],
-          usage: {prompt_tokens: 10, completion_tokens: 3, total_tokens: 13},
-        }));
-      } else {
-        res.write(frame({id: "c3", object: "chat.completion.chunk", choices: [{index: 0, delta: {content: "EDIT_OK"}, finish_reason: "stop"}], usage: {prompt_tokens: 20, completion_tokens: 4, total_tokens: 24}}));
+function handle(cmd) {
+  const id = cmd.id;
+  switch (cmd.type) {
+    case "get_state":
+      return send({type: "response", id, command: cmd.type, success: true, data: state});
+    case "get_available_models":
+      return send({type: "response", id, command: cmd.type, success: true, data: {models: [
+        {provider: "openai", id: "gpt-5", name: "GPT-5", reasoning: true, contextWindow: 200000},
+        {provider: "anthropic", id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", reasoning: true, contextWindow: 200000},
+      ]}});
+    case "get_available_thinking_levels":
+      return send({type: "response", id, command: cmd.type, success: true, data: {levels: ["off", "low", "medium", "high", "xhigh"]}});
+    case "get_commands":
+      return send({type: "response", id, command: cmd.type, success: true, data: {commands: [
+        {name: "tree", description: "浏览会话树"},
+        {name: "compact", description: "压缩上下文"},
+      ]}});
+    case "get_session_stats":
+      return send({type: "response", id, command: cmd.type, success: true, data: {contextUsage: {tokens: 1234, contextWindow: 200000}}});
+    case "set_model":
+      state.model = {provider: cmd.provider, id: cmd.modelId, name: cmd.modelId, contextWindow: 200000};
+      return send({type: "response", id, command: cmd.type, success: true, data: {model: state.model}});
+    case "set_thinking_level":
+      state.thinkingLevel = cmd.level;
+      return send({type: "response", id, command: cmd.type, success: true, data: {level: cmd.level}});
+    case "set_steering_mode":
+      state.steeringMode = cmd.mode;
+      return send({type: "response", id, command: cmd.type, success: true, data: {mode: cmd.mode}});
+    case "set_follow_up_mode":
+      state.followUpMode = cmd.mode;
+      return send({type: "response", id, command: cmd.type, success: true, data: {mode: cmd.mode}});
+    case "set_auto_compaction":
+      state.autoCompactionEnabled = Boolean(cmd.enabled);
+      return send({type: "response", id, command: cmd.type, success: true, data: {}});
+    case "set_auto_retry":
+      state.autoRetryEnabled = Boolean(cmd.enabled);
+      return send({type: "response", id, command: cmd.type, success: true, data: {}});
+    case "fork":
+      state.sessionFile = "/tmp/pi-fork-" + cmd.entryId + ".jsonl";
+      return send({type: "response", id, command: cmd.type, success: true, data: {text: "forked", cancelled: false}});
+    case "get_fork_messages":
+      return send({type: "response", id, command: cmd.type, success: true, data: {messages: [{entryId: "e-1", text: "first"}]}});
+    case "get_tree":
+      return send({type: "response", id, command: cmd.type, success: true, data: {tree: [{id: "e-1"}], leafId: "e-1"}});
+    case "get_messages":
+      return send({type: "response", id, command: cmd.type, success: true, data: {messages: [{role: "user", content: "hi"}]}});
+    case "bash":
+      return send({type: "response", id, command: cmd.type, success: true, data: {output: "ran:" + cmd.command + (cmd.excludeFromContext ? ":silent" : ""), exitCode: 0, cancelled: false, truncated: false}});
+    case "compact":
+      seen.compacted += 1;
+      return send({type: "response", id, command: cmd.type, success: true, data: {summary: "已压缩 5 条早期消息"}});
+    case "steer":
+      seen.steers.push(cmd.message);
+      send({type: "response", id, command: cmd.type, success: true, data: {}});
+      send({type: "message_update", assistantMessageEvent: {type: "text_delta", delta: " [steered:" + cmd.message + "]"}});
+      send({type: "agent_end"});
+      send({type: "agent_settled"});
+      return;
+    case "follow_up":
+      seen.followUps.push(cmd.message);
+      return send({type: "response", id, command: cmd.type, success: true, data: {}});
+    case "clear_queue":
+      seen.cleared += 1;
+      return send({type: "response", id, command: cmd.type, success: true, data: {}});
+    case "abort":
+      seen.aborted += 1;
+      send({type: "response", id, command: cmd.type, success: true, data: {}});
+      send({type: "agent_end"});
+      send({type: "agent_settled"});
+      return;
+    case "extension_ui_response":
+      seen.uiReplies.push(cmd);
+      if (cmd.id === "ui-confirm-1") {
+        send({type: "message_update", assistantMessageEvent: {type: "text_delta", delta: cmd.confirmed ? "confirmed-ok" : "confirmed-no"}});
+        send({type: "agent_end"});
+        send({type: "agent_settled"});
       }
-      res.end("data: [DONE]\n\n");
+      return;
+    case "prompt": {
+      send({type: "response", id, command: cmd.type, success: true, data: {}});
+      if (cmd.message === "wait-for-steer") {
+        send({type: "message_update", assistantMessageEvent: {type: "text_delta", delta: "working"}});
+        return;
+      }
+      if (cmd.message === "bash-tool") {
+        send({type: "tool_execution_start", toolCallId: "tc-bash", toolName: "bash", args: {command: "echo hi"}});
+        send({type: "tool_execution_end", toolCallId: "tc-bash", toolName: "bash", isError: false, result: {content: [{type: "text", text: "hi"}], structuredContent: {exit_code: 0}}});
+        send({type: "agent_end"});
+        send({type: "agent_settled"});
+        return;
+      }
+      if (cmd.message === "ask-confirm") {
+        send({type: "extension_ui_request", id: "ui-confirm-1", method: "confirm", title: "确认操作", message: "是否继续？"});
+        return;
+      }
+      // 显式注入 U+2028 与 U+2029，验证 LF-only Buffer 分帧不会误切 JSON
+      const sepDelta = "alpha\\u2028beta\\u2029gamma";
+      send({type: "message_update", assistantMessageEvent: {type: "thinking_delta", delta: "plan-step"}});
+      send({type: "tool_execution_start", toolCallId: "tc-1", toolName: "edit", args: {path: "src/app.js"}});
+      send({type: "tool_execution_update", toolCallId: "tc-1", partialResult: {content: [{type: "text", text: "patching..."}]}});
+      send({type: "tool_execution_end", toolCallId: "tc-1", toolName: "edit", isError: false, result: {content: [{type: "text", text: "done"}], details: {diff: "@@ -1 +1 @@\\n-old\\n+new"}}});
+      send({type: "message_update", assistantMessageEvent: {type: "text_delta", delta: sepDelta}});
+      send({type: "turn_end", message: {usage: {input: 100, output: 50, cacheRead: 20, totalTokens: 170}}});
+      send({type: "agent_end"});
+      send({type: "agent_settled"});
       return;
     }
-    if (wantsCancel) {
-      res.write(frame({id: "cc", object: "chat.completion.chunk", choices: [{index: 0, delta: {content: "PARTIAL"}, finish_reason: null}]}));
-      setTimeout(() => { try { res.end(); } catch {} }, 8000).unref?.();
-      return;
-    }
-    if (turn === 1) {
-      res.write(frame({id: "c1", object: "chat.completion.chunk", choices: [{index: 0, delta: {role: "assistant", reasoning_content: "需要先执行命令"}, finish_reason: null}]}));
-      res.write(frame({
-        id: "c1",
-        object: "chat.completion.chunk",
-        choices: [{
-          index: 0,
-          delta: {tool_calls: [{index: 0, id: "call_smoke_1", type: "function", function: {name: "bash", arguments: JSON.stringify({command: "printf SMOKE"})}}]},
-          finish_reason: "tool_calls",
-        }],
-        usage: {prompt_tokens: 10, completion_tokens: 3, total_tokens: 13},
-      }));
-    } else {
-      res.write(frame({id: "c2", object: "chat.completion.chunk", choices: [{index: 0, delta: {role: "assistant"}, finish_reason: null}]}));
-      res.write(frame({
-        id: "c2",
-        object: "chat.completion.chunk",
-        choices: [{index: 0, delta: {content: "SMOKE_OK"}, finish_reason: "stop"}],
-        usage: {prompt_tokens: 20, completion_tokens: 4, total_tokens: 24},
-      }));
-    }
-    res.end("data: [DONE]\n\n");
-  });
-});
-await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-const port = server.address().port;
-
-fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify({
-  providers: {
-    fixture: {
-      name: "Fixture",
-      baseUrl: `http://127.0.0.1:${port}/v1`,
-      api: "openai-completions",
-      apiKey: "test-key",
-      models: [{id: "fixture-model", name: "Fixture Model", contextWindow: 128000, maxTokens: 4096}],
-    },
-  },
-}, null, 2));
-fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({
-  defaultProvider: "fixture",
-  defaultModel: "fixture-model",
-}, null, 2));
-
-const events = [];
-const driver = new PiRpcDriver({
-  agentId: "pi",
-  manifest: {
-    id: "pi",
-    name: "Pi",
-    launch: {
-      command: PI_BIN,
-      args: ["--mode", "rpc", "--approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"],
-    },
-  },
-  env: {...process.env, PI_CODING_AGENT_DIR: agentDir, HOME: root},
-  cwd: project,
-  sessionId: "drv",
-  onEvent: event => events.push(event),
-});
-try {
-  await driver.start();
-  const meta = await driver.newSession(project);
-  assert.ok(meta.sessionId, "newSession returns a Pi session id");
-  assert.ok(meta.configOptions.some(option => option.id === "model"), "session meta exposes the model catalog");
-  await driver.setModel(meta.sessionId, "fixture/fixture-model");
-  const result = await driver.prompt(meta.sessionId, [{type: "text", text: "run smoke"}], {stallTimeoutMs: 20_000});
-  assert.equal(result.stopReason, "end_turn");
-  const text = events
-    .filter(event => event.update?.sessionUpdate === "agent_message_chunk")
-    .map(event => event.update.content.text)
-    .join("");
-  assert.equal(text, "SMOKE_OK");
-  const toolEvents = events.filter(event => ["tool_call", "tool_call_update"].includes(event.update?.sessionUpdate));
-  assert.ok(toolEvents.some(event => event.update.rawInput?.command === "printf SMOKE"), "tool start carries bash args");
-  assert.ok(toolEvents.some(event => event.update.status === "completed"), "tool completion is emitted");
-  assert.ok(toolEvents.some(event => event.update._meta?.terminal_exit?.exit_code === 0), "bash exit code is forwarded");
-  assert.ok(events.some(event => event.update?.sessionUpdate === "agent_thought_chunk" && event.update.content.text.includes("需要先执行命令")), "thinking deltas stream");
-  assert.ok(result.usage && result.usage.total_tokens > 0, "usage is accumulated");
-  fs.writeFileSync(path.join(project, "target.txt"), "alpha\nold line\nomega\n");
-  const editResult = await driver.prompt(meta.sessionId, [{type: "text", text: "edit smoke"}], {stallTimeoutMs: 20_000});
-  assert.equal(editResult.stopReason, "end_turn");
-  const editEnd = events.find(event => event.update?.sessionUpdate === "tool_call_update" && event.update.toolCallId === "call_smoke_edit");
-  const editDiff = editEnd?.update?.content?.find(block => block.type === "diff");
-  assert.ok(editDiff, "pi edit completion carries a diff block");
-  assert.equal(editDiff.path, "target.txt");
-  assert.ok(editDiff.diff.includes("-old line") && editDiff.diff.includes("+new line"), "pi edit diff uses the unified patch");
-  assert.equal(fs.readFileSync(path.join(project, "target.txt"), "utf8"), "alpha\nnew line\nomega\n");
-  const state = await driver.request("get_state");
-  assert.equal(state.sessionId, meta.sessionId, "the RPC session id is stable");
-  driver.close();
-  await new Promise(resolve => setTimeout(resolve, 1200));
-
-  const resumedEvents = [];
-  const resumedDriver = new PiRpcDriver({
-    agentId: "pi",
-    manifest: {
-      id: "pi",
-      name: "Pi",
-      launch: {
-        command: PI_BIN,
-        args: ["--mode", "rpc", "--approve", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates"],
-      },
-    },
-    env: {...process.env, PI_CODING_AGENT_DIR: agentDir, HOME: root},
-    cwd: project,
-    sessionId: "drv",
-    onEvent: event => resumedEvents.push(event),
-  });
-  try {
-    await resumedDriver.start({resumeSessionId: meta.sessionId});
-    const resumed = await resumedDriver.resumeSession(meta.sessionId, project);
-    assert.equal(resumed.sessionId, meta.sessionId, "resumeSession keeps the native session");
-    const messages = await resumedDriver.request("get_messages");
-    assert.ok(
-      Array.isArray(messages?.messages) && messages.messages.some(message => message.role === "user" && JSON.stringify(message.content).includes("run smoke")),
-      "resuming the Pi session restores persisted messages",
-    );
-
-    const cancelRun = resumedDriver.prompt(meta.sessionId, [{type: "text", text: "cancel-smoke"}], {stallTimeoutMs: 20_000});
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline && !resumedEvents.some(event => event.update?.sessionUpdate === "agent_message_chunk" && event.update.content.text === "PARTIAL")) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
-    assert.ok(resumedEvents.some(event => event.update?.sessionUpdate === "agent_message_chunk" && event.update.content.text === "PARTIAL"), "cancel test streamed a partial reply");
-    await resumedDriver.cancel(meta.sessionId, {graceMs: 3000});
-    const cancelled = await cancelRun;
-    assert.equal(cancelled.stopReason, "cancelled", "cancel resolves the active turn");
-  } finally {
-    resumedDriver.close();
+    default:
+      return send({type: "response", id, command: cmd.type, success: true, data: {}});
   }
-  console.log("pi-rpc-driver: ok");
-} finally {
-  driver.close();
-  await new Promise(resolve => server.close(resolve));
-  fs.rmSync(root, {recursive: true, force: true});
 }
+
+process.stdin.on("data", chunk => {
+  buf = Buffer.concat([buf, chunk]);
+  let start = 0;
+  while (true) {
+    const nl = buf.indexOf(0x0a, start);
+    if (nl < 0) break;
+    const line = buf.subarray(start, nl).toString("utf8").replace(/\\r$/, "");
+    start = nl + 1;
+    if (line) handle(JSON.parse(line));
+  }
+  buf = start < buf.length ? Buffer.from(buf.subarray(start)) : Buffer.alloc(0);
+});
+`;
+
+async function runTests() {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-pi-test-"));
+  const mockScript = path.join(tmpDir, "mock-pi.mjs");
+  await fs.writeFile(mockScript, MOCK_CHILD_SOURCE, "utf8");
+
+  // 1. 验证 preparePiGatewayAgentDir 零密钥落盘与软链复用
+  const baseAgentDir = path.join(tmpDir, "base-pi-agent");
+  const overlayDir = path.join(tmpDir, "overlay-pi-agent");
+  await fs.mkdir(baseAgentDir, {recursive: true});
+  await fs.writeFile(path.join(baseAgentDir, "settings.json"), '{"theme":"dark"}', "utf8");
+  const secretToken = "sk-live-secret-should-never-touch-disk";
+  const prepared = await preparePiGatewayAgentDir({
+    baseAgentDir,
+    overlayDir,
+    providerInfo: {id: "prov-1", name: "My Gateway", apiType: "openai-responses", models: ["gpt-5"]},
+    gatewayConfig: {port: 49999, token: secretToken},
+    sessionId: "s-1",
+    modelId: "gpt-5",
+  });
+  const modelsJsonRaw = await fs.readFile(path.join(prepared.overlayDir, "models.json"), "utf8");
+  assert.ok(!modelsJsonRaw.includes(secretToken), "models.json must never contain raw gateway token");
+  assert.ok(modelsJsonRaw.includes("SOLBRAID_GATEWAY_TOKEN"), "models.json must reference SOLBRAID_GATEWAY_TOKEN env");
+  const linkedSettings = await fs.readFile(path.join(prepared.overlayDir, "settings.json"), "utf8");
+  assert.equal(linkedSettings, '{"theme":"dark"}');
+
+  // 2. 启动 PiRpcDriver 对接 mock Pi RPC 子进程
+  const events = [];
+  const driver = new PiRpcDriver({
+    agentId: "pi",
+    manifest: {launch: {command: process.execPath, args: [mockScript]}},
+    env: {...process.env},
+    cwd: tmpDir,
+    sessionId: "sol-pi-1",
+    sessionDir: path.join(tmpDir, "sessions"),
+    onEvent: e => events.push(e),
+    onPermissionRequest: async () => ({outcome: {outcome: "selected", optionId: "allow"}}),
+  });
+
+  await driver.start();
+  assert.equal(driver.availableModels.length, 2);
+  assert.equal(driver.availableModels[0].modelId, "openai/gpt-5");
+  assert.equal(driver.availableCommands.length, 2);
+  const cfgOpts = driver.getConfigOptions();
+  assert.ok(cfgOpts.some(o => o.id === "thought_level" && o.currentValue === "medium"));
+  assert.ok(cfgOpts.some(o => o.id === "steering_mode" && o.currentValue === "one-at-a-time"));
+
+  // 3. 验证 LF-only 分帧（含 U+2028/U+2029）、思考块、工具 diff 与 usage
+  const res1 = await driver.prompt("sol-pi-1", "hello");
+  assert.equal(res1.text, "alpha\u2028beta\u2029gamma");
+  assert.equal(res1.contextUsage?.used, 1234);
+  assert.ok(events.some(e => e.update?.sessionUpdate === "agent_thought_chunk" && e.update.content?.text === "plan-step"));
+  assert.ok(events.some(e => e.update?.sessionUpdate === "tool_call_update" && e.update.content?.[0]?.type === "diff" && e.update.content?.[0]?.path === "src/app.js"));
+
+  // 4. 验证运行时原生 steer（中途引导）
+  const p2 = driver.prompt("sol-pi-1", "wait-for-steer");
+  await new Promise(r => setTimeout(r, 80));
+  await driver.steer("switch to plan B");
+  const res2 = await p2;
+  assert.equal(res2.text, "working [steered:switch to plan B]");
+
+  // 5. 验证 extension_ui_request confirm 双向回调
+  const res3 = await driver.prompt("sol-pi-1", "ask-confirm");
+  assert.equal(res3.text, "confirmed-ok");
+
+  // 6. 验证 setModel / setConfigOption / compact / followUp / clearQueue / auto_compaction / auto_retry / fork / tree
+  await driver.setModel("sol-pi-1", "anthropic/claude-sonnet-4-6");
+  assert.equal(driver.currentModelId(), "anthropic/claude-sonnet-4-6");
+  await driver.setConfigOption("sol-pi-1", "thought_level", "xhigh");
+  assert.equal(driver.getConfigOptions().find(o => o.id === "thought_level")?.currentValue, "xhigh");
+  await driver.setConfigOption("sol-pi-1", "auto_compaction", "off");
+  assert.equal(driver.getConfigOptions().find(o => o.id === "auto_compaction")?.currentValue, "off");
+  await driver.setConfigOption("sol-pi-1", "auto_retry", "off");
+  assert.equal(driver.getConfigOptions().find(o => o.id === "auto_retry")?.currentValue, "off");
+  await driver.followUp("next step");
+  await driver.clearQueue();
+  const compactRes = await driver.compact();
+  assert.ok(String(compactRes.summary || "").includes("已压缩"));
+  const forkMsgs = await driver.getForkMessages();
+  assert.equal(forkMsgs.length, 1);
+  const forkRes = await driver.forkSession("e-1");
+  assert.equal(forkRes.sessionId, "/tmp/pi-fork-e-1.jsonl");
+  const tree = await driver.getTree();
+  assert.equal(tree.leafId, "e-1");
+  const msgs = await driver.getMessages();
+  assert.equal(msgs.length, 1);
+  const bash1 = await driver.runBash("git status");
+  assert.equal(bash1.output, "ran:git status");
+  const bash2 = await driver.runBash("pwd", {excludeFromContext: true});
+  assert.equal(bash2.output, "ran:pwd:silent");
+
+  await driver.close();
+
+  // 7. 验证 ACP 形状兼容层（agent-hub 以会话方式驱动 Pi）
+  const acpEvents = [];
+  const acpDriver = new PiRpcDriver({
+    agentId: "pi",
+    manifest: {launch: {command: process.execPath, args: [mockScript]}},
+    env: {...process.env},
+    cwd: tmpDir,
+    sessionId: "sol-pi-2",
+    onEvent: event => acpEvents.push(event),
+    onPermissionRequest: async () => ({outcome: {outcome: "selected", optionId: "allow"}}),
+  });
+  const acpMeta = await acpDriver.newSession(tmpDir, [], []);
+  assert.equal(acpMeta.sessionId, "pi-sess-1");
+  assert.ok(acpMeta.configOptions.some(option => option.id === "model" && option.options.length === 2), "ACP meta exposes model options");
+  assert.deepEqual(acpMeta.modes, {availableModes: [], currentModeId: null});
+  const blockResult = await acpDriver.prompt("pi-sess-1", [{type: "text", text: "hello"}], {stallTimeoutMs: 20_000});
+  assert.equal(blockResult.text, "alpha\u2028beta\u2029gamma");
+  assert.equal(blockResult.contextUsage?.used, 1234);
+  assert.equal(blockResult.usage.total_tokens, 170);
+  await acpDriver.prompt("pi-sess-1", [{type: "text", text: "bash-tool"}], {stallTimeoutMs: 20_000});
+  assert.ok(
+    acpEvents.some(event => event.update?.toolCallId === "tc-bash" && event.update?._meta?.terminal_exit?.exit_code === 0),
+    "bash completion forwards the terminal exit code",
+  );
+  const pendingPrompt = acpDriver.prompt("pi-sess-1", [{type: "text", text: "wait-for-steer"}], {stallTimeoutMs: 20_000});
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await acpDriver.cancel("pi-sess-1", {graceMs: 5000});
+  const cancelledResult = await pendingPrompt;
+  assert.equal(cancelledResult.stopReason, "cancelled", "ACP cancel resolves the active turn as cancelled");
+  acpDriver.close();
+
+  // 8. 验证 agent-config.mjs 支持 Pi（及克隆 ID）且 Codex 包含 .codex/plugins
+  const fakeHome = path.join(tmpDir, "fake-home");
+  await fs.mkdir(path.join(fakeHome, ".pi", "agent", "extensions"), {recursive: true});
+  await fs.mkdir(path.join(fakeHome, ".pi", "agent", "skills", "demo-skill"), {recursive: true});
+  await fs.mkdir(path.join(fakeHome, ".pi", "agent", "prompts"), {recursive: true});
+  await fs.writeFile(path.join(fakeHome, ".pi", "agent", "settings.json"), JSON.stringify({packages: ["npm:@earendil-works/pi-demo"]}), "utf8");
+  await fs.writeFile(path.join(fakeHome, ".pi", "agent", "mcp.json"), JSON.stringify({mcpServers: {demoMcp: {command: "node", args: ["srv.js"], exposure: "direct"}}}), "utf8");
+  await fs.writeFile(path.join(fakeHome, ".pi", "agent", "extensions", "my-ext.ts"), "export default function(){}\n", "utf8");
+  await fs.writeFile(path.join(fakeHome, ".pi", "agent", "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndescription: Pi demo skill\n---\nHello\n", "utf8");
+  await fs.writeFile(path.join(fakeHome, ".pi", "agent", "prompts", "review.md"), "---\ndescription: Review changes\n---\nReview\n", "utf8");
+
+  const cfgStore = createAgentConfigStore(fakeHome);
+  const piCfgList = await cfgStore.list({agentId: "pi", scope: "global"});
+  assert.ok(piCfgList.files.some(f => f.file === ".pi/agent/settings.json" && f.exists));
+  assert.ok(piCfgList.files.some(f => f.file === ".pi/agent/extensions/my-ext.ts" && f.exists));
+  const piCloneCfgList = await cfgStore.list({agentId: "pi_work", scope: "global"});
+  assert.ok(piCloneCfgList.files.some(f => f.file === ".pi/agent/mcp.json" && f.exists));
+  const codexCfgList = await cfgStore.list({agentId: "codex", scope: "global"});
+  assert.ok(codexCfgList.directories.includes(".codex/plugins"));
+
+  // 9. 验证 inspectAgentEcosystem 完整发现 Pi 技能、MCP、扩展包、本地扩展与提示词模板
+  const piEco = await inspectAgentEcosystem({agentId: "pi", cwd: tmpDir, home: fakeHome});
+  assert.ok(piEco.skills.some(s => s.name === "demo-skill"));
+  assert.ok(piEco.mcpServers.some(m => m.name === "demoMcp" && m.exposure === "direct"));
+  assert.ok(piEco.piPackages.some(p => p.source === "npm:@earendil-works/pi-demo"));
+  assert.ok(piEco.piExtensions.some(e => e.name === "my-ext.ts"));
+  assert.ok(piEco.piPrompts.some(p => p.name === "review"));
+
+  // 10. 回归校验：agent-hub.mjs 中 agents/install 与 agents/uninstall 不得与外层 handleRequest 重复抢锁自死锁
+  const hubSrc = await fs.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
+  const installCaseIdx = hubSrc.indexOf('case "agents/install":');
+  const uninstallCaseIdx = hubSrc.indexOf('case "agents/uninstall":');
+  const cliStatusIdx = hubSrc.indexOf('case "cli/status":');
+  assert.ok(installCaseIdx > 0 && uninstallCaseIdx > installCaseIdx && cliStatusIdx > uninstallCaseIdx);
+  const installCaseBody = hubSrc.slice(installCaseIdx, uninstallCaseIdx);
+  const uninstallCaseBody = hubSrc.slice(uninstallCaseIdx, cliStatusIdx);
+  assert.ok(!installCaseBody.includes("if (packageOperation) throw"), "agents/install must not self-deadlock on outer packageOperation");
+  assert.ok(!uninstallCaseBody.includes("if (packageOperation) throw"), "agents/uninstall must not self-deadlock on outer packageOperation");
+  assert.ok(installCaseBody.includes("DOWNLOADABLE_AGENT_IDS"), "agents/install must stay scoped to downloadable agents");
+  assert.ok(hubSrc.includes("path.dirname(process.execPath)"), "EXTRA_BINS must include node/npm execPath directory");
+
+  await fs.rm(tmpDir, {recursive: true, force: true});
+  console.log("test-pi-rpc-driver: ALL PASSED");
+}
+
+runTests().catch(err => {
+  console.error("test-pi-rpc-driver FAILED:", err);
+  process.exit(1);
+});

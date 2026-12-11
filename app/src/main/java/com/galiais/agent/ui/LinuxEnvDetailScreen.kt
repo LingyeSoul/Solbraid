@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -31,8 +32,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,7 +43,10 @@ import com.galiais.agent.engine.LinuxBindMount
 import com.galiais.agent.engine.LinuxDistroCatalog
 import com.galiais.agent.engine.LinuxEnvConfig
 import com.galiais.agent.engine.LinuxManagedService
+import com.galiais.agent.ui.ds.solVerticalScrollFade
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
+import com.galiais.agent.engine.linuxLoginHint
+import com.galiais.agent.engine.linuxLoginName
 import kotlinx.coroutines.launch
 
 @Composable
@@ -56,7 +60,7 @@ fun LinuxEnvDetailScreen(
     val settings by app.settings.state.collectAsState()
     val envStates by app.linuxEnvs.states.collectAsState()
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val persisted = remember(settings.linuxEnvs, envId) { app.linuxEnvs.getEnv(envId) }
     val runtimeState = envStates[envId]
 
@@ -78,6 +82,10 @@ fun LinuxEnvDetailScreen(
     var prootArgsText by remember(persisted) { mutableStateOf(persisted.tuning.prootExtraArgs.joinToString("\n")) }
 
     fun saveAll() {
+        if (!linuxLoginName.matches(draft.tuning.defaultUser)) {
+            app.conversations.notify(linuxLoginHint)
+            return
+        }
         val envMap = linkedMapOf<String, String>()
         envVarsText.lineSequence().forEach { line ->
             val i = line.indexOf('=')
@@ -96,7 +104,10 @@ fun LinuxEnvDetailScreen(
             ),
             distroOps = draft.distroOps.copy(envVars = envMap),
         )
-        draft = app.linuxEnvs.saveEnvConfig(merged)
+        draft = runCatching { app.linuxEnvs.saveEnvConfig(merged) }.getOrElse {
+            app.conversations.notify(it.message ?: "保存失败")
+            return
+        }
         app.conversations.notify("已保存 ${draft.name}")
     }
 
@@ -129,8 +140,13 @@ fun LinuxEnvDetailScreen(
             }
             Hairline()
             KeepAliveTabHost(activeTab = tab, modifier = Modifier.fillMaxSize()) { active ->
+                val scrollState = rememberScrollState()
                 Column(
-                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .solVerticalScrollFade(scrollState)
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
                 ) {
                     when (active) {
@@ -144,8 +160,10 @@ fun LinuxEnvDetailScreen(
                             onDraftChange = { draft = it },
                             onSave = ::saveAll,
                             onCopyRecipe = {
-                                clipboard.setText(AnnotatedString(app.linuxEnvs.exportRecipeJson(draft.id)))
-                                app.conversations.notify("已复制不含敏感凭据的环境配方")
+                                scope.launch {
+                                    clipboard.setClipEntry(ClipData.newPlainText("env_recipe", app.linuxEnvs.exportRecipeJson(draft.id)).toClipEntry())
+                                    app.conversations.notify("已复制不含敏感凭据的环境配方")
+                                }
                             },
                             onRequestDelete = { confirmDelete = true },
                         )
@@ -161,7 +179,7 @@ fun LinuxEnvDetailScreen(
                             onNewGuest = { newMountGuest = it },
                             newRo = newMountRo,
                             onNewRo = { newMountRo = it },
-                            onDraftChange = { draft = it; app.linuxEnvs.saveEnvConfig(it) },
+                            onDraftChange = { draft = it; if (linuxLoginName.matches(it.tuning.defaultUser)) runCatching { app.linuxEnvs.saveEnvConfig(it) }.onFailure { e -> app.conversations.notify(e.message ?: "保存失败") } },
                         )
                         2 -> LinuxEnvNetworkTab(
                             draft = draft,
@@ -172,7 +190,7 @@ fun LinuxEnvDetailScreen(
                             onDraftChange = { draft = it },
                             onApply = {
                                 saveAll()
-                                scope.launch {
+                                if (linuxLoginName.matches(draft.tuning.defaultUser)) scope.launch {
                                     runCatching { app.linuxEnvs.applyNetworkConfig(draft.id) }
                                         .onSuccess { app.conversations.notify("已写入网络配置") }
                                         .onFailure { app.conversations.notify("应用失败：${it.message}") }
@@ -498,7 +516,9 @@ private fun LinuxEnvMountsTab(
             Hairline()
             GaliaisTextField(value = newHost, onValueChange = onNewHost, label = { Text("宿主机路径") }, placeholder = { Text("如 /sdcard/Download") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             GaliaisTextField(value = newGuest, onValueChange = onNewGuest, label = { Text("容器内路径") }, placeholder = { Text("如 /mnt/download") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
-            SettingsToggleRow(
+            if (draft.backend == RUNTIME_MODE_PROOT) {
+                Text("PRoot 仅支持读写挂载。需要内核级只读保护时请选择 Root 模式。")
+            } else SettingsToggleRow(
                 title = "只读挂载",
                 subtitle = "禁止容器内向该路径写入或删除文件",
                 checked = newRo,
@@ -508,7 +528,7 @@ private fun LinuxEnvMountsTab(
                 text = "添加挂载规则",
                 enabled = newHost.startsWith("/") && newGuest.startsWith("/"),
                 onClick = {
-                    onDraftChange(draft.copy(mounts = draft.mounts + LinuxBindMount(hostPath = newHost.trim(), guestPath = newGuest.trim(), readOnly = newRo)))
+                    onDraftChange(draft.copy(mounts = draft.mounts + LinuxBindMount(hostPath = newHost.trim(), guestPath = newGuest.trim(), readOnly = newRo && draft.backend != RUNTIME_MODE_PROOT)))
                     onNewHost(""); onNewGuest("")
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -528,7 +548,7 @@ private fun LinuxEnvMountsTab(
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("${m.hostPath} → ${m.guestPath}", style = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono), color = G.ink)
                         Text(
-                            "${if (m.readOnly) "只读" else "读写"} · ${m.label.ifBlank { "自定义目录" }}",
+                            "${if (m.readOnly && draft.backend == RUNTIME_MODE_PROOT) "PRoot 不支持只读" else if (m.readOnly) "只读" else "读写"} · ${m.label.ifBlank { "自定义目录" }}",
                             style = MaterialTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )
@@ -617,6 +637,7 @@ private fun LinuxEnvKernelTab(
                 GaliaisTextField(value = draft.tuning.defaultUser, onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(defaultUser = it))) }, label = { Text("默认用户") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
                 GaliaisTextField(value = draft.tuning.uid.toString(), onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(uid = it.toIntOrNull() ?: 1000))) }, label = { Text("UID") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
             }
+            if (!linuxLoginName.matches(draft.tuning.defaultUser)) Text(linuxLoginHint, color = MaterialTheme.colorScheme.error)
             GaliaisTextField(value = draft.tuning.loginShell, onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(loginShell = it))) }, label = { Text("默认 Shell") }, placeholder = { Text("如 /bin/bash、/bin/zsh、/bin/ash") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             Hairline()
             SettingsToggleRow(
@@ -718,6 +739,13 @@ private fun LinuxEnvDistroOpsTab(
 ) {
     val scope = rememberCoroutineScope()
     val pm = LinuxDistroCatalog.pkgManagerFor(draft.distroId)
+    fun saveServices(next: LinuxEnvConfig) {
+        onDraftChange(next)
+        if (linuxLoginName.matches(next.tuning.defaultUser)) {
+            runCatching { app.linuxEnvs.saveEnvConfig(next) }
+                .onFailure { app.conversations.notify(it.message ?: "保存失败") }
+        }
+    }
 
     SectionHeader(title = "软件源与包管理 · $pm") {
         CompactActionButton(
@@ -800,7 +828,7 @@ private fun LinuxEnvDistroOpsTab(
                 enabled = newSvcName.isNotBlank() && newSvcCmd.isNotBlank(),
                 onClick = {
                     val next = draft.copy(distroOps = draft.distroOps.copy(services = draft.distroOps.services + LinuxManagedService(name = newSvcName.trim(), command = newSvcCmd.trim())))
-                    onDraftChange(next); app.linuxEnvs.saveEnvConfig(next); onNewSvcName(""); onNewSvcCmd("")
+                    saveServices(next); onNewSvcName(""); onNewSvcCmd("")
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -819,7 +847,7 @@ private fun LinuxEnvDistroOpsTab(
                     })
                     IconButton(onClick = {
                         val next = draft.copy(distroOps = draft.distroOps.copy(services = draft.distroOps.services.filterNot { it.id == svc.id }))
-                        onDraftChange(next); app.linuxEnvs.saveEnvConfig(next)
+                        saveServices(next)
                     }, modifier = Modifier.size(34.dp)) {
                         Icon(GaliaisIcons.Trash, contentDescription = "删除服务", tint = G.danger, modifier = Modifier.size(17.dp))
                     }

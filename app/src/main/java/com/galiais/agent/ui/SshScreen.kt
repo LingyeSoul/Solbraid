@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -57,6 +58,7 @@ import com.galiais.agent.engine.SshHostConfig
 import com.galiais.agent.engine.SshTunnelPreset
 import com.galiais.agent.engine.WorkspaceFiles
 import com.galiais.agent.engine.ssh.TermSessionStatus
+import com.galiais.agent.ui.ds.solLazyListEdgeFade
 import kotlinx.coroutines.launch
 
 internal fun reconcileHostGroupFilter(selectedGroup: String, availableGroups: List<String>): String =
@@ -243,75 +245,74 @@ fun SshScreen(
         }
         HeaderProgressSlot(refreshing)
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = D.space(14.dp),
-                end = D.space(14.dp),
-                top = D.space(8.dp),
-                bottom = 24.dp + LocalFloatingNavBottomInset.current,
-            ),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = D.space(14.dp),
+                    end = D.space(14.dp),
+                    top = D.space(8.dp),
+                    bottom = D.space(6.dp),
+                ),
             verticalArrangement = Arrangement.spacedBy(D.space(8.dp)),
         ) {
             if (liveSessions.isNotEmpty()) {
-                item(key = "ssh-live-sessions") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(D.shape(12.dp))
-                            .background(G.surface)
-                            .border(0.75.dp, G.border, D.shape(12.dp))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(D.shape(12.dp))
+                        .background(G.surface)
+                        .border(0.75.dp, G.border, D.shape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "活跃 ${liveSessions.size}/8",
+                        fontFamily = Mono,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = G.inkMuted,
+                    )
+                    LazyRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            "活跃 ${liveSessions.size}/8",
-                            fontFamily = Mono,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = G.inkMuted,
-                        )
-                        LazyRow(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            items(liveSessions, key = { it.id }, contentType = { "live-session" }) { sess ->
-                                val st by sess.status.collectAsState()
-                                val dotColor = when (st) {
-                                    TermSessionStatus.CONNECTING -> G.warning
-                                    TermSessionStatus.RUNNING -> G.success
-                                    else -> G.danger
-                                }
-                                val statusVisual = when (st) {
-                                    TermSessionStatus.CONNECTING -> StatusVisual.RUNNING
-                                    TermSessionStatus.RUNNING -> StatusVisual.SUCCESS
-                                    else -> StatusVisual.DANGER
-                                }
-                                Row(
+                        items(liveSessions, key = { it.id }, contentType = { "live-session" }) { sess ->
+                            val st by sess.status.collectAsState()
+                            val dotColor = when (st) {
+                                TermSessionStatus.CONNECTING -> G.warning
+                                TermSessionStatus.RUNNING -> G.success
+                                else -> G.danger
+                            }
+                            val statusVisual = when (st) {
+                                TermSessionStatus.CONNECTING -> StatusVisual.RUNNING
+                                TermSessionStatus.RUNNING -> StatusVisual.SUCCESS
+                                else -> StatusVisual.DANGER
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(D.shape(8.dp))
+                                    .background(G.surfaceSubtle)
+                                    .border(0.75.dp, G.border, D.shape(8.dp))
+                                    .clickable { onOpenTerminalSession(sess.id) }
+                                    .padding(start = 7.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                StatusGlyph(visual = statusVisual, color = dotColor, size = 12.5.dp)
+                                Text(if (sess.isSsh) "SSH" else "LOCAL", fontFamily = Mono, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = if (sess.isSsh) G.accent else G.success)
+                                Text(sess.title, fontFamily = Mono, fontSize = 11.sp, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 110.dp))
+                                Box(
                                     modifier = Modifier
-                                        .clip(D.shape(8.dp))
-                                        .background(G.surfaceSubtle)
-                                        .border(0.75.dp, G.border, D.shape(8.dp))
-                                        .clickable { onOpenTerminalSession(sess.id) }
-                                        .padding(start = 7.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .clickable(role = Role.Button) { app.envSsh.nativeTerminals.closeSession(sess.id) }
+                                        .semantics { contentDescription = "关闭会话 ${sess.title}" },
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    StatusGlyph(visual = statusVisual, color = dotColor, size = 12.5.dp)
-                                    Text(if (sess.isSsh) "SSH" else "LOCAL", fontFamily = Mono, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = if (sess.isSsh) G.accent else G.success)
-                                    Text(sess.title, fontFamily = Mono, fontSize = 11.sp, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 110.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .size(28.dp)
-                                            .clip(CircleShape)
-                                            .clickable(role = Role.Button) { app.envSsh.nativeTerminals.closeSession(sess.id) }
-                                            .semantics { contentDescription = "关闭会话 ${sess.title}" },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(11.dp))
-                                    }
+                                    Icon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(11.dp))
                                 }
                             }
                         }
@@ -320,42 +321,53 @@ fun SshScreen(
             }
 
             if (!runtime.ready) {
-                item(key = "ssh-runtime-notice", contentType = "notice") {
-                    CrispCard(background = G.surfaceSubtle, padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("原生 SSH 引擎已就绪", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = G.ink)
-                                Text("SSH 终端、SFTP、-L/-R 隧道与密钥可直接运行；本地终端需启动 Linux 环境。", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
-                            }
-                            CompactActionButton("启动环境", primary = true, enabled = runtime.bound && !runtime.busy, onClick = app.runtime::start)
+                CrispCard(background = G.surfaceSubtle, padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("原生 SSH 引擎已就绪", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = G.ink)
+                            Text("SSH 终端、SFTP、-L/-R 隧道与密钥可直接运行；本地终端需启动 Linux 环境。", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
                         }
+                        CompactActionButton("启动环境", primary = true, enabled = runtime.bound && !runtime.busy, onClick = app.runtime::start)
                     }
                 }
             }
 
-            item(key = "ssh-sections", contentType = "sections") {
-                Column(verticalArrangement = Arrangement.spacedBy(D.space(8.dp))) {
-                    PluginSlotBannerColumn(
-                        app = app,
-                        slotName = "ssh.banner",
-                        cwd = settings.defaultCwd,
-                        onOpenSurface = { pid, sid -> openingPluginSurface = pid to sid },
-                        onOpenPanel = { pid, art -> openingPluginPanel = pid to art },
-                    )
-                    SegmentedPillBar(
-                        options = listOf(
-                            "hosts" to "主机 (${hosts.size})",
-                            "agents" to "远连 (${remoteConnState.endpoints.size})",
-                            "tunnels" to "隧道 (${activeTunnels.size}/${savedTunnels.size})",
-                            "keys" to "密钥 (${keys.size})",
-                        ),
-                        selected = section,
-                        onSelect = { section = it },
-                    )
-                }
-            }
+            PluginSlotBannerColumn(
+                app = app,
+                slotName = "ssh.banner",
+                cwd = settings.defaultCwd,
+                onOpenSurface = { pid, sid -> openingPluginSurface = pid to sid },
+                onOpenPanel = { pid, art -> openingPluginPanel = pid to art },
+            )
+            SegmentedPillBar(
+                options = listOf(
+                    "hosts" to "主机 (${hosts.size})",
+                    "agents" to "远连 (${remoteConnState.endpoints.size})",
+                    "tunnels" to "隧道 (${activeTunnels.size}/${savedTunnels.size})",
+                    "keys" to "密钥 (${keys.size})",
+                ),
+                selected = section,
+                onSelect = { section = it },
+            )
+        }
 
-            when (section) {
+        KeepAliveTabHost(
+            activeTab = section,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) { activeSection ->
+            val listState = rememberLazyListState()
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().solLazyListEdgeFade(listState),
+                contentPadding = PaddingValues(
+                    start = D.space(14.dp),
+                    end = D.space(14.dp),
+                    top = D.space(2.dp),
+                    bottom = 24.dp + LocalFloatingNavBottomInset.current,
+                ),
+                verticalArrangement = Arrangement.spacedBy(D.space(8.dp)),
+            ) {
+                when (activeSection) {
                 "agents" -> {
                     item(key = "ssh-remote-agents", contentType = "remote-panel") {
                         RemoteConnectionsPanel(
@@ -568,7 +580,7 @@ fun SshScreen(
                                                     icon = GaliaisIcons.Edit,
                                                     onClick = { hostMenu = false; editingHost = host },
                                                 )
-                                                Hairline(Modifier.padding(vertical = 2.dp))
+                                                MenuDivider()
                                                 GaliaisMenuRow(
                                                     title = "删除主机",
                                                     icon = GaliaisIcons.Trash,
@@ -849,6 +861,7 @@ fun SshScreen(
                         }
                     }
                 }
+            }
             }
         }
     }

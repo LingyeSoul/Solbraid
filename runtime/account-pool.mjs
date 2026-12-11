@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import {createHash, randomUUID} from "node:crypto";
-import {execFile, execFileSync} from "node:child_process";
+import {execFile, execFileSync, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {readCodexSessionTelemetry} from "./session-telemetry.mjs";
 
@@ -26,6 +26,203 @@ export function cleanAccountText(value) {
 function cleanNullableText(value) {
   const s = cleanAccountText(value);
   return s || null;
+}
+
+export function normalizeAccountTier(agentId, rawTier, extra = {}) {
+  const id = String(agentId || "").trim().toLowerCase();
+  const raw = cleanAccountText(rawTier);
+  const rateLimit = cleanAccountText(extra?.rateLimitTier);
+  const combined = `${raw} ${rateLimit}`.trim().toLowerCase();
+  if (!combined) return null;
+
+  if (id === "antigravity") {
+    if (/(?:^|[\s_-])g1[-_]?ultra|\bultra\b/i.test(combined)) return "Ultra";
+    if (/(?:^|[\s_-])g1[-_]?pro|google\s*ai\s*pro|\bpro\b/i.test(combined)) return "Pro";
+    if (/\benterprise\b/i.test(combined)) return "Enterprise";
+    if (/\bstandard\b/i.test(combined)) return "Standard";
+    if (/\bfree(?:[-_\s]?tier)?\b|\blegacy[-_\s]?tier\b/i.test(combined)) return "Free";
+    if (/^(?:antigravity|gemini|none|unknown|default)$/i.test(raw)) return null;
+    return raw || null;
+  }
+  if (id === "claude") {
+    if (/\bmax\b|_max_/i.test(combined)) {
+      if (/\b20x\b|_20x\b/i.test(combined)) return "Max 20x";
+      if (/\b5x\b|_5x\b/i.test(combined)) return "Max 5x";
+      return "Max";
+    }
+    if (/\bpro\b|_pro\b/i.test(combined)) return "Pro";
+    if (/\bteam\b|_team\b/i.test(combined)) return "Team";
+    if (/\benterprise\b/i.test(combined)) return "Enterprise";
+    if (/\bfree\b/i.test(combined)) return "Free";
+    if (/^(?:default_claude_ai|default|none|unknown)$/i.test(raw)) return null;
+    return raw || null;
+  }
+  if (id === "codex") {
+    if (/\bpro\b/i.test(combined)) return "Pro";
+    if (/\bplus\b/i.test(combined)) return "Plus";
+    if (/\bteam\b/i.test(combined)) return "Team";
+    if (/\benterprise\b/i.test(combined)) return "Enterprise";
+    if (/\bedu\b/i.test(combined)) return "Edu";
+    if (/\bfree\b/i.test(combined)) return "Free";
+    if (/^(?:none|unknown|default)$/i.test(raw)) return null;
+    return raw || null;
+  }
+  return raw || null;
+}
+
+export function extractAntigravityTier(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const cmdData = payload?.command?.data && typeof payload.command.data === "object" ? payload.command.data : null;
+  const userStatus = payload?.userStatus && typeof payload.userStatus === "object" ? payload.userStatus : null;
+  const roots = [payload, cmdData, userStatus].filter(Boolean);
+  const candidates = [];
+  for (const r of roots) {
+    // Google Cloud Code consumer accounts report currentTier="free-tier" while storing Google AI Ultra/Pro in paidTier.
+    const paid = r.paidTier || r.paid_tier;
+    if (paid && typeof paid === "object") {
+      candidates.push(paid.id, paid.name, paid.description);
+    } else if (typeof paid === "string") {
+      candidates.push(paid);
+    }
+    const userTier = r.userTier || r.user_tier;
+    if (userTier && typeof userTier === "object") {
+      candidates.push(userTier.id, userTier.name);
+    } else if (typeof userTier === "string") {
+      candidates.push(userTier);
+    }
+    const planInfo = r.planStatus?.planInfo || r.plan_status?.plan_info || r.planInfo || r.plan_info;
+    if (planInfo && typeof planInfo === "object") {
+      candidates.push(planInfo.teamsTier, planInfo.teams_tier, planInfo.planName, planInfo.plan_name, planInfo.tier);
+    }
+    candidates.push(r.subscriptionTier, r.subscription_tier, r.tier, r.planName, r.plan_name, r.plan);
+    const cur = r.currentTier || r.current_tier;
+    if (cur && typeof cur === "object") {
+      candidates.push(cur.id, cur.name);
+    } else if (typeof cur === "string") {
+      candidates.push(cur);
+    }
+  }
+  for (const raw of candidates) {
+    const normalized = normalizeAccountTier("antigravity", raw);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+function readAntigravityAccessToken(home = process.env.HOME || os.homedir()) {
+  const specs = getAgentCredentialFiles("antigravity", home).filter(s => s.primary);
+  for (const spec of specs) {
+    if (!fs.existsSync(spec.path)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(spec.path, "utf8"));
+      let tokObj = parsed;
+      if (parsed?.token && typeof parsed.token === "object" && !Array.isArray(parsed.token)) {
+        tokObj = parsed.token;
+      } else if (typeof parsed?.token === "string" && parsed.token.trim().startsWith("{")) {
+        try { tokObj = JSON.parse(parsed.token); } catch {}
+      }
+      const accessToken = cleanAccountText(tokObj?.access_token || tokObj?.accessToken || parsed?.access_token || parsed?.accessToken);
+      if (accessToken) return accessToken;
+    } catch {}
+  }
+  return "";
+}
+
+function curlPostJsonWithStdinHeaders({url, headers, body, env, timeoutMs = 10_000}) {
+  return new Promise((resolve, reject) => {
+    const maxSec = Math.max(2, Math.ceil(timeoutMs / 1000));
+    const child = spawn("curl", ["-fsS", "--max-time", String(maxSec), "-K", "-"], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      try { child.kill("SIGTERM"); } catch {}
+    }, timeoutMs + 1500);
+    timer.unref?.();
+    child.stdout.on("data", chunk => { if (stdout.length < 512 * 1024) stdout += chunk.toString("utf8"); });
+    child.stderr.on("data", chunk => { if (stderr.length < 4096) stderr += chunk.toString("utf8"); });
+    child.once("error", err => { clearTimeout(timer); reject(err); });
+    child.once("close", code => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout);
+      else reject(new Error(stderr.trim() || `curl exit ${code}`));
+    });
+    const escapeCfg = (s) => String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/[\r\n]/g, "");
+    const lines = [
+      `url = "${escapeCfg(url)}"`,
+      'request = "POST"',
+      ...Object.entries(headers || {}).map(([k, v]) => `header = "${escapeCfg(`${k}: ${v}`)}"`),
+      `data = "${escapeCfg(body)}"`,
+    ];
+    child.stdin.end(lines.join("\n") + "\n");
+  });
+}
+
+export async function fetchAntigravitySubscriptionTier({
+  home = process.env.HOME || os.homedir(),
+  env = process.env,
+  timeoutMs = 10_000,
+  accessToken = "",
+  endpoints = [
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+  ],
+  fetcher = null,
+} = {}) {
+  const token = cleanAccountText(accessToken) || readAntigravityAccessToken(home);
+  if (!token) return null;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+    "User-Agent": "antigravity/1.5.27",
+  };
+  const body = JSON.stringify({metadata: {ideType: "ANTIGRAVITY"}});
+  const hasProxy = Boolean(
+    env?.HTTPS_PROXY || env?.https_proxy || env?.ALL_PROXY || env?.all_proxy || env?.HTTP_PROXY || env?.http_proxy,
+  );
+  for (const url of endpoints) {
+    let parsed = null;
+    try {
+      if (typeof fetcher === "function") {
+        const res = await fetcher(url, {method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs)});
+        if (!res?.ok) continue;
+        parsed = await res.json();
+      } else if (hasProxy) {
+        try {
+          const text = await curlPostJsonWithStdinHeaders({url, headers, body, env, timeoutMs});
+          parsed = JSON.parse(text);
+        } catch {
+          const res = await fetch(url, {method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs)});
+          if (!res.ok) continue;
+          parsed = await res.json();
+        }
+      } else {
+        try {
+          const res = await fetch(url, {method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs)});
+          if (!res.ok) continue;
+          parsed = await res.json();
+        } catch {
+          const text = await curlPostJsonWithStdinHeaders({url, headers, body, env, timeoutMs});
+          parsed = JSON.parse(text);
+        }
+      }
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const tier = extractAntigravityTier(parsed);
+    if (tier) {
+      return {
+        tier,
+        rawTierId: cleanNullableText(parsed?.paidTier?.id || parsed?.currentTier?.id),
+        rawTierName: cleanNullableText(parsed?.paidTier?.name || parsed?.currentTier?.name),
+        isWorkspaceUser: Boolean(parsed?.isWorkspaceUser),
+      };
+    }
+  }
+  return null;
 }
 
 function parseExpiryMs(raw) {
@@ -98,6 +295,7 @@ export function inspectLiveAgentCredential(agentId, home = process.env.HOME || o
   let hasPrimary = false;
   let email = "";
   let planType = "";
+  let rateLimitTier = "";
   let authMethod = "none";
   let rtSeed = "";
   let tokenExpiresAt = null;
@@ -152,13 +350,14 @@ export function inspectLiveAgentCredential(agentId, home = process.env.HOME || o
         if (exp && (!tokenExpiresAt || exp > tokenExpiresAt)) tokenExpiresAt = exp;
         const idJwt = decodeJwtPayload(tokObj?.id_token || parsed?.id_token || "");
         if (!email && idJwt?.email) email = cleanAccountText(idJwt.email);
-        if (!planType) planType = cleanAccountText(parsed.tier || parsed.plan || parsed.planName);
+        if (!planType) planType = cleanAccountText(extractAntigravityTier(parsed) || parsed.tier || parsed.plan || parsed.planName);
       } else if (id === "claude") {
         const oauth = parsed?.claudeAiOauth || parsed;
         if (oauth?.accessToken || oauth?.refreshToken) {
           hasPrimary = true;
           authMethod = "claude.ai";
           planType = planType || cleanAccountText(oauth.subscriptionType || oauth.rateLimitTier);
+          rateLimitTier = rateLimitTier || cleanAccountText(oauth.rateLimitTier);
           const rt = cleanAccountText(oauth.refreshToken || oauth.accessToken);
           if (rt && !rtSeed) rtSeed = rt;
           const exp = parseExpiryMs(oauth.expiresAt ?? oauth.expires_at ?? oauth.expiry);
@@ -219,7 +418,7 @@ export function inspectLiveAgentCredential(agentId, home = process.env.HOME || o
   const credHash = sha256Hex(canonical);
   const rtHash = rtSeed ? sha256Hex(`${id}:rt:${rtSeed}`) : credHash;
   const cleanEmail = email.toLowerCase();
-  const cleanPlan = cleanAccountText(planType);
+  const cleanPlan = normalizeAccountTier(id, planType, {rateLimitTier}) || cleanAccountText(planType);
   const tokenExpired = Boolean(tokenExpiresAt && tokenExpiresAt <= Date.now());
 
   return {
@@ -241,47 +440,87 @@ export function inspectLiveAgentCredential(agentId, home = process.env.HOME || o
   };
 }
 
-export function restoreAgentCredentialBundle(agentId, bundle, home = process.env.HOME || os.homedir()) {
-  const id = String(agentId || "").trim().toLowerCase();
-  const specs = getAgentCredentialFiles(id, home);
-  const files = bundle?.files && typeof bundle.files === "object"
-    ? bundle.files
-    : (bundle && typeof bundle === "object" ? bundle : {});
-  let restoredCount = 0;
+function snapshotFile(file) {
+  let stat;
+  try { stat = fs.lstatSync(file); }
+  catch (err) { if (err.code === "ENOENT") return null; throw err; }
+  if (!stat.isFile()) throw new Error("凭据或索引路径不是普通文件：" + file);
+  return {bytes: fs.readFileSync(file), mode: stat.mode & 0o7777};
+}
 
-  for (const spec of specs) {
-    const raw = files[spec.key];
-    if (spec.oauthAccountOnly) {
-      if (!raw) continue;
-      try {
-        const savedOauth = JSON.parse(raw)?.oauthAccount;
-        if (savedOauth && typeof savedOauth === "object") {
-          let existingState = {};
-          if (fs.existsSync(spec.path)) {
-            try { existingState = JSON.parse(fs.readFileSync(spec.path, "utf8")) || {}; } catch {}
-          }
-          existingState.oauthAccount = savedOauth;
-          fs.mkdirSync(path.dirname(spec.path), {recursive: true, mode: 0o700});
-          const tmp = `${spec.path}.${process.pid}.tmp`;
-          fs.writeFileSync(tmp, JSON.stringify(existingState, null, 2) + "\n", {mode: 0o600});
-          fs.renameSync(tmp, spec.path);
-          restoredCount++;
-        }
-      } catch {}
-      continue;
-    }
+function sameFile(a, b) {
+  return a === null || b === null ? a === b : a.mode === b.mode && a.bytes.equals(b.bytes);
+}
 
-    if (typeof raw === "string" && raw.trim()) {
-      fs.mkdirSync(path.dirname(spec.path), {recursive: true, mode: 0o700});
-      const tmp = `${spec.path}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, raw, {mode: 0o600});
-      fs.renameSync(tmp, spec.path);
-      restoredCount++;
-    } else if (fs.existsSync(spec.path)) {
-      try { fs.unlinkSync(spec.path); } catch {}
-    }
+function replaceFile(file, image) {
+  if (!image) {
+    fs.rmSync(file, {force: true});
+    return;
   }
-  return restoredCount > 0;
+  fs.mkdirSync(path.dirname(file), {recursive: true, mode: 0o700});
+  const tmp = file + "." + randomUUID() + ".tmp";
+  try {
+    fs.writeFileSync(tmp, image.bytes, {flag: "wx", mode: 0o600});
+    fs.chmodSync(tmp, image.mode);
+    fs.renameSync(tmp, file);
+  } finally { fs.rmSync(tmp, {force: true}); }
+}
+
+function restoreCredentials(agentId, bundle, home, indexPaths, commit) {
+  const files = bundle?.files ?? bundle ?? {};
+  const specs = getAgentCredentialFiles(agentId, home);
+  const before = new Map();
+  const desired = new Map();
+  let hasPrimary = false;
+  for (const spec of specs) {
+    const original = snapshotFile(spec.path);
+    before.set(spec.path, original);
+    let raw = files[spec.key];
+    if (Object.hasOwn(files, spec.key) && (typeof raw !== "string" || !raw.trim())) {
+      throw new Error("无效凭据文件：" + spec.key);
+    }
+    if (raw && spec.primary) hasPrimary = true;
+    if (spec.oauthAccountOnly) {
+      if (!raw && !original) continue;
+      const existing = original ? JSON.parse(original.bytes.toString("utf8")) : {};
+      if (!existing || typeof existing !== "object" || Array.isArray(existing)) throw new Error("无效的 Claude 状态文件");
+      if (raw) {
+        const account = JSON.parse(raw)?.oauthAccount;
+        if (!account || typeof account !== "object" || Array.isArray(account)) throw new Error("无效的 Claude 账号字段");
+        existing.oauthAccount = account;
+      } else {
+        if (!Object.hasOwn(existing, "oauthAccount")) continue;
+        delete existing.oauthAccount;
+      }
+      raw = JSON.stringify(existing, null, 2) + "\n";
+    } else if (raw && spec.path.endsWith(".json")) {
+      try { JSON.parse(raw); } catch { throw new Error("无效的凭据 JSON：" + spec.key); }
+    }
+    desired.set(spec.path, raw ? {bytes: Buffer.from(raw), mode: 0o600} : null);
+  }
+  if (!hasPrimary) return false;
+  for (const file of indexPaths) before.set(file, snapshotFile(file));
+  try {
+    for (const [file, image] of desired) {
+      if (!sameFile(before.get(file), image)) replaceFile(file, image);
+      if (!sameFile(snapshotFile(file), image)) throw new Error("凭据写入校验失败：" + file);
+    }
+    return commit();
+  } catch (err) {
+    const errors = [];
+    for (const [file, image] of before) {
+      try {
+        if (!sameFile(snapshotFile(file), image)) replaceFile(file, image);
+        if (!sameFile(snapshotFile(file), image)) throw new Error("还原校验失败");
+      } catch (restoreError) { errors.push(file + "：" + restoreError.message); }
+    }
+    if (errors.length) throw new Error(err.message + "；恢复失败：" + errors.join("；"), {cause: err});
+    throw err;
+  }
+}
+
+export function restoreAgentCredentialBundle(agentId, bundle, home = process.env.HOME || os.homedir()) {
+  return restoreCredentials(agentId, bundle, home, [], () => true);
 }
 
 export function clearLiveAgentCredential(agentId, home = process.env.HOME || os.homedir()) {
@@ -294,9 +533,7 @@ export function clearLiveAgentCredential(agentId, home = process.env.HOME || os.
           const cur = JSON.parse(fs.readFileSync(spec.path, "utf8"));
           if (cur && typeof cur === "object" && "oauthAccount" in cur) {
             delete cur.oauthAccount;
-            const tmp = `${spec.path}.${process.pid}.tmp`;
-            fs.writeFileSync(tmp, JSON.stringify(cur, null, 2) + "\n", {mode: 0o600});
-            fs.renameSync(tmp, spec.path);
+            replaceFile(spec.path, {bytes: Buffer.from(JSON.stringify(cur, null, 2) + "\n"), mode: 0o600});
           }
         } catch {}
       }
@@ -325,7 +562,8 @@ export class AccountPoolStore {
     const src = raw && typeof raw === "object" ? raw : {};
     const email = cleanNullableText(src.email)?.toLowerCase() || null;
     const alias = cleanAccountText(src.alias) || email || key;
-    const tier = cleanNullableText(src.tier);
+    const quotaTier = src.quota && typeof src.quota === "object" ? src.quota.tier : null;
+    const tier = normalizeAccountTier(agentId, src.tier) || normalizeAccountTier(agentId, quotaTier) || cleanNullableText(src.tier);
     const authMode = cleanAccountText(src.authMode) || "oauth";
     const note = cleanAccountText(src.note);
     const priority = Number.isFinite(Number(src.priority)) ? Math.trunc(Number(src.priority)) : 0;
@@ -425,9 +663,7 @@ export class AccountPoolStore {
     if (fs.existsSync(this.poolPath)) {
       try { fs.copyFileSync(this.poolPath, this.poolBackupPath); } catch {}
     }
-    const tmp = `${this.poolPath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", {mode: 0o600});
-    fs.renameSync(tmp, this.poolPath);
+    replaceFile(this.poolPath, {bytes: Buffer.from(JSON.stringify(state, null, 2) + "\n"), mode: 0o600});
   }
 
   _bundlePath(agentId, slotKey) {
@@ -438,9 +674,7 @@ export class AccountPoolStore {
   _saveBundle(agentId, slotKey, bundle) {
     this._ensureDirs();
     const p = this._bundlePath(agentId, slotKey);
-    const tmp = `${p}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(bundle, null, 2) + "\n", {mode: 0o600});
-    fs.renameSync(tmp, p);
+    replaceFile(p, {bytes: Buffer.from(JSON.stringify(bundle, null, 2) + "\n"), mode: 0o600});
     return p;
   }
 
@@ -556,6 +790,10 @@ export class AccountPoolStore {
       this._saveState(state);
     }
 
+    return this._describePool(id, pool, live, pendingRemainingSec);
+  }
+
+  _describePool(id, pool, live, pendingRemainingSec) {
     const nowMs = Date.now();
     const accounts = Object.values(pool.accounts)
       .map((rawAcc) => {
@@ -581,6 +819,9 @@ export class AccountPoolStore {
         return String(b.lastActiveAt || "").localeCompare(String(a.lastActiveAt || ""));
       });
 
+    const activeSlot = accounts.find(a => a.isActive) || null;
+    const liveTier = cleanNullableText(live.tier)
+      || (activeSlot && (!live.credHash || activeSlot.credHash === live.credHash) ? cleanNullableText(activeSlot.tier) : null);
     const hasLastBackup = fs.existsSync(this._bundlePath(id, "__last_backup__"));
     return {
       agentId: id,
@@ -593,7 +834,7 @@ export class AccountPoolStore {
         exists: live.exists,
         email: cleanAccountText(live.email),
         accountName: cleanAccountText(live.accountName),
-        tier: cleanNullableText(live.tier),
+        tier: liveTier,
         authMode: cleanAccountText(live.authMode) || "none",
         credHash: cleanAccountText(live.credHash),
         tokenExpiresAt: live.tokenExpiresAt || null,
@@ -762,26 +1003,27 @@ export class AccountPoolStore {
     if (liveBefore.exists && liveBefore.bundle) {
       this._saveBundle(id, "__last_backup__", liveBefore.bundle);
     }
-    const ok = restoreAgentCredentialBundle(id, bundle, this.home);
-    if (!ok) {
-      throw new Error(`恢复账号 ${target.alias || key} 凭据文件失败`);
-    }
-    const liveAfter = inspectLiveAgentCredential(id, this.home);
-    if (target.email && liveAfter.email && target.email.toLowerCase() !== liveAfter.email.toLowerCase()) {
-      const backup = this._readBundle(id, "__last_backup__");
-      if (backup) restoreAgentCredentialBundle(id, backup, this.home);
-      throw new Error(`防串号校验失败：目标账号 ${target.email} 与恢复后凭据 ${liveAfter.email} 不一致，已自动回滚`);
-    }
-    const nowIso = new Date().toISOString();
-    pool.activeKey = key;
-    pool.pendingSwitch = null;
-    target.lastActiveAt = nowIso;
-    target.lastSwitchAt = nowIso;
-    target.credHash = liveAfter.credHash || target.credHash;
-    target.rtHash = liveAfter.rtHash || target.rtHash;
-    target.tokenExpiresAt = liveAfter.tokenExpiresAt ?? target.tokenExpiresAt ?? null;
-    this._saveState(state);
-    return {ok: true, activeKey: key, pool: this.reconcileAgent(id)};
+    const restored = restoreCredentials(id, bundle, this.home, [this.poolPath, this.poolBackupPath], () => {
+      const liveAfter = inspectLiveAgentCredential(id, this.home);
+      const identityMatches = target.email && liveAfter.email
+        ? target.email.toLowerCase() === liveAfter.email.toLowerCase()
+        : target.credHash === liveAfter.credHash || target.rtHash === liveAfter.rtHash;
+      if (!liveAfter.exists || !identityMatches) {
+        throw new Error("防串号校验失败：恢复的凭据与目标账号不一致");
+      }
+      const nowIso = new Date().toISOString();
+      pool.activeKey = key;
+      pool.pendingSwitch = null;
+      target.lastActiveAt = nowIso;
+      target.lastSwitchAt = nowIso;
+      target.credHash = liveAfter.credHash;
+      target.rtHash = liveAfter.rtHash;
+      target.tokenExpiresAt = liveAfter.tokenExpiresAt ?? target.tokenExpiresAt ?? null;
+      this._saveState(state);
+      return {ok: true, activeKey: key, pool: this._describePool(id, pool, liveAfter, 0)};
+    });
+    if (!restored) throw new Error("目标账号缺少主凭据文件");
+    return restored;
   }
 
   /** 智能轮换至池内下一个启用、有效且拥有保险库凭据的账号槽位。 */
@@ -906,6 +1148,38 @@ export class AccountPoolStore {
           const existing = pool.accounts[slotKey] || {};
           const canonical = Object.keys(bundleFiles).sort().map(k => `${k}:${String(bundleFiles[k]).trim()}`).join("\n---\n");
           const credHash = sha256Hex(canonical);
+          let derivedRtSeed = "";
+          let derivedExpiry = null;
+          let derivedTier = null;
+          for (const rawFile of Object.values(bundleFiles)) {
+            if (typeof rawFile !== "string" || !rawFile.trim()) continue;
+            try {
+              const pf = JSON.parse(rawFile);
+              if (ag === "antigravity") {
+                const tok = pf?.token && typeof pf.token === "object" ? pf.token : pf;
+                derivedRtSeed = derivedRtSeed || cleanAccountText(tok?.refresh_token || pf?.refresh_token || tok?.refreshToken || pf?.refreshToken);
+                const exp = parseExpiryMs(tok?.expiry ?? tok?.expiry_date ?? tok?.expires_at ?? pf?.expiry);
+                if (exp && (!derivedExpiry || exp > derivedExpiry)) derivedExpiry = exp;
+                derivedTier = derivedTier || extractAntigravityTier(pf);
+              } else if (ag === "claude") {
+                const oauth = pf?.claudeAiOauth || pf;
+                derivedRtSeed = derivedRtSeed || cleanAccountText(oauth?.refreshToken || oauth?.accessToken || pf?.apiKey);
+                const exp = parseExpiryMs(oauth?.expiresAt ?? oauth?.expires_at ?? oauth?.expiry);
+                if (exp && (!derivedExpiry || exp > derivedExpiry)) derivedExpiry = exp;
+                derivedTier = derivedTier || normalizeAccountTier("claude", oauth?.subscriptionType || oauth?.rateLimitTier, {rateLimitTier: oauth?.rateLimitTier});
+              } else if (ag === "codex") {
+                const tokens = pf?.tokens || {};
+                derivedRtSeed = derivedRtSeed || cleanAccountText(tokens.refresh_token || tokens.account_id || tokens.access_token || pf?.OPENAI_API_KEY);
+                const jwt = decodeJwtPayload(tokens.id_token || tokens.access_token || "");
+                if (jwt) {
+                  derivedTier = derivedTier || normalizeAccountTier("codex", jwt["https://api.openai.com/auth"]?.chatgpt_plan_type);
+                  const exp = parseExpiryMs(jwt.exp);
+                  if (exp && (!derivedExpiry || exp > derivedExpiry)) derivedExpiry = exp;
+                }
+              }
+            } catch {}
+          }
+          const rtHash = cleanNullableText(item.rtHash) || (derivedRtSeed ? sha256Hex(`${ag}:rt:${derivedRtSeed}`) : (existing.rtHash || credHash));
           pool.accounts[slotKey] = this._sanitizeSlot(ag, slotKey, {
             ...existing,
             key: slotKey,
@@ -913,12 +1187,14 @@ export class AccountPoolStore {
             email: cleanNullableText(item.email)?.toLowerCase() || cleanNullableText(existing.email)?.toLowerCase() || null,
             alias: cleanAccountText(item.alias) || cleanAccountText(existing.alias) || slotKey,
             note: cleanAccountText(item.note) || cleanAccountText(existing.note),
-            tier: cleanNullableText(item.tier) || cleanNullableText(existing.tier),
+            tier: normalizeAccountTier(ag, item.tier) || derivedTier || cleanNullableText(existing.tier),
             authMode: cleanAccountText(item.authMode) || "oauth",
             priority: Number.isFinite(Number(item.priority)) ? Math.trunc(Number(item.priority)) : (existing.priority || 0),
             disabled: Boolean(item.disabled),
             needsReauth: false,
             credHash,
+            rtHash,
+            tokenExpiresAt: parseExpiryMs(item.tokenExpiresAt) ?? derivedExpiry ?? existing.tokenExpiresAt ?? null,
             addedAt: cleanAccountText(item.addedAt) || existing.addedAt || new Date().toISOString(),
             lastActiveAt: cleanAccountText(item.lastActiveAt) || new Date().toISOString(),
           });
@@ -1072,19 +1348,47 @@ export class AccountPoolStore {
       if (expectedCredHash && acc.credHash && acc.credHash !== expectedCredHash) {
         return null;
       }
+      const normalizedTier = normalizeAccountTier(id, quotaSnapshot?.tier)
+        || (id === "antigravity" ? extractAntigravityTier(quotaSnapshot) : null);
       const stamped = quotaSnapshot && typeof quotaSnapshot === "object"
         ? {
             ...quotaSnapshot,
+            tier: normalizedTier || cleanNullableText(acc.tier) || null,
             accountKey: key,
             email: acc.email || quotaSnapshot.email || null,
             credHash: acc.credHash || expectedCredHash || quotaSnapshot.credHash || null,
           }
         : quotaSnapshot;
       acc.quota = stamped;
+      if (normalizedTier) {
+        acc.tier = normalizedTier;
+      }
       this._saveState(state);
       return stamped;
     }
     return quotaSnapshot;
+  }
+
+  updateAccountTier(agentId, rawTier, accountKey = null, {expectedCredHash = null} = {}) {
+    const id = String(agentId || "").trim().toLowerCase();
+    const normalizedTier = normalizeAccountTier(id, rawTier);
+    if (!normalizedTier) return {changed: false, tier: null};
+    const state = this._loadState();
+    const pool = state.agents[id];
+    if (!pool) return {changed: false, tier: null};
+    const key = accountKey || pool.activeKey;
+    if (!key || !pool.accounts[key]) return {changed: false, tier: null};
+    const acc = pool.accounts[key];
+    if (expectedCredHash && acc.credHash && acc.credHash !== expectedCredHash) {
+      return {changed: false, tier: null};
+    }
+    const changed = acc.tier !== normalizedTier;
+    acc.tier = normalizedTier;
+    if (acc.quota && typeof acc.quota === "object" && acc.quota.tier !== normalizedTier) {
+      acc.quota = {...acc.quota, tier: normalizedTier};
+    }
+    if (changed) this._saveState(state);
+    return {changed, key, tier: normalizedTier};
   }
 }
 
@@ -1250,7 +1554,7 @@ export function parseAntigravityUsageJson(raw) {
   return {
     source: "agy-cli-live",
     updatedAt: new Date().toISOString(),
-    tier: parsed.tier || parsed.planName || parsed?.command?.data?.tier || null,
+    tier: extractAntigravityTier(parsed),
     description: typeof parsed?.command?.data?.description === "string" ? parsed.command.data.description : null,
     fiveHourUsedPercent: fiveSum.usedPercent,
     fiveHourResetAt: fiveSum.resetAt,

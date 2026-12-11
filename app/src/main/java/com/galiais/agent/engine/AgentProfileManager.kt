@@ -7,6 +7,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+internal suspend fun <T> materializeSessionBridge(
+    prompt: String,
+    create: suspend () -> T,
+    deliver: suspend (T, String) -> Unit,
+    verify: suspend (T) -> Unit,
+): T {
+    require(prompt.isNotBlank()) { "源会话没有可迁移的对话上下文" }
+    val target = create()
+    deliver(target, prompt)
+    verify(target)
+    return target
+}
+
 /**
  * 克隆 Agent 管理器与跨环境会话复制引擎：
  * - 基础三 Agent（codex / claude / antigravity）永久只读保护，任何克隆编辑或删除绝不污染基础层；
@@ -36,7 +49,7 @@ class AgentProfileManager(
         iconEmoji: String = "",
     ): AgentProfile {
         val base = baseEngineId.trim().lowercase()
-        require(base in setOf("codex", "claude", "antigravity")) { "仅支持基于 Codex、Claude Code 或 Antigravity 创建克隆" }
+        require(base in setOf("codex", "claude", "antigravity", "pi")) { "仅支持基于 Codex、Claude Code、Antigravity 或 Pi 创建克隆" }
         val profileId = AgentProfile.newProfileId(base)
         val sourceProfile = sourceProfileId?.let { id -> settings.state.value.agentProfiles.firstOrNull { it.id == id } }
         val currentSettings = settings.state.value
@@ -134,7 +147,7 @@ class AgentProfileManager(
      * 4. 绝不触碰基础三 Agent 的任何文件或配置。
      */
     suspend fun deleteProfile(profileId: String) {
-        require(AgentCatalog.isClonedProfile(profileId)) { "基础三 Agent 受保护，不允许删除" }
+        require(AgentCatalog.isClonedProfile(profileId)) { "内置基准 Agent 受保护，不允许删除" }
         val target = settings.state.value.agentProfiles.firstOrNull { it.id == profileId }
         runtime.stopProfileConnection(profileId, stopDaemon = true)
         if (runtime.hubAvailable) {
@@ -223,10 +236,27 @@ class AgentProfileManager(
             "includeImages" to request.includeImages,
             "titlePrefix" to request.targetTitle,
         ), timeoutMs = 60_000)
-        val newSessionId = res.optString("newSessionId").ifBlank { error("会话复制未返回新会话 ID") }
-        val actualMode = res.optString("actualMode", mode)
-        val newKey = ConversationKey(EngineKind.of(dstEngineId), newSessionId)
-        settings.setConversationLinuxEnvId(newKey.route, request.targetLinuxEnvId)
+        val targetEngine = EngineKind.of(dstEngineId)
+        val newKey = if (res.optString("actualMode", mode) == "context_bridge" && dstBase != "antigravity") {
+            val adapter = conversations.adapter(targetEngine)
+            materializeSessionBridge(
+                prompt = res.optString("bridgePrompt").trim(),
+                create = {
+                    conversations.create(targetEngine, request.targetCwd, CreateOptions(
+                        providerId = request.targetProviderId,
+                        model = request.targetModel,
+                    )).also { settings.setConversationLinuxEnvId(it.route, request.targetLinuxEnvId) }
+                },
+                deliver = { key, prompt -> adapter.send(key, prompt) },
+                verify = { key -> adapter.load(key) },
+            )
+        } else {
+            check(res.optBoolean("ok")) { "目标会话未创建" }
+            val id = res.optString("newSessionId").ifBlank { error("会话复制未返回新会话 ID") }
+            ConversationKey(targetEngine, id).also {
+                settings.setConversationLinuxEnvId(it.route, request.targetLinuxEnvId)
+            }
+        }
         if (request.includeImages) {
             val srcState = conversations.state(sourceKey)
             val msgIds = srcState?.items?.filterIsInstance<TimelineItem.UserMessage>()?.map { it.id }.orEmpty()
@@ -236,23 +266,8 @@ class AgentProfileManager(
                 }
             }
         }
-        val bridgePrompt = res.optString("bridgePrompt").trim()
         conversations.refresh().join()
-        if (actualMode == "context_bridge" && bridgePrompt.isNotEmpty() && dstBase != "antigravity") {
-            val created = conversations.create(
-                engine = EngineKind.of(dstEngineId),
-                cwd = request.targetCwd,
-                options = CreateOptions(
-                    providerId = request.targetProviderId,
-                    model = request.targetModel,
-                ),
-            )
-            settings.setConversationLinuxEnvId(created.route, request.targetLinuxEnvId)
-            conversations.send(created, bridgePrompt)
-            conversations.notify("已复制会话至 ${EngineKind.of(dstEngineId).label}")
-            return created
-        }
-        conversations.notify("已复制会话至 ${EngineKind.of(dstEngineId).label}")
+        conversations.notify("已复制会话至 ${targetEngine.label}")
         return newKey
     }
 

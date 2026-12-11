@@ -3,8 +3,10 @@ package com.galiais.agent.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,7 +14,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -40,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -47,14 +49,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -75,6 +83,8 @@ import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.SshHostConfig
+import com.galiais.agent.ui.ds.SolMotionTokens
+import com.galiais.agent.ui.ds.computeSlidingIndicatorBoundsPx
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -136,6 +146,25 @@ fun GaliaisApp(app: GaliaisApplication) {
     }
     val activeCodePalette = D.code
     val activeRenderMath = settings.renderMathFormulas
+    val latestCodePalette by rememberUpdatedState(activeCodePalette)
+    val latestRenderMath by rememberUpdatedState(activeRenderMath)
+    DisposableEffect(app.conversations) {
+        app.conversations.timelinePrewarmHook = { key, items, turnDurations, running ->
+            val firstVisible = ChatTimelinePrepCache.computeFirstVisibleIndex(items)
+            val slice = if (firstVisible == 0) items else items.subList(firstVisible, items.size)
+            ChatTimelinePrepCache.prepare(
+                key = key,
+                slice = slice,
+                turnDurations = turnDurations,
+                running = running,
+                renderMath = latestRenderMath,
+                codePalette = latestCodePalette,
+            )
+        }
+        onDispose {
+            app.conversations.timelinePrewarmHook = null
+        }
+    }
     val openConversation: (ConversationKey) -> Unit = { key ->
         traceChatEntry("ChatEntry.openClick") {
             // 触发跳转的同时立即开始拉取历史并后台预热轮次分组与尾屏 AST/语法高亮，与 260ms 转场并行完成。
@@ -501,14 +530,25 @@ fun GaliaisApp(app: GaliaisApplication) {
             composable("agent/{id}", arguments = listOf(navArgument("id") { type = NavType.StringType })) { entry ->
                 val id = ConversationKey.decodeRouteId(entry.arguments!!.getString("id")!!)
                 when (id) {
-                    "codex" -> CodexSettingsScreen(app, snackbar, onBack = ::safePopBack, onOpenProviders = { safeNavigate("settings/providers") })
-                    "claude" -> ClaudeSettingsScreen(app, snackbar, onBack = ::safePopBack, onOpenProviders = { safeNavigate("settings/providers") })
+                    "codex" -> CodexSettingsScreen(
+                        app, snackbar,
+                        onBack = ::safePopBack,
+                        onOpenProviders = { safeNavigate("settings/providers") },
+                        onOpenExtensions = { safeNavigate("settings/extensions") },
+                    )
+                    "claude" -> ClaudeSettingsScreen(
+                        app, snackbar,
+                        onBack = ::safePopBack,
+                        onOpenProviders = { safeNavigate("settings/providers") },
+                        onOpenExtensions = { safeNavigate("settings/extensions") },
+                    )
                     else -> UniversalAgentDetailScreen(
                         app = app,
                         agentId = id,
                         snackbar = snackbar,
                         onBack = ::safePopBack,
                         onOpenProviders = { safeNavigate("settings/providers") },
+                        onOpenExtensions = { safeNavigate("settings/extensions") },
                     )
                 }
             }
@@ -582,8 +622,22 @@ fun GaliaisApp(app: GaliaisApplication) {
                     onOpenConversation = openConversation,
                 )
             }
-            composable("settings/codex") { CodexSettingsScreen(app, snackbar, onBack = ::safePopBack, onOpenProviders = { safeNavigate("settings/providers") }) }
-            composable("settings/claude") { ClaudeSettingsScreen(app, snackbar, onBack = ::safePopBack, onOpenProviders = { safeNavigate("settings/providers") }) }
+            composable("settings/codex") {
+                CodexSettingsScreen(
+                    app, snackbar,
+                    onBack = ::safePopBack,
+                    onOpenProviders = { safeNavigate("settings/providers") },
+                    onOpenExtensions = { safeNavigate("settings/extensions") },
+                )
+            }
+            composable("settings/claude") {
+                ClaudeSettingsScreen(
+                    app, snackbar,
+                    onBack = ::safePopBack,
+                    onOpenProviders = { safeNavigate("settings/providers") },
+                    onOpenExtensions = { safeNavigate("settings/extensions") },
+                )
+            }
             composable("settings/workspace") { WorkspaceSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/mobileuse") { MobileUseSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/computeruse") { ComputerUseScreen(app, snackbar, onBack = ::safePopBack) }
@@ -852,7 +906,7 @@ fun GaliaisApp(app: GaliaisApplication) {
     }
 }
 
-/** 5 种模块化底部导航栏：全部采用单一滑动指示器 + 无涟漪误闪，避免切换时新旧 Tab 同时闪烁。 */
+/** 5 种模块化底部导航栏：全部采用零子组合 GPU 滑动指示器 + 图标/文字色彩同步渐变 + 无涟漪误闪，切换丝滑连贯。 */
 @Composable
 fun GaliaisBottomBar(
     selectedIndex: Int,
@@ -863,65 +917,75 @@ fun GaliaisBottomBar(
 ) {
     val g = G
     val d = D
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberSolbraidHaptics()
     val allTabs = remember(extraTabLabels) {
         if (extraTabLabels.isEmpty()) tabs
         else tabs + extraTabLabels.map { Tab(it, GaliaisIcons.Sparkles) }
     }
     val navPadMod = if (previewOnly) Modifier else Modifier.navigationBarsPadding()
     val safeIndex = selectedIndex.coerceIn(0, allTabs.lastIndex)
-    val slideSpec = spring<androidx.compose.ui.unit.Dp>(dampingRatio = 0.9f, stiffness = 700f)
+    val animatedIndexState = animateFloatAsState(
+        targetValue = safeIndex.toFloat(),
+        animationSpec = if (reducedMotion) tween(0) else spring(dampingRatio = 0.90f, stiffness = 740f),
+        label = "navSlideIdx",
+    )
+    val colorDur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
 
     when (d.navBarStyle) {
         "m3_expressive" -> {
             val container = if (d.material) MaterialTheme.colorScheme.surfaceContainer else g.surfaceFilled
-            val topShape = RoundedCornerShape(topStart = d.radius(20.dp), topEnd = d.radius(20.dp))
+            val topShape = RoundedCornerShape(topStart = d.radius(20.dp).coerceAtMost(24.dp), topEnd = d.radius(20.dp).coerceAtMost(24.dp))
             Surface(color = container, shape = topShape) {
-                BoxWithConstraints(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .then(navPadMod)
-                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                        .padding(horizontal = 8.dp, vertical = 10.dp)
+                        .drawBehind {
+                            val (slotX, slotW) = computeSlidingIndicatorBoundsPx(size.width, allTabs.size, 0f, animatedIndexState.value)
+                            val pillW = 60.dp.toPx().coerceAtMost((slotW - 8.dp.toPx()).coerceAtLeast(36.dp.toPx()))
+                            val pillH = 30.dp.toPx()
+                            val x = slotX + (slotW - pillW) / 2f
+                            val y = 2.dp.toPx()
+                            drawRoundRect(
+                                color = g.accentContainer,
+                                topLeft = Offset(x, y),
+                                size = Size(pillW, pillH),
+                                cornerRadius = CornerRadius(pillH / 2f, pillH / 2f),
+                            )
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val slotW = maxWidth / allTabs.size
-                    val pillW = 60.dp.coerceAtMost((slotW - 8.dp).coerceAtLeast(36.dp))
-                    val pillXState = animateDpAsState(slotW * safeIndex + (slotW - pillW) / 2, slideSpec, label = "m3Pill")
-                    Box(
-                        modifier = Modifier
-                            .graphicsLayer {
-                                translationX = pillXState.value.toPx()
-                                translationY = 2.dp.toPx()
-                            }
-                            .width(pillW)
-                            .height(30.dp)
-                            .clip(CircleShape)
-                            .background(g.accentContainer),
-                    )
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        allTabs.forEachIndexed { index, item ->
-                            val active = safeIndex == index
-                            val interaction = remember { MutableInteractionSource() }
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .semantics { selected = active }
-                                    .clickable(interactionSource = interaction, indication = null, role = Role.Tab) { onSelect(index) }
-                                    .padding(vertical = 2.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Box(Modifier.height(30.dp), contentAlignment = Alignment.Center) {
-                                    Icon(item.icon, contentDescription = null, tint = if (active) g.onAccentContainer else g.inkMuted, modifier = Modifier.size(19.dp))
+                    allTabs.forEachIndexed { index, item ->
+                        val active = safeIndex == index
+                        val interaction = remember { MutableInteractionSource() }
+                        val iconTint by animateColorAsState(if (active) g.onAccentContainer else g.inkMuted, tween(colorDur), label = "m3Icon")
+                        val labelColor by animateColorAsState(if (active) g.ink else g.inkMuted, tween(colorDur), label = "m3Lbl")
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { selected = active }
+                                .clickable(interactionSource = interaction, indication = null, role = Role.Tab) {
+                                    if (!active) haptics.segmentTick()
+                                    onSelect(index)
                                 }
-                                Text(
-                                    item.label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (active) g.ink else g.inkMuted,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                .padding(vertical = 2.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Box(Modifier.height(30.dp), contentAlignment = Alignment.Center) {
+                                Icon(item.icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(19.dp))
                             }
+                            Text(
+                                item.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = labelColor,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -942,56 +1006,59 @@ fun GaliaisBottomBar(
                     shadowElevation = 0.dp,
                     tonalElevation = 0.dp,
                 ) {
-                    BoxWithConstraints(Modifier.fillMaxWidth().height(58.dp)) {
-                        val dividerTotal = 1.dp * (allTabs.size - 1).coerceAtLeast(0)
-                        val slotW = ((maxWidth - dividerTotal) / allTabs.size).coerceAtLeast(0.dp)
-                        val slotXState = animateDpAsState((slotW + 1.dp) * safeIndex, slideSpec, label = "hwSlot")
-                        Box(
-                            modifier = Modifier
-                                .graphicsLayer { translationX = slotXState.value.toPx() }
-                                .width(slotW)
-                                .fillMaxHeight()
-                                .background(g.surfaceSubtle),
-                        ) {
-                            Box(
-                                Modifier
-                                    .align(Alignment.TopCenter)
-                                    .padding(top = 6.dp)
-                                    .width(20.dp)
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(1.5.dp))
-                                    .background(g.accent),
-                            )
-                        }
-                        Row(Modifier.fillMaxSize()) {
-                            allTabs.forEachIndexed { index, item ->
-                                val active = safeIndex == index
-                                val interaction = remember { MutableInteractionSource() }
-                                if (index > 0) {
-                                    Box(Modifier.width(1.dp).fillMaxHeight().background(g.border))
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .semantics { selected = active }
-                                        .clickable(interactionSource = interaction, indication = null, role = Role.Tab) { onSelect(index) }
-                                        .padding(top = 9.dp, bottom = 4.dp, start = 2.dp, end = 2.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-                                ) {
-                                    Icon(item.icon, contentDescription = null, tint = if (active) g.ink else g.inkMuted, modifier = Modifier.size(18.dp))
-                                    Text(
-                                        item.label,
-                                        fontFamily = Mono,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (active) g.ink else g.inkMuted,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(58.dp)
+                            .drawBehind {
+                                val divW = 1.dp.toPx()
+                                val (slotX, slotW) = computeSlidingIndicatorBoundsPx(size.width, allTabs.size, divW, animatedIndexState.value)
+                                drawRect(
+                                    color = g.surfaceSubtle,
+                                    topLeft = Offset(slotX, 0f),
+                                    size = Size(slotW, size.height),
+                                )
+                                val indW = 20.dp.toPx()
+                                val indH = 3.dp.toPx()
+                                drawRoundRect(
+                                    color = g.accent,
+                                    topLeft = Offset(slotX + (slotW - indW) / 2f, 6.dp.toPx()),
+                                    size = Size(indW, indH),
+                                    cornerRadius = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx()),
+                                )
+                            },
+                    ) {
+                        allTabs.forEachIndexed { index, item ->
+                            val active = safeIndex == index
+                            val interaction = remember { MutableInteractionSource() }
+                            val fg by animateColorAsState(if (active) g.ink else g.inkMuted, tween(colorDur), label = "hwFg")
+                            if (index > 0) {
+                                Box(Modifier.width(1.dp).fillMaxHeight().background(g.border))
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .semantics { selected = active }
+                                    .clickable(interactionSource = interaction, indication = null, role = Role.Tab) {
+                                        if (!active) haptics.segmentTick()
+                                        onSelect(index)
+                                    }
+                                    .padding(top = 9.dp, bottom = 4.dp, start = 2.dp, end = 2.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                            ) {
+                                Icon(item.icon, contentDescription = null, tint = fg, modifier = Modifier.size(18.dp))
+                                Text(
+                                    item.label,
+                                    fontFamily = Mono,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = fg,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
@@ -1015,6 +1082,7 @@ fun GaliaisBottomBar(
             ) {
                 FloatingDockTrack(
                     selectedIndex = safeIndex,
+                    animatedIndexState = animatedIndexState,
                     onSelect = onSelect,
                     tabItems = allTabs,
                     modifier = Modifier.weight(1f),
@@ -1039,61 +1107,69 @@ fun GaliaisBottomBar(
             Surface(color = g.surface) {
                 Column(Modifier.fillMaxWidth().then(navPadMod)) {
                     Hairline()
-                    BoxWithConstraints(
-                        modifier = Modifier.fillMaxWidth().height(if (allTabs.size >= 5) 60.dp else 56.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+                    val edRadius = d.segmentedInnerRadius
+                    val edBorder = g.accent.copy(alpha = if (g.dark) 0.34f else 0.24f)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(if (allTabs.size >= 5) 60.dp else 56.dp)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .drawBehind {
+                                val (slotX, slotW) = computeSlidingIndicatorBoundsPx(size.width, allTabs.size, 0f, animatedIndexState.value)
+                                val inset = 3.dp.toPx()
+                                val pillW = (slotW - inset * 2f).coerceAtLeast(0f)
+                                if (pillW > 0f && size.height > 0f) {
+                                    val rPx = edRadius.toPx().coerceAtMost(minOf(pillW, size.height) / 2f)
+                                    val cr = CornerRadius(rPx, rPx)
+                                    val tl = Offset(slotX + inset, 0f)
+                                    val sz = Size(pillW, size.height)
+                                    drawRoundRect(color = g.accentContainer, topLeft = tl, size = sz, cornerRadius = cr)
+                                    drawRoundRect(color = edBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
+                                }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val slotW = maxWidth / allTabs.size
-                        val slotXState = animateDpAsState(slotW * safeIndex, slideSpec, label = "edPill")
-                        val edShape = d.segmentedInnerShape
-                        Box(
-                            modifier = Modifier
-                                .graphicsLayer { translationX = (slotXState.value + 3.dp).toPx() }
-                                .width((slotW - 6.dp).coerceAtLeast(0.dp))
-                                .fillMaxHeight()
-                                .clip(edShape)
-                                .background(g.accentContainer)
-                                .border(0.75.dp, g.accent.copy(alpha = if (g.dark) 0.34f else 0.24f), edShape),
-                        )
-                        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
-                            allTabs.forEachIndexed { index, item ->
-                                val active = safeIndex == index
-                                val activeFg = g.onAccentContainer
-                                val interaction = remember { MutableInteractionSource() }
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .semantics { selected = active }
-                                        .clickable(interactionSource = interaction, indication = null, role = Role.Tab) { onSelect(index) }
-                                        .padding(horizontal = 4.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (allTabs.size >= 5) {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
-                                            Icon(item.icon, contentDescription = null, tint = if (active) activeFg else g.inkSubtle, modifier = Modifier.size(17.dp))
-                                            Text(
-                                                item.label,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                                color = if (active) activeFg else g.inkSubtle,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    } else {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                            Icon(item.icon, contentDescription = null, tint = if (active) activeFg else g.inkSubtle, modifier = Modifier.size(18.dp))
-                                            Text(
-                                                item.label,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                                color = if (active) activeFg else g.inkSubtle,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
+                        allTabs.forEachIndexed { index, item ->
+                            val active = safeIndex == index
+                            val fg by animateColorAsState(if (active) g.onAccentContainer else g.inkSubtle, tween(colorDur), label = "edFg")
+                            val interaction = remember { MutableInteractionSource() }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .semantics { selected = active }
+                                    .clickable(interactionSource = interaction, indication = null, role = Role.Tab) {
+                                        if (!active) haptics.segmentTick()
+                                        onSelect(index)
+                                    }
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (allTabs.size >= 5) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
+                                        Icon(item.icon, contentDescription = null, tint = fg, modifier = Modifier.size(17.dp))
+                                        Text(
+                                            item.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = fg,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                } else {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        Icon(item.icon, contentDescription = null, tint = fg, modifier = Modifier.size(18.dp))
+                                        Text(
+                                            item.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = fg,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     }
                                 }
                             }
@@ -1118,6 +1194,7 @@ fun GaliaisBottomBar(
             ) {
                 FloatingDockTrack(
                     selectedIndex = safeIndex,
+                    animatedIndexState = animatedIndexState,
                     onSelect = onSelect,
                     tabItems = allTabs,
                     modifier = Modifier.fillMaxWidth(),
@@ -1130,14 +1207,20 @@ fun GaliaisBottomBar(
 @Composable
 private fun FloatingDockTrack(
     selectedIndex: Int,
+    animatedIndexState: androidx.compose.runtime.State<Float>,
     onSelect: (Int) -> Unit,
     tabItems: List<Tab> = tabs,
     modifier: Modifier = Modifier,
 ) {
     val g = G
     val d = D
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberSolbraidHaptics()
+    val colorDur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
     val dockShape = d.floatingNavShape
-    val innerShape = if (d.buttonStyle == "chamfer_tactile" || d.cardStyle == "hardware_tactile") RoundedCornerShape(5.dp) else dockShape
+    val innerShape = d.floatingNavInnerShape
+    val innerRadius = d.floatingNavInnerRadius
+    val pillBorder = g.accent.copy(alpha = if (g.dark) 0.30f else 0.18f)
     Surface(
         modifier = modifier,
         shape = dockShape,
@@ -1146,56 +1229,57 @@ private fun FloatingDockTrack(
         shadowElevation = 0.dp,
         tonalElevation = 0.dp,
     ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(4.dp).height(48.dp)) {
-            val slotW = maxWidth / tabItems.size
-            val pillXState = animateDpAsState(
-                targetValue = slotW * selectedIndex,
-                animationSpec = spring(dampingRatio = 0.88f, stiffness = 720f),
-                label = "dockSlider",
-            )
-            Box(
-                modifier = Modifier
-                    .graphicsLayer { translationX = pillXState.value.toPx() }
-                    .width(slotW)
-                    .fillMaxHeight()
-                    .clip(innerShape)
-                    .background(g.accentContainer)
-                    .border(0.65.dp, g.accent.copy(alpha = if (g.dark) 0.30f else 0.18f), innerShape),
-            )
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                tabItems.forEachIndexed { index, item ->
-                    val active = selectedIndex == index
-                    val interaction = remember { MutableInteractionSource() }
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(innerShape)
-                            .semantics { selected = active }
-                            .clickable(interactionSource = interaction, indication = null, role = Role.Tab) { onSelect(index) }
-                            .padding(horizontal = 3.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-                    ) {
-                        Icon(
-                            item.icon,
-                            contentDescription = null,
-                            tint = if (active) g.onAccentContainer else g.inkMuted,
-                            modifier = Modifier.size(19.dp),
-                        )
-                        Text(
-                            item.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (active) g.onAccentContainer else g.inkMuted,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp)
+                .height(48.dp)
+                .drawBehind {
+                    val (slotX, slotW) = computeSlidingIndicatorBoundsPx(size.width, tabItems.size, 0f, animatedIndexState.value)
+                    if (slotW > 0f && size.height > 0f) {
+                        val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
+                        val cr = CornerRadius(rPx, rPx)
+                        val tl = Offset(slotX, 0f)
+                        val sz = Size(slotW, size.height)
+                        drawRoundRect(color = g.accentContainer, topLeft = tl, size = sz, cornerRadius = cr)
+                        drawRoundRect(color = pillBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.65.dp.toPx()))
                     }
+                },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            tabItems.forEachIndexed { index, item ->
+                val active = selectedIndex == index
+                val fg by animateColorAsState(if (active) g.onAccentContainer else g.inkMuted, tween(colorDur), label = "dockFg")
+                val interaction = remember { MutableInteractionSource() }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(innerShape)
+                        .semantics { selected = active }
+                        .clickable(interactionSource = interaction, indication = null, role = Role.Tab) {
+                            if (!active) haptics.segmentTick()
+                            onSelect(index)
+                        }
+                        .padding(horizontal = 3.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                ) {
+                    Icon(
+                        item.icon,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(19.dp),
+                    )
+                    Text(
+                        item.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = fg,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }

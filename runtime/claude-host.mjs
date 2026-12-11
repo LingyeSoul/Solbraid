@@ -19,6 +19,7 @@ import {createPluginControlMcpHandler} from "./plugin-mcp.mjs";
 import {callHostControl} from "./solbraid-ctl-client.mjs";
 import {normalizeWebSearchConfig, webSearchConfigured, createWebSearchMcpHandler, WEB_SEARCH_TOOL_NAME} from "./web-search-proxy.mjs";
 import {WEB_FETCH_TOOL_NAME} from "./web-fetch-proxy.mjs";
+import {listClaudeSubagentsMerged, getClaudeSubagentMessagesMerged} from "./claude-subagents.mjs";
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
 let installation = null;
 let sdkDirectory = null;
@@ -731,7 +732,13 @@ async function openSession(params) {
     if (v === undefined) delete env[k];
   }
   if (!env.API_TIMEOUT_MS) env.API_TIMEOUT_MS = "600000";
-  if (!env.CLAUDE_CODE_MAX_RETRIES) env.CLAUDE_CODE_MAX_RETRIES = "5";
+  if (!env.CLAUDE_CODE_MAX_RETRIES) env.CLAUDE_CODE_MAX_RETRIES = "10";
+  // 移动端本地构建（Gradle / Cargo / npm）常超过 Claude 默认 2 分钟命令超时，并在内存波动时易触发后台 Shell 压力回收；
+  // 仅在用户未显式配置时提升默认与后台超时上限，并禁用后台 Shell 内存压力误杀（Root chroot / 免 Root PRoot 双模式共用）。
+  if (!env.BASH_DEFAULT_TIMEOUT_MS) env.BASH_DEFAULT_TIMEOUT_MS = "600000";
+  if (!env.BASH_MAX_TIMEOUT_MS) env.BASH_MAX_TIMEOUT_MS = "3600000";
+  if (!env.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS) env.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS = "3600000";
+  if (!env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP) env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "1";
   applyClaudeProviderEnv(env, params, id);
   if (params.customProvider === true && params.model !== undefined) {
     const customModel = env.ANTHROPIC_MODEL;
@@ -778,7 +785,7 @@ async function openSession(params) {
   if (!allowedPermissionModes.includes(permissionMode)) throw new Error("Invalid Claude Code permission mode");
   const rawThinkingDisplay = params.thinkingDisplay ?? null;
   const thinkingDisplay = rawThinkingDisplay === "auto" || rawThinkingDisplay === "" ? null : rawThinkingDisplay;
-  if (thinkingDisplay !== null && !["summarized","omitted"].includes(thinkingDisplay)) throw new Error("Invalid thinking display mode");
+  if (thinkingDisplay !== null && !["summarized","omitted","highlights"].includes(thinkingDisplay)) throw new Error("Invalid thinking display mode");
   if (params.fastMode !== undefined && params.fastMode !== null && typeof params.fastMode !== "boolean") throw new Error("Invalid fast mode setting");
 
   // Reattach paths that omit webSearch (e.g. rehydration) reuse the live session's mode, so the fingerprint cannot silently re-enable search.
@@ -902,6 +909,7 @@ async function openSession(params) {
       includePartialMessages:true,enableFileCheckpointing:true,mcpServers,
       mcpServersDelivery:"initialize",
       promptSuggestions:params.promptSuggestions === true,
+      agentProgressSummaries:params.agentProgressSummaries !== false,
       ...(additionalDirs.length ? {additionalDirectories:additionalDirs} : {}),
       ...(proxiedSearch ? {disallowedTools: [...WEB_SEARCH_TOOLS]} : {}),
       ...(typeof params.fallbackModel === "string" && params.fallbackModel.trim() ? {fallbackModel:string(params.fallbackModel,"fallback model",256)} : {}),
@@ -1069,7 +1077,7 @@ function scheduleAsyncDeleteSession(id, opts) {
 
 function historyBlock(block) {
   if ((block?.type === "image" || block?.type === "document") && block.source) {
-    return {type: block.type, title: block.title};
+    return {type: block.type, title: block.title, mimeType: block.source.media_type};
   }
   if (block?.type === "tool_result" && Array.isArray(block.content)) {
     return {...block, content: block.content.map(historyBlock)};
@@ -1264,6 +1272,11 @@ async function dispatch(method, params) {
         ...(params.upToMessageId === undefined || params.upToMessageId === null ? {} : {upToMessageId:string(params.upToMessageId,"message id",200)}),
         ...(params.title === undefined || params.title === null ? {} : {title:string(params.title,"session title",200)}),
       };
+      if (opts.upToMessageId) {
+        const history = await sdk.getSessionMessages(id, {dir: opts.dir, includeSystemMessages: true});
+        if (!filterRetractedClaudeMessages(history).some(message => message.uuid === opts.upToMessageId))
+          throw new Error("历史节点未找到或已过期，请刷新后重试");
+      }
       const forked = await sdk.forkSession(id, opts);
       return {sessionId: forked.sessionId};
     }
@@ -1483,18 +1496,26 @@ async function dispatch(method, params) {
     }
     case "session/listSubagents": {
       const id = uuid(params.sessionId);
-      if (typeof sdk.listSubagents !== "function") return {subagents: []};
-      const opts = {...(params.cwd === undefined ? {} : {dir: await directory(params.cwd)})};
-      const subagents = await sdk.listSubagents(id, opts);
-      return {subagents: Array.isArray(subagents) ? subagents : []};
+      const dir = params.cwd === undefined ? undefined : await directory(params.cwd).catch(() => undefined);
+      const {subagents, details} = await listClaudeSubagentsMerged(sdk, id, {dir});
+      return {subagents, details};
     }
     case "session/subagentMessages": {
       const id = uuid(params.sessionId);
-      const agentId = string(params.agentId, "subagent id", 200);
-      if (typeof sdk.getSubagentMessages !== "function") return {messages: []};
-      const opts = {...(params.cwd === undefined ? {} : {dir: await directory(params.cwd)})};
-      const messages = await sdk.getSubagentMessages(id, agentId, opts);
-      return {messages: Array.isArray(messages) ? messages : []};
+      const rawAgentId = typeof params.agentId === "string" ? params.agentId.trim().slice(0, 200) : "";
+      const toolUseId = typeof params.toolUseId === "string" ? params.toolUseId.trim().slice(0, 200) : "";
+      const role = typeof params.role === "string" ? params.role.trim().slice(0, 200) : "";
+      const prompt = typeof params.prompt === "string" ? params.prompt.trim().slice(0, 2000) : "";
+      if (!rawAgentId && !toolUseId && !role && !prompt) throw new Error("Missing subagent id or hint");
+      const dir = params.cwd === undefined ? undefined : await directory(params.cwd).catch(() => undefined);
+      const res = await getClaudeSubagentMessagesMerged(sdk, id, {
+        agentId: rawAgentId,
+        toolUseId,
+        role,
+        prompt,
+        dir,
+      });
+      return {agentId: res.agentId, title: res.title, messages: res.messages};
     }
     case "session/archive": {
       const id = uuid(params.sessionId);
@@ -1634,16 +1655,47 @@ async function dispatch(method, params) {
       else if (!Array.isArray(content) || !content.length || content.some(block=>!block || !["text","image","document"].includes(block.type))) throw new Error("Invalid Claude Code prompt content");
       const messageId = typeof params.clientMessageId === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(params.clientMessageId)
         ? params.clientMessageId : randomUUID();
-      if (session.remoteTransport) {
-        await session.remoteTransport.sendMessage({type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,origin:{kind:"human"},message:{role:"user",content}});
-      } else {
-        session.input.push({type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,origin:{kind:"human"},message:{role:"user",content}});
-      }
       session.busy=true;
       session.interruptedTurn=false;
       session.turnFinished=new Promise(resolve => { session.finishTurn=resolve; });
+      try {
+        const message = {type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,origin:{kind:"human"},message:{role:"user",content}};
+        if (session.remoteTransport) await session.remoteTransport.sendMessage(message);
+        else session.input.push(message);
+      } catch (error) {
+        session.busy = false;
+        session.finishTurn?.();
+        throw error;
+      }
       session.lastActivity=Date.now();
       return {messageId};
+    }
+    case "turn/steer": {
+      const session=getSession(params);
+      const content=params.content;
+      if (typeof content === "string") string(content,"prompt",maximumFrame);
+      else if (!Array.isArray(content) || !content.length || content.some(block=>!block || !["text","image","document"].includes(block.type))) throw new Error("Invalid Claude Code steer content");
+      const messageId = typeof params.clientMessageId === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(params.clientMessageId)
+        ? params.clientMessageId : randomUUID();
+      const wasBusy = Boolean(session.busy);
+      if (!wasBusy) {
+        session.busy = true;
+        session.interruptedTurn = false;
+        session.turnFinished = new Promise(resolve => { session.finishTurn = resolve; });
+      }
+      try {
+        const message = {type:"user",session_id:session.id,uuid:messageId,parent_tool_use_id:null,origin:{kind:"human"},message:{role:"user",content}};
+        if (session.remoteTransport) await session.remoteTransport.sendMessage(message);
+        else session.input.push(message);
+      } catch (error) {
+        if (!wasBusy) {
+          session.busy = false;
+          session.finishTurn?.();
+        }
+        throw error;
+      }
+      session.lastActivity = Date.now();
+      return {messageId, mode: wasBusy ? "native" : "started"};
     }
     case "turn/interrupt": {
       return interruptClaudeTurn(getSession(params), {
@@ -1678,7 +1730,7 @@ async function dispatch(method, params) {
     case "session/setThinkingDisplay": {
       const raw = params.display;
       const display = (raw === undefined || raw === null || raw === "" || raw === "auto") ? null : string(raw,"thinking display",32);
-      if (display !== null && !["summarized","omitted"].includes(display)) throw new Error("Invalid thinking display mode");
+      if (display !== null && !["summarized","omitted","highlights"].includes(display)) throw new Error("Invalid thinking display mode");
       const sess = getSession(params);
       if (sess.query) await sess.query.setMaxThinkingTokens(null,display);
       return {};

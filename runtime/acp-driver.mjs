@@ -96,23 +96,98 @@ export function isSocketPermissionOrNetworkBlocked(errorOrMessage) {
   return /operation\s+not\s+permitted|\bEPERM\b|software\s+caused\s+connection\s+abort|\bECONNABORTED\b|\bENETUNREACH\b|\bEHOSTUNREACH\b|network\s+is\s+unreachable|no\s+route\s+to\s+host|\bEAI_AGAIN\b|\bENOTFOUND\b|lookup\s+[^\s]+:\s*no\s+such\s+host/i.test(msg);
 }
 
+const NON_RETRYABLE_ACP_ERROR_RE = /not\s+logged\s+in|unauthenticated|unauthorized|permission[_\s-]?denied|failed[_\s-]?precondition|invalid[_\s-]?argument|\bnot_found\b|not\s+found\s*\(\s*code\s*404\s*\)|user\s+location\s+is\s+not\s+supported|location\s+is\s+not\s+(?:supported|eligible)|\b400\b|\b401\b|\b402\b|\b403\b|\b404\b|\b422\b|invalid\s+api\s+key|用户中断|cancelled|canceled|会话已停止|会话已删除|context\s+length|token\s+limit|prompt\s+is\s+too\s+long|insufficient_quota|credit\s+balance/i;
+const GRPC_STATUS_PREFIX_RE = /^(?:FAILED_PRECONDITION|PERMISSION_DENIED|NOT_FOUND|INVALID_ARGUMENT|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|ABORTED|UNIMPLEMENTED|OUT_OF_RANGE|ALREADY_EXISTS|DATA_LOSS|UNKNOWN|CANCELLED)(?:\s*\(\s*code\s*\d+\s*\))?(?:\s*[:：]|\s|$)/i;
+const GRPC_STATUS_WITH_CODE_RE = /^(?:FAILED_PRECONDITION|PERMISSION_DENIED|NOT_FOUND|INVALID_ARGUMENT|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|ABORTED|UNIMPLEMENTED)\s*\(\s*code\s*[45]\d{2}\s*\)\s*[:：]/i;
+const SOFT_WARNING_ERROR_BODY_RE = /^(?:(?:api|http|rpc|grpc|transport|internal|server|network|request|stream|model|auth(?:entication)?|permission|quota|rate\s*limit|billing|execution|executor|agent|provider|upstream|gateway|proxy|client|system|runtime|unknown)\s+)*error\b|^(?:http|status|code)\s*[45]\d{2}\b|^(?:failed\s+to\b|unable\s+to\b|could\s+not\b|cannot\b|invalid\b|unauthorized\b|forbidden\b|unauthenticated\b|permission\s+denied\b|access\s+denied\b|rate\s*limit|too\s+many\s+requests|quota\b|insufficient\b|overloaded\b|service\s+unavailable|bad\s+gateway|gateway\s+timeout|request\s+(?:failed|timed?\s*out|rejected|cancelled|canceled|blocked|denied|exceeded)|model\s+(?:not\s+found|is\s+not|unavailable|overloaded|capacity|error)|user\s+location|your\s+(?:location|region|account|quota|limit|plan|api\s*key)|you\s+have\s+(?:reached|exceeded)|context\s+(?:length|window|limit)|token\s+limit|prompt\s+(?:is\s+too\s+long|too\s+long)|there\s+was\s+(?:a|an)\s+|an\s+error\s+occurred|something\s+went\s+wrong|high\s+traffic|temporarily\s+unavailable|unexpected\s+eof|connection\s+|stream\s+|network\s+|timed?\s*out\b|timeout\b|safety\s+filter|content\s+blocked|policy\s+violation)/i;
+const SOFT_WARNING_ERROR_DETAIL_RE = /\((?:code|status|http)\s*[45]\d{2}\)|not\s+supported\s+for\s+(?:the\s+)?api|not\s+eligible\s+for\s+this\s+service|requested\s+entity\s+was\s+not\s+found|invalid\s+api\s+key|api\s+key\s+(?:is\s+)?(?:invalid|expired|missing|revoked)|quota\s+exceeded|rate\s+limit\s+exceeded|model\s+not\s+found|unknown\s+model\s+key|please\s+try\s+again|try\s+again\s+later/i;
+const SOFT_WARNING_BARE_ZH_ERROR_RE = /失败|错误|异常|超时|不可用|受限|不支持|配额|额度|限流|无权限|未授权|已过期|被拒绝/;
+
+export function stripSoftErrorPrefix(text) {
+  return String(text || "").trim().replace(/^⚠\uFE0F?[ \t]*/, "").trim();
+}
+
+export function extractHttpStatusFromSoftError(text) {
+  const clean = stripSoftErrorPrefix(text);
+  if (!clean) return 0;
+  const m = /\b(?:code|http|status(?:\s*code)?|api\s+error\s*:)\s*[:=]?\s*([45]\d{2})\b/i.exec(clean);
+  return m ? Number(m[1]) : 0;
+}
+
 export function isSoftNetworkReply(text) {
   const clean = String(text || "").trim();
   if (!clean || clean.length > 420) return false;
+  // Antigravity 在锁屏/后台断网期间冷启动会丢失内存模型表，并将以下单行错误以软回复形式输出；
+  // 必须用行首锚定，避免误拦截正常解释该报错的对话回复。
+  if (/^(?:⚠\uFE0F?\s*)?(?:(?:error|rpc\s+error|internal\s+error)\s*[:：]\s*)?(?:failed\s+to\s+construct\s+executor\b[\s\S]*unknown\s+model\s+key|unknown\s+model\s+key\s+MODEL_[A-Z0-9_]+|failed\s+to\s+get\s+model\s+(?:config|infos)|failed\s+to\s+get\s+load\s+code\s+assist\s+response)/i.test(clean)) {
+    return true;
+  }
+  if (NON_RETRYABLE_ACP_ERROR_RE.test(clean)) return false;
   if (/there\s+was\s+a\s+network\s+issue\s+connecting\s+to\s+the\s+server/i.test(clean)) return true;
   if (/(?:⚠|network|connection|server|unavailable|timeout|stream|eof|overloaded|rate\s*limit|temporarily)/i.test(clean) &&
       /please\s+try\s+again|try\s+again\s+later/i.test(clean)) {
     return true;
   }
-  if (/^(?:⚠\s*)?(?:network\s+(?:error|issue)|connection\s+(?:reset|aborted|refused|closed|lost|error)|stream\s+(?:reading\s+error|disconnected|closed)|unexpected\s+eof|service\s+unavailable|bad\s+gateway|gateway\s+timeout)/i.test(clean)) {
-    return true;
-  }
-  // Antigravity 在锁屏/后台断网期间冷启动会丢失内存模型表，并将以下单行错误以软回复形式输出；
-  // 必须用行首锚定，避免误拦截正常解释该报错的对话回复。
-  if (/^(?:⚠\s*)?(?:(?:error|rpc\s+error|internal\s+error)\s*[:：]\s*)?(?:failed\s+to\s+construct\s+executor\b[\s\S]*unknown\s+model\s+key|unknown\s+model\s+key\s+MODEL_[A-Z0-9_]+|failed\s+to\s+get\s+model\s+(?:config|infos)|failed\s+to\s+get\s+load\s+code\s+assist\s+response)/i.test(clean)) {
+  if (/^(?:⚠\uFE0F?\s*)?(?:network\s+(?:error|issue)|connection\s+(?:reset|aborted|refused|closed|lost|error)|stream\s+(?:reading\s+error|disconnected|closed)|unexpected\s+eof|service\s+unavailable|bad\s+gateway|gateway\s+timeout|(?:UNAVAILABLE|DEADLINE_EXCEEDED)\s*\(\s*code\s*5\d{2}\s*\)\s*[:：])/i.test(clean)) {
     return true;
   }
   return false;
+}
+
+/**
+ * 识别 Antigravity / ACP / CLI 等驱动通过普通助手消息通道输出的软错误（含不可重试的 400/403/404 gRPC/API 错误与瞬态网络错误），
+ * 以便统一升级为错误 Notice 卡片渲染，而非以普通黑色助手正文展示。
+ */
+export function isSoftAgentErrorReply(text) {
+  const clean = String(text || "").trim();
+  if (!clean || clean.length > 4000) return false;
+  if (isSoftNetworkReply(clean)) return true;
+  const startsWithWarning = /^⚠\uFE0F?(?:[ \t]|$|[A-Z0-9_])/i.test(clean);
+  if (startsWithWarning) {
+    const isBareWarning = clean.startsWith("⚠") && !clean.startsWith("⚠\uFE0F");
+    const body = stripSoftErrorPrefix(clean);
+    if (!body) return false;
+    if (GRPC_STATUS_PREFIX_RE.test(body)) return true;
+    const hasMarkdownStructure = /^#{1,6}\s/m.test(body) || body.includes("```");
+    if (hasMarkdownStructure) return false;
+    if (SOFT_WARNING_ERROR_BODY_RE.test(body) || SOFT_WARNING_ERROR_DETAIL_RE.test(body)) return true;
+    if (isBareWarning && !body.includes("\n") && body.length <= 300 && SOFT_WARNING_BARE_ZH_ERROR_RE.test(body)) return true;
+    return false;
+  }
+  const hasMarkdownStructure = /^#{1,6}\s/m.test(clean) || clean.includes("```");
+  if (hasMarkdownStructure) return false;
+  if (GRPC_STATUS_WITH_CODE_RE.test(clean)) return true;
+  if (clean.length <= 2000 && /^API\s+Error:\s*[45]\d{2}\b/i.test(clean)) return true;
+  return false;
+}
+
+/**
+ * 若单条助手正文末尾拼接了 `\n⚠ <API/gRPC 错误>`（且不在围栏代码块内），拆分为正常正文与错误文本。
+ */
+export function splitTrailingSoftAgentError(text) {
+  const raw = String(text || "");
+  if (!raw.includes("⚠")) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || isSoftAgentErrorReply(trimmed)) return null;
+  const lines = raw.split(/\r?\n/);
+  let inFence = false;
+  let candidateStartLine = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const lineTrim = lines[i].trim();
+    if (/^```/.test(lineTrim)) {
+      inFence = !inFence;
+      candidateStartLine = -1;
+      continue;
+    }
+    if (!inFence && /^⚠\uFE0F?(?:[ \t]|$|[A-Z0-9_])/i.test(lineTrim)) {
+      candidateStartLine = i;
+    }
+  }
+  if (candidateStartLine <= 0) return null;
+  const body = lines.slice(0, candidateStartLine).join("\n").trimEnd();
+  const tail = lines.slice(candidateStartLine).join("\n").trim();
+  if (!body.trim() || !isSoftAgentErrorReply(tail)) return null;
+  return {body, error: stripSoftErrorPrefix(tail), rawError: tail};
 }
 
 export function isRetryableAcpError(errorOrMessage) {
@@ -124,10 +199,11 @@ export function isRetryableAcpError(errorOrMessage) {
   }
   const msg = String(typeof errorOrMessage === "string" ? errorOrMessage : (errorOrMessage.message || errorOrMessage)).trim();
   if (!msg) return false;
-  if (/not\s+logged\s+in|unauthenticated|unauthorized|\b401\b|\b403\b|invalid\s+api\s+key|用户中断|cancelled|canceled|会话已停止|会话已删除|invalid\s+argument|context\s+length|token\s+limit|prompt\s+is\s+too\s+long|insufficient_quota|credit\s+balance/i.test(msg)) {
+  if (/用户中断|cancelled|canceled|会话已停止|会话已删除/i.test(msg)) return false;
+  if (isAgyModelCatalogError(msg)) return true;
+  if (NON_RETRYABLE_ACP_ERROR_RE.test(msg)) {
     return false;
   }
-  if (isAgyModelCatalogError(msg)) return true;
   return /ACP_STREAM_STALL|ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|network\s+is\s+unreachable|no\s+route\s+to\s+host|unexpected\s+eof|\beof\b|socket\s+hang\s+up|software\s+caused\s+connection\s+abort|write:\s*operation\s+not\s+permitted|operation\s+not\s+permitted|i\/o\s+timeout|tls\s+handshake\s+timeout|context\s+deadline\s+exceeded|deadline\s+exceeded|broken\s+pipe|use\s+of\s+closed\s+network\s+connection|connection\s+reset\s+by\s+peer|http2:|RST_STREAM|GOAWAY|PROTOCOL_ERROR|ENHANCE_YOUR_CALM|UND_ERR_(?:SOCKET|BODY_TIMEOUT|HEADERS_TIMEOUT|CONNECT_TIMEOUT)|premature\s+close|fetch\s+failed|error\s+sending\s+request|empty\s+reply\s+from\s+server|ACP\s*请求超时|已退出|进程未运行|stream\s+(?:reading\s+error|disconnected|closed|aborted|reset|interrupted)|network\s+(?:issue|error)|temporarily\s+unavailable|overloaded|resource\s+exhausted|\b429\b|\b500\b|\b502\b|\b503\b|\b504\b|\b529\b|bad\s+gateway|service\s+unavailable|gateway\s+timeout|响应超过\s*\d+\s*秒无输出|连接可能已中断/i.test(msg);
 }
 
@@ -163,7 +239,13 @@ export function parseAgyInternalRetryLine(line) {
   return {attempt, reason, retryIn, isSocketPermissionError, isStreamEof};
 }
 
-export function computeRetryDelayMs(attemptIndex, baseDelays = [2000, 5000, 10000], jitterMs = 600) {
+export const DEFAULT_NETWORK_MAX_RETRIES = 10;
+
+export const DEFAULT_NETWORK_RETRY_DELAYS_MS = [
+  2000, 4000, 7000, 10000, 15000, 22000, 30000, 40000, 50000, 60000,
+];
+
+export function computeRetryDelayMs(attemptIndex, baseDelays = DEFAULT_NETWORK_RETRY_DELAYS_MS, jitterMs = 600) {
   const idx = Math.max(0, Math.min(attemptIndex, baseDelays.length - 1));
   const base = Number(baseDelays[idx]) || 2000;
   const jitter = jitterMs > 0 ? Math.floor(Math.random() * jitterMs) : 0;
@@ -437,7 +519,8 @@ export class AcpDriver {
   }
 
   async start() {
-    if (this.child && !this.closed) return;
+    if (this.closed) throw new Error("Agent 已停止");
+    if (this.child) return;
     const launch = this.manifest.launch || {};
     const cmd = this.expandHome(launch.command || "");
     if (!cmd) throw new Error(`Agent ${this.agentId} 缺少启动命令`);
@@ -464,6 +547,7 @@ export class AcpDriver {
 
     const rl = createInterface({input: child.stdout, crlfDelay: Infinity});
     rl.on("line", line => {
+      if (this.closed || this.child !== child) return;
       const trimmed = line.trim();
       if (!trimmed || !trimmed.startsWith("{")) return;
       let msg;
@@ -1002,7 +1086,7 @@ export class AcpDriver {
     });
   }
 
-  async cancel(sessionId, {graceMs = 2500, recycleOnHang = false} = {}) {
+  async cancel(sessionId, {graceMs = 2500, recycleOnHang = true, onRecycle} = {}) {
     if (!this.child || this.closed) return;
     try { this.notify("session/cancel", {sessionId}); } catch {}
     // 对齐原生生命周期（如 interruptClaudeTurn）：若 agy acp 在收到 session/cancel 后陷入内部退避睡眠未回传 session/prompt 响应，
@@ -1015,20 +1099,24 @@ export class AcpDriver {
       }
     }
     if (!matchingPromptIds.length || graceMs <= 0) return;
-    const timer = setTimeout(() => {
-      let forced = false;
+    const child = this.child;
+    const timer = setTimeout(async () => {
+      const forced = [];
       for (const id of matchingPromptIds) {
         const entry = this.pending.get(id);
         if (!entry) continue;
         this.pending.delete(id);
         if (entry.timer) clearTimeout(entry.timer);
         this.clearPromptWatcher(id);
-        forced = true;
-        entry.resolve({stopReason: "cancelled"});
+        forced.push(entry);
       }
-      if (forced && recycleOnHang && !this.closed) {
-        this.close();
+      if (forced.length && recycleOnHang && !this.closed && this.child === child) {
+        const exited = new Promise(resolve => child.once("exit", resolve));
+        onRecycle?.();
+        if (!this.closed) this.close();
+        await exited;
       }
+      for (const entry of forced) entry.resolve({stopReason: "cancelled"});
     }, graceMs);
     timer.unref?.();
   }

@@ -16,6 +16,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.*
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolBadge
+import com.galiais.agent.ui.ds.SolButton
+import com.galiais.agent.ui.ds.SolButtonVariant
+import com.galiais.agent.ui.ds.SolSingleLineText
+import com.galiais.agent.ui.ds.SolSize
+import com.galiais.agent.ui.ds.SolTone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -333,19 +340,52 @@ fun DelegationsSheet(
             if (runs.isNotEmpty()) item(key = "sec-runs", contentType = "section") { SectionLabel("运行中 · ${runs.size}") }
             items(runs, key = { "run-${it.itemId}" }, contentType = { "run-card" }) { run ->
                 CrispCard {
-                    Text(run.description ?: run.task.take(100), maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall, color = G.ink)
-                    Text(listOfNotNull(run.target.label, run.model, run.effort, formatDelegationDuration(now - run.startedAtMs)).joinToString(" · "),
-                        style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SolSingleLineText(
+                            text = run.description ?: run.task.take(100),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = G.ink,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        SolBadge(
+                            text = if (run.awaitingApproval) "待审批" else formatDelegationDuration(now - run.startedAtMs),
+                            tone = if (run.awaitingApproval) SolTone.Warning else SolTone.Accent,
+                            tabularNumbers = true,
+                        )
+                    }
+                    SolSingleLineText(
+                        text = listOfNotNull(run.target.label, run.model, run.effort).joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = G.inkMuted,
+                    )
                     Text(run.liveActivity ?: "正在处理任务", style = MaterialTheme.typography.bodySmall, color = if (run.awaitingApproval) G.warning else G.ink)
-                    Text("工具 ${run.toolCount} · 文件 ${run.fileEditCount}", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PrimaryPillButton(
+                    SolSingleLineText(
+                        text = "工具 ${run.toolCount} · 文件 ${run.fileEditCount}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = G.inkMuted,
+                        tabularNumbers = true,
+                    )
+                    SolActionStrip(spacing = 8.dp) {
+                        SolButton(
                             text = if (run.awaitingApproval) "进入并处理审批" else if (run.child == null) "正在创建…" else "进入子会话",
                             enabled = run.child != null,
                             onClick = { run.child?.let { onDismiss(); onOpenConversation(it) } },
-                            modifier = Modifier.weight(1f),
+                            variant = SolButtonVariant.Solid,
+                            tone = if (run.awaitingApproval) SolTone.Warning else SolTone.Accent,
+                            size = SolSize.Sm,
                         )
-                        SecondaryPillButton("取消", danger = true, onClick = { app.conversations.cancelDelegation(parentKey, run.itemId) })
+                        SolButton(
+                            text = "取消",
+                            onClick = { app.conversations.cancelDelegation(parentKey, run.itemId) },
+                            variant = SolButtonVariant.Tonal,
+                            tone = SolTone.Danger,
+                            size = SolSize.Sm,
+                        )
                     }
                 }
             }
@@ -365,7 +405,7 @@ fun DelegationsSheet(
                     compact = true,
                 )
             }
-            if (parentKey.engine == EngineKind.CLAUDE) item(key = "claude-native", contentType = "footer") { SecondaryPillButton("Claude 原生子代理记录", onClick = { onDismiss(); onOpenNative() }, modifier = Modifier.fillMaxWidth()) }
+            item(key = "claude-native", contentType = "footer") { SecondaryPillButton("原生子代理记录", onClick = { onDismiss(); onOpenNative() }, modifier = Modifier.fillMaxWidth()) }
             item(key = "close-btn", contentType = "footer") { SecondaryPillButton("关闭", onClick = onDismiss, modifier = Modifier.fillMaxWidth()) }
         }
     }

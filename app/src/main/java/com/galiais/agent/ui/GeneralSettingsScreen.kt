@@ -428,7 +428,6 @@ fun GeneralSettingsScreen(
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             SecondaryPillButton("恢复默认设置", onClick = { confirmReset = true })
         }
-        Spacer(Modifier.height(16.dp))
     }
 
     if (confirmReset) {

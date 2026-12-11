@@ -1008,15 +1008,248 @@ async function resolveHubSessionRecord(home, engine, sessionId, liveHubSessions)
   return bestPrefix;
 }
 
+function parseIsoOrNumMs(val) {
+  if (typeof val === "number") return Number.isFinite(val) && val > 0 ? val : 0;
+  const s = String(val ?? "").trim();
+  if (!s) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  const normalized = s.replace(" ", "T").replace(/(\.\d{3})\d+/, "$1");
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function decodeTranscriptArg(val) {
+  if (val == null) return "";
+  if (typeof val !== "string") return val;
+  let cur = val.trim();
+  for (let i = 0; i < 2; i++) {
+    const looksJson =
+      (cur.startsWith("\"") && cur.endsWith("\"")) ||
+      (cur.startsWith("{") && cur.endsWith("}")) ||
+      (cur.startsWith("[") && cur.endsWith("]"));
+    if (!looksJson) break;
+    try {
+      const parsed = JSON.parse(cur);
+      if (typeof parsed === "string") {
+        cur = parsed;
+        continue;
+      }
+      return parsed;
+    } catch {
+      break;
+    }
+  }
+  return cur;
+}
+
+function normalizePromptFingerprint(text) {
+  return String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function promptsMatchLoose(a, b) {
+  const na = normalizePromptFingerprint(a);
+  const nb = normalizePromptFingerprint(b);
+  if (!na || !nb) return false;
+  const minLen = Math.min(na.length, nb.length);
+  if (minLen < 20) return na === nb;
+  const probeLen = Math.min(minLen, 120);
+  const pa = na.slice(0, probeLen);
+  const pb = nb.slice(0, probeLen);
+  if (pa === pb || na.startsWith(pb) || nb.startsWith(pa)) return true;
+  if (probeLen >= 40) {
+    const mid = pa.slice(0, 48);
+    if (nb.includes(mid)) return true;
+  }
+  return false;
+}
+
+function extractSystemMessagePrompt(content) {
+  let raw = String(content || "").trim();
+  if (!raw) return "";
+  const tagMatch = raw.match(/<SYSTEM_MESSAGE>\s*([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/i);
+  if (tagMatch) raw = tagMatch[1].trim();
+  const contentMatch = raw.match(/(?:^|\s)content=([\s\S]+)$/);
+  if (contentMatch) return contentMatch[1].replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, "").trim();
+  return raw;
+}
+
+async function readAntigravitySubagentFirstPrompt(brainRoot, convId) {
+  if (!convId || !/^[a-zA-Z0-9._-]{4,128}$/.test(convId)) return "";
+  const transcriptPath = path.join(brainRoot, convId, ".system_generated", "logs", "transcript.jsonl");
+  let fh = null;
+  try {
+    fh = await fsp.open(transcriptPath, "r");
+    const buf = Buffer.alloc(16384);
+    const {bytesRead} = await fh.read(buf, 0, buf.length, 0);
+    if (bytesRead <= 0) return "";
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < Math.min(lines.length, 6); i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed.startsWith("{")) continue;
+      let obj;
+      try { obj = JSON.parse(trimmed); } catch { continue; }
+      const typ = String(obj.type || "").toUpperCase();
+      const src = String(obj.source || "").toUpperCase();
+      if (typ === "SYSTEM_MESSAGE") {
+        const extracted = extractSystemMessagePrompt(obj.content || obj.text || "");
+        if (extracted) return extracted;
+      } else if (typ === "USER_INPUT" || src === "USER") {
+        const extracted = String(obj.content || obj.text || obj.user_input || "").trim();
+        if (extracted) return extracted;
+      }
+    }
+  } catch {
+    return "";
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+  return "";
+}
+
+async function parseAntigravityParentSubagentLinks(brainRoot, parentIds) {
+  const byChildId = new Map();
+  const invocations = [];
+  const uniqueParents = [...new Set((parentIds || []).map(x => String(x || "").trim()).filter(x => /^[a-zA-Z0-9._-]{4,128}$/.test(x)))];
+  for (const pid of uniqueParents) {
+    const transcriptPath = path.join(brainRoot, pid, ".system_generated", "logs", "transcript.jsonl");
+    const raw = await fsp.readFile(transcriptPath, "utf8").catch(() => "");
+    if (!raw) continue;
+    const pendingInvocations = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) continue;
+      let obj;
+      try { obj = JSON.parse(trimmed); } catch { continue; }
+      const typ = String(obj.type || "").toUpperCase();
+      const ts = parseIsoOrNumMs(obj.created_at);
+      if (typ === "PLANNER_RESPONSE" && Array.isArray(obj.tool_calls)) {
+        for (const tc of obj.tool_calls) {
+          const name = String(tc?.name || tc?.tool || "").trim().toLowerCase();
+          const argsObj = tc?.args && typeof tc.args === "object" ? tc.args : {};
+          if (name === "invoke_subagent" || name === "spawn_agent" || name === "agent" || name === "task") {
+            const role = String(decodeTranscriptArg(argsObj.Role ?? argsObj.role ?? argsObj.Name ?? argsObj.name ?? "") || "").trim();
+            const typeName = String(decodeTranscriptArg(argsObj.TypeName ?? argsObj.typeName ?? argsObj.subagent_type ?? argsObj.agent_type ?? "") || "").trim();
+            const prompt = String(decodeTranscriptArg(argsObj.Prompt ?? argsObj.prompt ?? argsObj.Task ?? argsObj.task ?? argsObj.Description ?? argsObj.description ?? "") || "").trim();
+            const inv = {parentId: pid, role, typeName, prompt, ts, childId: ""};
+            pendingInvocations.push(inv);
+            invocations.push(inv);
+          } else if (name === "send_message") {
+            const recipient = String(decodeTranscriptArg(argsObj.Recipient ?? argsObj.recipient ?? "") || "").trim();
+            if (recipient && /^[a-zA-Z0-9._-]{8,128}$/.test(recipient) && !byChildId.has(recipient)) {
+              byChildId.set(recipient, {parentId: pid, role: "", typeName: "", prompt: "", ts, childId: recipient});
+            }
+          }
+        }
+      } else if (typ === "GENERIC" && typeof obj.content === "string") {
+        const m = obj.content.match(/Created the following subagent:\s*(\{[\s\S]*?\})/i);
+        if (m) {
+          let parsed = null;
+          try { parsed = JSON.parse(m[1]); } catch {}
+          const cid = String(parsed?.conversationId || parsed?.conversation_id || "").trim();
+          if (cid) {
+            const matchedInv = pendingInvocations.shift() || null;
+            const entry = {
+              parentId: pid,
+              role: matchedInv?.role || "",
+              typeName: matchedInv?.typeName || "",
+              prompt: matchedInv?.prompt || "",
+              ts: ts || matchedInv?.ts || 0,
+              childId: cid,
+            };
+            if (matchedInv) matchedInv.childId = cid;
+            const prev = byChildId.get(cid);
+            byChildId.set(cid, {
+              ...prev,
+              ...entry,
+              role: entry.role || prev?.role || "",
+              typeName: entry.typeName || prev?.typeName || "",
+              prompt: entry.prompt || prev?.prompt || "",
+            });
+          }
+        }
+      }
+    }
+  }
+  return {byChildId, invocations};
+}
+
+async function readAntigravitySubagentRecallText(brainRoot, convId) {
+  if (!convId || !/^[a-zA-Z0-9._-]{4,128}$/.test(convId)) return "";
+  const transcriptPath = path.join(brainRoot, convId, ".system_generated", "logs", "transcript.jsonl");
+  let fh = null;
+  try {
+    fh = await fsp.open(transcriptPath, "r");
+    const st = await fh.stat();
+    if (!st.size) return "";
+    const readLen = Math.min(st.size, 65536);
+    const offset = Math.max(0, st.size - readLen);
+    const buf = Buffer.alloc(readLen);
+    const {bytesRead} = await fh.read(buf, 0, readLen, offset);
+    if (bytesRead <= 0) return "";
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    const lines = text.split(/\r?\n/);
+    let fallbackResponse = "";
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const trimmed = lines[i].trim();
+      if (!trimmed.startsWith("{")) continue;
+      let obj;
+      try { obj = JSON.parse(trimmed); } catch { continue; }
+      if (String(obj.type || "").toUpperCase() !== "PLANNER_RESPONSE") continue;
+      if (Array.isArray(obj.tool_calls)) {
+        for (let j = obj.tool_calls.length - 1; j >= 0; j--) {
+          const tc = obj.tool_calls[j];
+          if (String(tc?.name || tc?.tool || "").trim().toLowerCase() === "send_message") {
+            const msg = String(decodeTranscriptArg(tc?.args?.Message ?? tc?.args?.message ?? "") || "").trim();
+            if (msg) return msg.slice(0, 2000);
+          }
+        }
+      }
+      if (!fallbackResponse) {
+        const resp = String(obj.response || obj.content || obj.text || "").trim();
+        if (resp) fallbackResponse = resp.slice(0, 2000);
+      }
+    }
+    return fallbackResponse;
+  } catch {
+    return "";
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
+function firstPromptLine(prompt) {
+  const clean = String(prompt || "").replace(/\r\n/g, "\n").trim();
+  if (!clean) return "";
+  const first = clean.split("\n").map(l => l.trim()).find(Boolean) || "";
+  return first.slice(0, 80);
+}
+
 export async function listAntigravitySubagents({
   home = process.env.HOME || os.homedir() || "/home/agent",
   parentId = "",
+  parentIds = [],
+  limit = 60,
 } = {}) {
-  const pid = String(parentId || "").trim();
-  if (!pid) return [];
-  const dbPath = path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db");
-  const out = [];
-  const seen = new Set();
+  const pids = [...new Set([parentId, ...(Array.isArray(parentIds) ? parentIds : [])]
+    .map(x => String(x || "").trim())
+    .filter(Boolean))];
+  if (pids.length === 0) return [];
+  const maxItems = Math.max(1, Math.min(200, Number(limit) || 60));
+  const agyRoot = path.join(home, ".gemini", "antigravity-cli");
+  const brainRoot = path.join(agyRoot, "brain");
+  const dbPath = path.join(agyRoot, "conversation_summaries.db");
+  const {byChildId, invocations} = await parseAntigravityParentSubagentLinks(brainRoot, pids);
+  const byId = new Map();
+  const placeholders = pids.map(() => "?").join(", ");
+
   try {
     const st = fs.lstatSync(dbPath);
     if (st.isFile() && !st.isSymbolicLink()) {
@@ -1028,21 +1261,21 @@ export async function listAntigravitySubagents({
           const cols = db.prepare("PRAGMA table_info(conversation_summaries)").all().map(c => String(c.name));
           if (cols.includes("parent_conversation_id")) {
             const rows = db.prepare(
-              "SELECT conversation_id, title, preview, status, step_count, last_modified_time, agent_name " +
-              "FROM conversation_summaries WHERE parent_conversation_id = ? ORDER BY last_modified_time DESC LIMIT 50",
-            ).all(pid);
+              `SELECT conversation_id, parent_conversation_id, title, preview, status, step_count, last_modified_time, agent_name ` +
+              `FROM conversation_summaries WHERE parent_conversation_id IN (${placeholders}) ORDER BY last_modified_time DESC LIMIT ?`,
+            ).all(...pids, maxItems);
             for (const r of rows) {
               const cid = String(r.conversation_id || "").trim();
-              if (!cid || seen.has(cid)) continue;
-              seen.add(cid);
-              out.push({
+              if (!cid || byId.has(cid)) continue;
+              byId.set(cid, {
                 id: cid,
-                title: String(r.title || r.agent_name || cid.slice(0, 12)),
-                agentName: String(r.agent_name || ""),
-                status: String(r.status || ""),
+                parentId: String(r.parent_conversation_id || "").trim(),
+                dbTitle: String(r.title || "").trim(),
+                agentName: String(r.agent_name || "").trim(),
+                status: String(r.status || "").trim(),
                 stepCount: Number(r.step_count || 0) || 0,
-                updatedAt: Number(r.last_modified_time || 0) || 0,
-                preview: String(r.preview || ""),
+                updatedAt: parseIsoOrNumMs(r.last_modified_time),
+                preview: String(r.preview || "").trim(),
               });
             }
           }
@@ -1051,12 +1284,20 @@ export async function listAntigravitySubagents({
           const pCols = db.prepare("PRAGMA table_info(conversation_parents)").all().map(c => String(c.name));
           const parentCol = pCols.find(c => /parent/i.test(c)) || "parent_conversation_id";
           const childCol = pCols.find(c => /child|conversation_id/i.test(c) && c !== parentCol) || "conversation_id";
-          const rows = db.prepare(`SELECT ${childCol} AS cid FROM conversation_parents WHERE ${parentCol} = ? LIMIT 50`).all(pid);
+          const rows = db.prepare(`SELECT ${childCol} AS cid, ${parentCol} AS pid FROM conversation_parents WHERE ${parentCol} IN (${placeholders}) LIMIT ?`).all(...pids, maxItems);
           for (const r of rows) {
             const cid = String(r.cid || "").trim();
-            if (!cid || seen.has(cid)) continue;
-            seen.add(cid);
-            out.push({id: cid, title: cid.slice(0, 12), agentName: "", status: "", stepCount: 0, updatedAt: 0, preview: ""});
+            if (!cid || byId.has(cid)) continue;
+            byId.set(cid, {
+              id: cid,
+              parentId: String(r.pid || "").trim(),
+              dbTitle: "",
+              agentName: "",
+              status: "",
+              stepCount: 0,
+              updatedAt: 0,
+              preview: "",
+            });
           }
         }
       } finally {
@@ -1064,7 +1305,177 @@ export async function listAntigravitySubagents({
       }
     }
   } catch {}
-  return out;
+
+  for (const [cid, link] of byChildId.entries()) {
+    if (!byId.has(cid)) {
+      byId.set(cid, {
+        id: cid,
+        parentId: link.parentId || "",
+        dbTitle: "",
+        agentName: link.typeName || "",
+        status: "",
+        stepCount: 0,
+        updatedAt: link.ts || 0,
+        preview: "",
+      });
+    }
+  }
+
+  const out = [];
+  for (const item of byId.values()) {
+    const firstPrompt = await readAntigravitySubagentFirstPrompt(brainRoot, item.id);
+    const recallText = await readAntigravitySubagentRecallText(brainRoot, item.id);
+    let link = byChildId.get(item.id) || null;
+    if (firstPrompt && invocations.length > 0) {
+      const promptMatched = invocations.find(inv => inv.prompt && promptsMatchLoose(inv.prompt, firstPrompt));
+      if (promptMatched) {
+        link = promptMatched;
+      }
+    }
+    const role = String(link?.role || "").trim();
+    const agentName = item.agentName || String(link?.typeName || "").trim();
+    const promptFull = firstPrompt || String(link?.prompt || "").trim();
+    const title = role || item.dbTitle || firstPromptLine(promptFull) || agentName || item.id.slice(0, 12);
+    out.push({
+      id: item.id,
+      parentId: item.parentId || link?.parentId || "",
+      title: title.slice(0, 120),
+      role,
+      agentName,
+      status: item.status,
+      stepCount: item.stepCount,
+      updatedAt: item.updatedAt || link?.ts || 0,
+      preview: (item.preview || recallText.slice(0, 220) || promptFull.slice(0, 220)).slice(0, 240),
+      promptPreview: promptFull.slice(0, 320),
+      recallText: recallText.slice(0, 1200),
+    });
+  }
+
+  out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return out.slice(0, maxItems);
+}
+
+export async function resolveAntigravitySubagentByHint({
+  home = process.env.HOME || os.homedir() || "/home/agent",
+  parentId = "",
+  parentIds = [],
+  hintId = "",
+  role = "",
+  prompt = "",
+} = {}) {
+  const agyRoot = path.join(home, ".gemini", "antigravity-cli");
+  const brainRoot = path.join(agyRoot, "brain");
+  const cleanHint = String(hintId || "").trim();
+  const cleanRole = String(role || "").trim();
+  const cleanPrompt = String(prompt || "").trim();
+
+  // 1. Direct brain transcript match by exact or prefix conversationId
+  if (cleanHint && /^[a-zA-Z0-9._-]{4,128}$/.test(cleanHint)) {
+    const directPath = path.join(brainRoot, cleanHint, ".system_generated", "logs", "transcript.jsonl");
+    if (await fsp.stat(directPath).then(s => s.isFile()).catch(() => false)) {
+      return {id: cleanHint, title: cleanRole || cleanHint.slice(0, 12), role: cleanRole};
+    }
+    if (cleanHint.length >= 6 && !/^(?:call_|toolu_)/i.test(cleanHint)) {
+      const dirs = await fsp.readdir(brainRoot, {withFileTypes: true}).catch(() => []);
+      const match = dirs.find(d => d.isDirectory() && d.name.toLowerCase().startsWith(cleanHint.toLowerCase()));
+      if (match) {
+        const p = path.join(brainRoot, match.name, ".system_generated", "logs", "transcript.jsonl");
+        if (await fsp.stat(p).then(s => s.isFile()).catch(() => false)) {
+          return {id: match.name, title: cleanRole || match.name.slice(0, 12), role: cleanRole};
+        }
+      }
+    }
+  }
+
+  // 2. Match within current / previous parent sessions
+  const candidates = await listAntigravitySubagents({home, parentId, parentIds, limit: 80});
+  const pickFrom = (list) => {
+    if (cleanHint) {
+      const byExact = list.find(c => c.id.toLowerCase() === cleanHint.toLowerCase());
+      if (byExact) return byExact;
+      if (cleanHint.length >= 6) {
+        const byPrefix = list.find(c => c.id.toLowerCase().startsWith(cleanHint.toLowerCase()));
+        if (byPrefix) return byPrefix;
+      }
+    }
+    if (cleanPrompt) {
+      const byPrompt = list.find(c =>
+        (c.promptPreview && promptsMatchLoose(c.promptPreview, cleanPrompt)) ||
+        (c.preview && promptsMatchLoose(c.preview, cleanPrompt)),
+      );
+      if (byPrompt) return byPrompt;
+    }
+    if (cleanRole) {
+      const needle = cleanRole.toLowerCase();
+      const byRole = list.find(c =>
+        String(c.role || "").trim().toLowerCase() === needle ||
+        String(c.title || "").trim().toLowerCase() === needle,
+      );
+      if (byRole) return byRole;
+    }
+    return null;
+  };
+  const directCandidate = pickFrom(candidates);
+  if (directCandidate) return directCandidate;
+
+  // 3. Cross-session fallback (e.g. after remoteSessionId rotation / compaction / rollback)
+  if (!cleanPrompt && !cleanRole) return null;
+  const dbPath = path.join(agyRoot, "conversation_summaries.db");
+  let recentRows = [];
+  try {
+    const st = fs.lstatSync(dbPath);
+    if (st.isFile() && !st.isSymbolicLink()) {
+      const {DatabaseSync} = await import("node:sqlite");
+      const db = new DatabaseSync(dbPath, {readOnly: true});
+      try {
+        const cols = db.prepare("PRAGMA table_info(conversation_summaries)").all().map(c => String(c.name));
+        if (cols.includes("parent_conversation_id")) {
+          recentRows = db.prepare(
+            "SELECT conversation_id, parent_conversation_id, title, agent_name, last_modified_time " +
+            "FROM conversation_summaries WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != '' " +
+            "ORDER BY last_modified_time DESC LIMIT 80",
+          ).all();
+        }
+      } finally {
+        try { db.close(); } catch {}
+      }
+    }
+  } catch {}
+
+  if (cleanPrompt && normalizePromptFingerprint(cleanPrompt).length >= 20) {
+    for (const r of recentRows) {
+      const cid = String(r.conversation_id || "").trim();
+      if (!cid) continue;
+      const fp = await readAntigravitySubagentFirstPrompt(brainRoot, cid);
+      if (fp && promptsMatchLoose(fp, cleanPrompt)) {
+        const pid = String(r.parent_conversation_id || "").trim();
+        let resolvedRole = cleanRole;
+        if (pid) {
+          const {byChildId, invocations} = await parseAntigravityParentSubagentLinks(brainRoot, [pid]);
+          const matchedInv = invocations.find(inv => inv.prompt && promptsMatchLoose(inv.prompt, fp)) || byChildId.get(cid);
+          if (matchedInv?.role) resolvedRole = matchedInv.role;
+        }
+        return {
+          id: cid,
+          parentId: pid,
+          title: resolvedRole || String(r.title || "").trim() || firstPromptLine(fp) || cid.slice(0, 12),
+          role: resolvedRole,
+          agentName: String(r.agent_name || "").trim(),
+          updatedAt: parseIsoOrNumMs(r.last_modified_time),
+        };
+      }
+    }
+  }
+
+  if (cleanRole) {
+    const recentParents = [...new Set(recentRows.map(r => String(r.parent_conversation_id || "").trim()).filter(Boolean))].slice(0, 8);
+    if (recentParents.length > 0) {
+      const recentList = await listAntigravitySubagents({home, parentIds: recentParents, limit: 80});
+      const byRole = pickFrom(recentList);
+      if (byRole) return byRole;
+    }
+  }
+  return null;
 }
 
 export async function readAntigravityNativeTranscript(home, targetId, opts = {}) {
@@ -1086,6 +1497,7 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
   }
   const messages = [];
   let title = convId.slice(0, 12);
+  let dbAgentName = "";
   let cwd = "";
   let updatedAt = 0;
   try {
@@ -1095,11 +1507,12 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
       const {DatabaseSync} = await import("node:sqlite");
       const db = new DatabaseSync(dbPath, {readOnly: true});
       try {
-        const row = db.prepare("SELECT title, workspace_uris, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1").get(convId);
+        const row = db.prepare("SELECT title, agent_name, workspace_uris, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1").get(convId);
         if (row) {
-          if (row.title) title = String(row.title);
+          if (row.title && String(row.title).trim()) title = String(row.title).trim();
+          if (row.agent_name && String(row.agent_name).trim()) dbAgentName = String(row.agent_name).trim();
           if (row.workspace_uris) cwd = String(row.workspace_uris);
-          if (row.last_modified_time) updatedAt = Number(row.last_modified_time) || 0;
+          if (row.last_modified_time) updatedAt = parseIsoOrNumMs(row.last_modified_time);
         }
       } finally {
         try { db.close(); } catch {}
@@ -1109,34 +1522,71 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
 
   if (exists) {
     const raw = await fsp.readFile(transcriptPath, "utf8").catch(() => "");
+    let capturedPromptTitle = "";
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed.startsWith("{")) continue;
       let obj;
       try { obj = JSON.parse(trimmed); } catch { continue; }
-      const ts = obj.created_at ? (Date.parse(obj.created_at) || 0) : 0;
+      const ts = parseIsoOrNumMs(obj.created_at);
       if (ts > updatedAt) updatedAt = ts;
       const typ = String(obj.type || "").toUpperCase();
       const src = String(obj.source || "").toUpperCase();
-      if (typ === "USER_INPUT" || src === "USER") {
+      if (typ === "SYSTEM_MESSAGE") {
+        const promptTxt = extractSystemMessagePrompt(obj.content || obj.text || "");
+        if (promptTxt) {
+          if (!capturedPromptTitle) capturedPromptTitle = firstPromptLine(promptTxt);
+          messages.push({role: "user", name: "任务指令", text: promptTxt.slice(0, 4000), ts});
+        }
+      } else if (typ === "USER_INPUT" || src === "USER") {
         const txt = String(obj.content || obj.text || obj.user_input || "").trim();
-        if (txt) messages.push({role: "user", text: txt, ts});
+        if (txt) {
+          if (!capturedPromptTitle) capturedPromptTitle = firstPromptLine(txt);
+          messages.push({role: "user", text: txt.slice(0, 4000), ts});
+        }
       } else if (typ === "PLANNER_RESPONSE") {
         if (opts.includeThoughts && typeof obj.thinking === "string" && obj.thinking.trim()) {
-          messages.push({role: "thought", text: obj.thinking.trim(), ts});
+          messages.push({role: "thought", name: "推理过程", text: obj.thinking.trim().slice(0, 3000), ts});
         }
         const txt = String(obj.response || obj.content || obj.text || "").trim();
-        if (txt) messages.push({role: "assistant", text: txt, ts});
+        if (txt) messages.push({role: "assistant", text: txt.slice(0, 4000), ts});
         if (opts.includeTools && Array.isArray(obj.tool_calls)) {
           for (const tc of obj.tool_calls) {
-            const name = tc?.name || tc?.tool || "tool";
-            const args = typeof tc?.args === "string" ? tc.args : JSON.stringify(tc?.args || {});
-            messages.push({role: "tool", text: `[${name}] ${args.slice(0, 600)}`, ts});
+            const name = String(tc?.name || tc?.tool || "tool").trim();
+            const rawArgs = tc?.args;
+            if (name === "send_message" && rawArgs && typeof rawArgs === "object") {
+              const msg = String(decodeTranscriptArg(rawArgs.Message ?? rawArgs.message ?? "") || "").trim();
+              if (msg) {
+                messages.push({role: "assistant", name: "向主代理汇报", text: msg.slice(0, 4000), ts});
+                continue;
+              }
+            }
+            let formattedArgs = "";
+            if (typeof rawArgs === "string") {
+              formattedArgs = String(decodeTranscriptArg(rawArgs));
+            } else if (rawArgs && typeof rawArgs === "object") {
+              const decodedObj = {};
+              for (const [k, v] of Object.entries(rawArgs)) {
+                decodedObj[k] = decodeTranscriptArg(v);
+              }
+              formattedArgs = JSON.stringify(decodedObj);
+            } else {
+              formattedArgs = "{}";
+            }
+            messages.push({role: "tool", name, text: `[${name}] ${formattedArgs.slice(0, 1200)}`, ts});
           }
         }
       } else if (opts.includeTools && typ === "GENERIC" && typeof obj.content === "string" && obj.content.trim()) {
-        messages.push({role: "tool", text: obj.content.trim().slice(0, 1200), ts});
+        const cleaned = obj.content
+          .replace(/^Created At:[^\n]*\n(?:Completed At:[^\n]*\n)?/i, "")
+          .trim();
+        if (cleaned) {
+          messages.push({role: "tool", text: cleaned.slice(0, 1600), ts});
+        }
       }
+    }
+    if (title === convId.slice(0, 12)) {
+      title = capturedPromptTitle || dbAgentName || title;
     }
   } else {
     // Fallback to conversations_fts_content if transcript.jsonl isn't present
@@ -1148,7 +1598,7 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
         const rows = db.prepare("SELECT c10 AS title, c13 AS user_body, c14 AS agent_body, c4 AS ts FROM conversations_fts_content WHERE c0 = ? ORDER BY c1 ASC LIMIT 64").all(convId);
         for (const r of rows) {
           if (r.title && title === convId.slice(0, 12)) title = String(r.title);
-          const ts = Number(r.ts || 0) || 0;
+          const ts = parseIsoOrNumMs(r.ts);
           if (r.user_body && String(r.user_body).trim()) messages.push({role: "user", text: String(r.user_body).trim(), ts});
           if (r.agent_body && String(r.agent_body).trim()) messages.push({role: "assistant", text: String(r.agent_body).trim(), ts});
         }
@@ -1159,13 +1609,18 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
   }
 
   if (!exists && messages.length === 0) return null;
+  const maxMsgs = Number(opts.limit) > 0 ? Math.max(4, Math.min(500, Number(opts.limit))) : 0;
+  let finalMessages = messages;
+  if (maxMsgs > 0 && messages.length > maxMsgs) {
+    finalMessages = [messages[0], ...messages.slice(-(maxMsgs - 1))];
+  }
   return {
     engine: "antigravity",
     sessionId: convId,
     title: title.slice(0, 120),
     cwd,
     updatedAt,
-    messages,
+    messages: finalMessages,
   };
 }
 

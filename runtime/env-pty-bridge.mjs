@@ -7,7 +7,14 @@
  */
 import net from "node:net";
 import fs from "node:fs";
-import {spawn} from "node:child_process";
+import {execFile, spawn} from "node:child_process";
+import {promisify} from "node:util";
+import {tmpdir} from "node:os";
+import path from "node:path";
+import {setTimeout as delay} from "node:timers/promises";
+import {PYTHON_PTY_HELPER} from "./terminal-hub.mjs";
+
+const exec = promisify(execFile);
 
 const token = String(process.argv[2] || "").trim();
 const preferredShell = String(process.argv[3] || "").trim();
@@ -54,6 +61,12 @@ const server = net.createServer(socket => {
   let authed = false;
   let buf = Buffer.alloc(0);
   let child = null;
+  let framed = false;
+  let control = null, ttyDir = null, ttyPath = null;
+  const cleanup = () => {
+    if (ttyDir) fs.rmSync(ttyDir, {recursive: true, force: true});
+  };
+  process.once("exit", cleanup);
 
   const authTimer = setTimeout(() => {
     if (!authed) {
@@ -78,14 +91,24 @@ const server = net.createServer(socket => {
       }
       return null;
     })();
-    if (hasScript) {
-      child = spawn(hasScript, ["-q", "-e", "-f", "-c", `${shell} -l`, "/dev/null"], {
+    if (fs.existsSync("/usr/bin/python3")) {
+      child = spawn("/usr/bin/python3", ["-c", PYTHON_PTY_HELPER, String(cols), String(rows), shell, "-li"], {
+        cwd, env, stdio: ["pipe", "pipe", "pipe", "pipe"],
+      });
+      control = child.stdio[3];
+      control.on("error", () => socket.destroy());
+    } else if (hasScript) {
+      ttyDir = fs.mkdtempSync(path.join(tmpdir(), "solbraid-env-tty-"));
+      env.SOLBRAID_TTY_FILE = path.join(ttyDir, "tty");
+      const launch = 'stty cols "$COLUMNS" rows "$LINES"; tty > "$SOLBRAID_TTY_FILE"; exec "$SHELL" -li';
+      child = spawn(hasScript, ["-q", "-e", "-f", "-c", launch, "/dev/null"], {
         cwd, env, stdio: ["pipe", "pipe", "pipe"],
       });
     } else {
       const args = shell.endsWith("/sh") || shell.endsWith("/ash") ? ["-i"] : ["-l", "-i"];
       child = spawn(shell, args, {cwd, env, stdio: ["pipe", "pipe", "pipe"]});
     }
+    child.stdin.on("error", () => socket.destroy());
     child.stdout.on("data", chunk => { if (!socket.destroyed) socket.write(chunk); });
     child.stderr.on("data", chunk => { if (!socket.destroyed) socket.write(chunk); });
     child.on("close", code => {
@@ -103,31 +126,59 @@ const server = net.createServer(socket => {
     });
   };
 
-  socket.on("data", chunk => {
-    if (!authed) {
-      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
-      const nl = buf.indexOf(10);
-      if (nl < 0) {
-        if (buf.length > 2048) { socket.destroy(); process.exit(1); }
-        return;
+  async function resize(c, r) {
+    if (c < 2 || c > 500 || r < 1 || r > 300) throw new Error("invalid PTY dimensions");
+    if (control) {
+      control.write(`R ${c} ${r}\n`);
+    } else if (ttyDir) {
+      for (let attempt = 0; !ttyPath && attempt < 250 && !socket.destroyed; attempt++) {
+        try {
+          const value = (await fs.promises.readFile(path.join(ttyDir, "tty"), "utf8")).trim();
+          if (/^\/dev\/pts\/\d+$/.test(value)) ttyPath = value;
+        } catch (err) { if (err.code !== "ENOENT") throw err; }
+        if (!ttyPath) await delay(10);
       }
-      const line = buf.subarray(0, nl).toString("utf8").trim();
-      const rest = buf.subarray(nl + 1);
-      buf = Buffer.alloc(0);
-      if (line !== `AUTH ${token}`) {
-        socket.write("ERR\n");
-        socket.destroy();
-        process.exit(1);
-      }
-      authed = true;
-      clearTimeout(authTimer);
-      socket.write("OK\n");
-      launchShell();
-      if (rest.length > 0 && child?.stdin?.writable) child.stdin.write(rest);
-      return;
+      if (!ttyPath) throw new Error("target PTY unavailable");
+      // TIOCSWINSZ on the slave delivers SIGWINCH to its current foreground process group.
+      await exec("stty", ["-F", ttyPath, "cols", String(c), "rows", String(r)], {timeout: 3000});
     }
-    if (child?.stdin?.writable) child.stdin.write(chunk);
-  });
+  }
+
+  async function receive() {
+    for await (const chunk of socket) {
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      if (!authed) {
+        const nl = buf.indexOf(10);
+        if (nl < 0 && buf.length <= 2048) continue;
+        if (nl < 0 || nl > 2048) throw new Error("invalid handshake");
+        const auth = buf.subarray(0, nl).toString("utf8");
+        if (auth.trim() !== `AUTH ${token}`) throw new Error("invalid token");
+        launchShell();
+        framed = auth.endsWith("\t") && Boolean(control || ttyDir);
+        socket.write(framed ? "OK FRAME1\n" : "OK\n");
+        authed = true;
+        clearTimeout(authTimer);
+        buf = buf.subarray(nl + 1);
+      }
+      if (!framed) {
+        if (buf.length) child.stdin.write(buf);
+        buf = Buffer.alloc(0);
+        continue;
+      }
+      while (buf.length >= 5) {
+        const type = buf[0], length = buf.readUInt32BE(1);
+        if (length > 512 * 1024 || (type !== 1 && type !== 2) || (type === 2 && length !== 4)) {
+          throw new Error("invalid bridge frame");
+        }
+        if (buf.length < 5 + length) break;
+        const payload = buf.subarray(5, 5 + length);
+        buf = buf.subarray(5 + length);
+        if (type === 2) await resize(payload.readUInt16BE(0), payload.readUInt16BE(2));
+        else await new Promise((resolve, reject) => child.stdin.write(payload, err => err ? reject(err) : resolve()));
+      }
+    }
+  }
+  receive().catch(() => socket.destroy());
 
   socket.on("close", () => {
     try { child?.kill("SIGTERM"); } catch {}

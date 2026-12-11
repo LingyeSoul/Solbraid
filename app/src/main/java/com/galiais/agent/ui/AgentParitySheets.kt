@@ -54,6 +54,8 @@ import com.galiais.agent.engine.EngineUsageReport
 import com.galiais.agent.engine.MemoryStatusSummary
 import com.galiais.agent.engine.PluginReloadResult
 import com.galiais.agent.engine.QueuedSubmission
+import com.galiais.agent.engine.SubagentDescriptor
+import com.galiais.agent.engine.SubagentInspectTarget
 import com.galiais.agent.engine.SubagentMessageEntry
 import com.galiais.agent.engine.TimelineItem
 import kotlinx.coroutines.CancellationException
@@ -632,16 +634,16 @@ fun QueueAndTasksSheet(
         scope.launch {
             loadingTasks = true
             try {
+                queueError = null
+                try {
+                    app.conversations.listQueue(key)
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    queueError = "读取队列失败：${error.message}"
+                }
                 if (key.engine.isCodexFamily) {
                     val codex = app.conversations.codexFor(key.engine)
-                    queueError = null
-                    try {
-                        codex.listQueue(key)
-                    } catch (cancel: kotlinx.coroutines.CancellationException) {
-                        throw cancel
-                    } catch (error: Exception) {
-                        queueError = "读取队列失败：${error.message}"
-                    }
                     bgTasks = runCatching { codex.listBackgroundTerminals(key) }.getOrDefault(emptyList())
                 }
             } finally {
@@ -666,7 +668,11 @@ fun QueueAndTasksSheet(
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (key.engine.isCodexFamily) "消息队列与后台终端" else "后台任务控制",
+                    when {
+                        key.engine.isCodexFamily -> "消息队列与后台终端"
+                        key.engine.isClaudeFamily -> "消息队列与后台任务"
+                        else -> "消息队列"
+                    },
                     style = MaterialTheme.typography.titleLarge,
                     color = G.ink,
                     modifier = Modifier.weight(1f),
@@ -674,106 +680,129 @@ fun QueueAndTasksSheet(
                 SecondaryPillButton("刷新", enabled = !loadingTasks, onClick = { refreshAll() })
             }
 
-            if (key.engine.isCodexFamily) {
-                val codex = app.conversations.codexFor(key.engine)
-                CrispCard {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("原生消息队列 (${queued.size})", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
-                            if (queued.isNotEmpty() && !running) {
-                                CompactActionButton(text = "立即执行队首", primary = true, onClick = {
-                                    scope.launch {
-                                        runCatching { codex.startQueuedNow(key, queued.first().id) }
-                                            .onFailure { app.conversations.notify("启动队列失败：${it.message}") }
-                                    }
-                                })
-                            }
+            // 通用消息队列：所有 Agent 统一支持排队、编辑、重排、自动 FIFO 派发与运行中即时引导
+            CrispCard {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${if (key.engine.isCodexFamily) "原生消息队列" else "消息队列"} (${queued.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = G.ink,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (queued.isNotEmpty() && !running) {
+                            CompactActionButton(text = "立即执行队首", primary = true, onClick = {
+                                scope.launch {
+                                    runCatching { app.conversations.startQueuedNow(key, queued.first().id) }
+                                        .onSuccess { onDismiss() }
+                                        .onFailure { app.conversations.notify("启动队列失败：${it.message}") }
+                                }
+                            })
                         }
-                        queueError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = G.danger) }
-                        if (queued.isEmpty()) {
-                            if (!loadingTasks && queueError == null) Text("队列为空", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
-                        } else {
-                            queued.forEachIndexed { idx, item ->
-                                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        TagPill("#${idx + 1}", fg = G.accent, bg = G.accentContainer)
-                                        Text(item.text, style = MaterialTheme.typography.bodySmall, color = G.ink, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    }
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        if (idx > 0) {
-                                            CompactActionButton(text = "上移", onClick = {
-                                                val ids = queued.map { it.id }.toMutableList()
-                                                ids[idx] = ids[idx - 1].also { ids[idx - 1] = ids[idx] }
-                                                scope.launch {
-                                                    runCatching { codex.reorderQueuedMessages(key, ids) }
-                                                        .onFailure { app.conversations.notify("重排失败：${it.message}") }
-                                                }
-                                            })
-                                        }
-                                        if (idx < queued.lastIndex) {
-                                            CompactActionButton(text = "下移", onClick = {
-                                                val ids = queued.map { it.id }.toMutableList()
-                                                ids[idx] = ids[idx + 1].also { ids[idx + 1] = ids[idx] }
-                                                scope.launch {
-                                                    runCatching { codex.reorderQueuedMessages(key, ids) }
-                                                        .onFailure { app.conversations.notify("重排失败：${it.message}") }
-                                                }
-                                            })
-                                        }
-                                        if (item.editable) CompactActionButton(text = "编辑", tonal = true, onClick = {
-                                            editingQueued = item
-                                            editingQueuedText = item.text
-                                        })
-                                        CompactActionButton(text = "移除", danger = true, onClick = {
-                                            scope.launch {
-                                                runCatching { codex.deleteQueuedMessage(key, item.id) }
-                                                    .onFailure { app.conversations.notify("移除失败：${it.message}") }
-                                            }
-                                        })
-                                    }
-                                }
-                            }
-                            editingQueued?.let { target ->
-                                Column(
-                                    Modifier.fillMaxWidth().clip(D.shape(10.dp)).background(G.surfaceSubtle).padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text("编辑队列指令", style = MaterialTheme.typography.labelMedium, color = G.accent)
-                                    GaliaisTextField(value = editingQueuedText, onValueChange = { editingQueuedText = it }, placeholder = "修改队列指令内容…")
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        SecondaryPillButton("取消", onClick = { editingQueued = null })
-                                        PrimaryPillButton("保存修改", enabled = !updatingQueued && editingQueuedText.isNotBlank(), onClick = {
-                                            val updatedText = editingQueuedText.trim()
-                                            updatingQueued = true
-                                            app.conversations.launchOperation("更新队列失败") {
-                                                try {
-                                                    codex.updateQueuedMessage(key, target.id, updatedText)
-                                                    if (editingQueued?.id == target.id && editingQueuedText.trim() == updatedText) editingQueued = null
-                                                } finally { updatingQueued = false }
-                                            }
-                                        })
-                                    }
-                                }
-                            }
-                        }
-                        GaliaisTextField(value = newQueuedText, onValueChange = { newQueuedText = it }, placeholder = "输入要排队执行的后续指令…")
-                        PrimaryPillButton(
-                            "加入队列",
-                            enabled = !addingQueued && newQueuedText.isNotBlank(),
-                            onClick = {
-                                val text = newQueuedText.trim()
-                                addingQueued = true
-                                app.conversations.launchOperation("加入队列失败") {
-                                    try {
-                                        codex.enqueueMessage(key, text)
-                                        if (newQueuedText.trim() == text) newQueuedText = ""
-                                    } finally { addingQueued = false }
-                                }
-                            },
+                    }
+                    if (!key.engine.isCodexFamily) {
+                        Text(
+                            "本轮任务正常结束后会自动按顺序发送下一条；运行中也可以直接点「立即引导」实时插入。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = G.inkMuted,
                         )
                     }
+                    queueError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = G.danger) }
+                    if (queued.isEmpty()) {
+                        if (!loadingTasks && queueError == null) Text("队列为空", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                    } else {
+                        queued.forEachIndexed { idx, item ->
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TagPill("#${idx + 1}", fg = G.accent, bg = G.accentContainer)
+                                    Text(item.text, style = MaterialTheme.typography.bodySmall, color = G.ink, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                }
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (running) {
+                                        CompactActionButton(text = "立即引导", primary = true, onClick = {
+                                            scope.launch {
+                                                runCatching { app.conversations.steerQueuedNow(key, item.id) }
+                                                    .onSuccess { onDismiss() }
+                                                    .onFailure { app.conversations.notify("立即引导失败：${it.message}") }
+                                            }
+                                        })
+                                    }
+                                    if (idx > 0) {
+                                        CompactActionButton(text = "上移", onClick = {
+                                            val ids = queued.map { it.id }.toMutableList()
+                                            ids[idx] = ids[idx - 1].also { ids[idx - 1] = ids[idx] }
+                                            scope.launch {
+                                                runCatching { app.conversations.reorderQueuedMessages(key, ids) }
+                                                    .onFailure { app.conversations.notify("重排失败：${it.message}") }
+                                            }
+                                        })
+                                    }
+                                    if (idx < queued.lastIndex) {
+                                        CompactActionButton(text = "下移", onClick = {
+                                            val ids = queued.map { it.id }.toMutableList()
+                                            ids[idx] = ids[idx + 1].also { ids[idx + 1] = ids[idx] }
+                                            scope.launch {
+                                                runCatching { app.conversations.reorderQueuedMessages(key, ids) }
+                                                    .onFailure { app.conversations.notify("重排失败：${it.message}") }
+                                            }
+                                        })
+                                    }
+                                    if (item.editable) CompactActionButton(text = "编辑", tonal = true, onClick = {
+                                        editingQueued = item
+                                        editingQueuedText = item.text
+                                    })
+                                    CompactActionButton(text = "移除", danger = true, onClick = {
+                                        scope.launch {
+                                            runCatching { app.conversations.deleteQueuedMessage(key, item.id) }
+                                                .onFailure { app.conversations.notify("移除失败：${it.message}") }
+                                        }
+                                    })
+                                }
+                            }
+                        }
+                        editingQueued?.let { target ->
+                            Column(
+                                Modifier.fillMaxWidth().clip(D.shape(10.dp)).background(G.surfaceSubtle).padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text("编辑队列指令", style = MaterialTheme.typography.labelMedium, color = G.accent)
+                                GaliaisTextField(value = editingQueuedText, onValueChange = { editingQueuedText = it }, placeholder = "修改队列指令内容…")
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SecondaryPillButton("取消", onClick = { editingQueued = null })
+                                    PrimaryPillButton("保存修改", enabled = !updatingQueued && editingQueuedText.isNotBlank(), onClick = {
+                                        val updatedText = editingQueuedText.trim()
+                                        updatingQueued = true
+                                        app.conversations.launchOperation("更新队列失败") {
+                                            try {
+                                                app.conversations.updateQueuedMessage(key, target.id, updatedText)
+                                                if (editingQueued?.id == target.id && editingQueuedText.trim() == updatedText) editingQueued = null
+                                            } finally { updatingQueued = false }
+                                        }
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    GaliaisTextField(value = newQueuedText, onValueChange = { newQueuedText = it }, placeholder = "输入要排队执行的后续指令…")
+                    PrimaryPillButton(
+                        "加入队列",
+                        enabled = !addingQueued && newQueuedText.isNotBlank(),
+                        onClick = {
+                            val text = newQueuedText.trim()
+                            addingQueued = true
+                            scope.launch {
+                                try {
+                                    app.conversations.enqueue(key, text).join()
+                                    if (newQueuedText.trim() == text) newQueuedText = ""
+                                } finally { addingQueued = false }
+                            }
+                        },
+                    )
                 }
+            }
 
+            if (key.engine.isCodexFamily) {
+                val codex = app.conversations.codexFor(key.engine)
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1016,73 +1045,224 @@ fun MemoryAndGoalSheet(
     }
 }
 
-/** 三端统一子代理独立时间线查看器（Claude / Antigravity / Codex）。 */
+private val SUBAGENT_WS_RE = Regex("\\s+")
+
+private fun normalizeSubagentPrompt(text: String?): String =
+    text.orEmpty().replace(SUBAGENT_WS_RE, " ").trim().lowercase()
+
+internal fun subagentPromptsMatch(a: String?, b: String?): Boolean {
+    val na = normalizeSubagentPrompt(a)
+    val nb = normalizeSubagentPrompt(b)
+    if (na.isEmpty() || nb.isEmpty()) return false
+    val minLen = minOf(na.length, nb.length)
+    if (minLen < 20) return na == nb
+    val probe = minOf(minLen, 120)
+    val pa = na.take(probe)
+    val pb = nb.take(probe)
+    if (pa == pb || na.startsWith(pb) || nb.startsWith(pa)) return true
+    if (probe >= 40 && nb.contains(pa.take(48))) return true
+    return false
+}
+
+internal fun mergeSubagentDescriptors(
+    backend: List<SubagentDescriptor>,
+    timelineCalls: List<TimelineItem.ToolCall>,
+): List<SubagentDescriptor> {
+    val merged = backend.toMutableList()
+    val matchedBackendIdx = mutableSetOf<Int>()
+
+    for (call in timelineCalls) {
+        if (!isInspectableSubagentToolCall(call)) continue
+        val target = extractSubagentInspectTarget(call)
+        val idx = findMatchingDescriptorIndex(merged, target, excludeIndices = matchedBackendIdx)
+        if (idx >= 0) {
+            matchedBackendIdx += idx
+            val cur = merged[idx]
+            val betterTitle = if (cur.title.isBlank() || cur.title == cur.id.take(12)) {
+                target.title?.takeIf(String::isNotBlank) ?: cur.title
+            } else cur.title
+            merged[idx] = cur.copy(
+                title = betterTitle,
+                role = cur.role ?: target.role,
+                promptPreview = cur.promptPreview ?: target.prompt?.take(320),
+                preview = cur.preview ?: target.prompt?.take(220),
+                toolCallId = cur.toolCallId ?: target.toolCallId,
+                fallbackEntries = cur.fallbackEntries.ifEmpty { target.fallbackEntries },
+            )
+        } else {
+            merged += SubagentDescriptor(
+                id = target.hintId ?: target.toolCallId ?: call.id,
+                title = target.title?.takeIf(String::isNotBlank) ?: call.name,
+                role = target.role,
+                agentType = call.name.trim().removePrefix("Run ").trim(),
+                status = call.status.name.lowercase(),
+                preview = target.prompt?.take(220) ?: call.result?.trim()?.take(220),
+                promptPreview = target.prompt?.take(320),
+                toolCallId = target.toolCallId,
+                remoteId = target.hintId,
+                fallbackEntries = target.fallbackEntries,
+            )
+        }
+    }
+    return merged
+}
+
+private fun findMatchingDescriptorIndex(
+    entries: List<SubagentDescriptor>,
+    target: SubagentInspectTarget,
+    excludeIndices: Set<Int> = emptySet(),
+): Int {
+    val hint = target.hintId?.trim()?.takeIf(String::isNotBlank)
+    val toolId = target.toolCallId?.trim()?.takeIf(String::isNotBlank)
+    val prompt = target.prompt?.trim()?.takeIf(String::isNotBlank)
+    val role = target.role?.trim()?.takeIf(String::isNotBlank)
+    val title = target.title?.trim()?.takeIf(String::isNotBlank)
+
+    if (hint != null) {
+        entries.indexOfFirst { e ->
+            (e.remoteId != null && e.remoteId.equals(hint, ignoreCase = true)) || e.id.equals(hint, ignoreCase = true)
+        }.takeIf { it >= 0 }?.let { return it }
+        if (hint.length >= 6) {
+            entries.indexOfFirst { e ->
+                (e.remoteId != null && e.remoteId.startsWith(hint, ignoreCase = true)) || e.id.startsWith(hint, ignoreCase = true)
+            }.takeIf { it >= 0 }?.let { return it }
+        }
+    }
+    if (toolId != null) {
+        entries.indexOfFirst { e -> e.toolCallId == toolId || e.id == toolId }
+            .takeIf { it >= 0 }?.let { return it }
+    }
+    if (prompt != null) {
+        entries.indices.firstOrNull { i ->
+            i !in excludeIndices && (subagentPromptsMatch(entries[i].promptPreview, prompt) || subagentPromptsMatch(entries[i].preview, prompt))
+        }?.let { return it }
+    }
+    val nameNeedles = listOfNotNull(role, title).map(String::lowercase).distinct()
+    if (nameNeedles.isNotEmpty()) {
+        entries.indices.firstOrNull { i ->
+            if (i in excludeIndices) return@firstOrNull false
+            val e = entries[i]
+            val eRole = e.role?.trim()?.lowercase()
+            val eTitle = e.title.trim().lowercase()
+            nameNeedles.any { needle -> needle == eRole || needle == eTitle }
+        }?.let { return it }
+    }
+    return -1
+}
+
+internal fun matchSubagentDescriptor(
+    entries: List<SubagentDescriptor>,
+    target: SubagentInspectTarget?,
+): SubagentDescriptor? {
+    if (target == null) return null
+    val idx = findMatchingDescriptorIndex(entries, target)
+    if (idx >= 0) return entries[idx]
+    if (entries.size == 1 && target.hintId == null && target.prompt.isNullOrBlank() && target.role.isNullOrBlank()) {
+        return entries.first()
+    }
+    val fallbackTitle = target.title?.takeIf(String::isNotBlank)
+        ?: target.role?.takeIf(String::isNotBlank)
+        ?: target.hintId?.take(16)
+        ?: "子代理"
+    return SubagentDescriptor(
+        id = target.hintId ?: target.toolCallId ?: "subagent",
+        title = fallbackTitle,
+        role = target.role,
+        promptPreview = target.prompt?.take(320),
+        toolCallId = target.toolCallId,
+        remoteId = target.hintId,
+        fallbackEntries = target.fallbackEntries,
+    )
+}
+
+/** 全 Agent 统一子代理独立时间线查看器（Claude / Antigravity / Codex / 外部 ACP & CLI & 插件 Agent）。 */
 @Composable
 fun SubagentsInspectorSheet(
     app: GaliaisApplication,
     key: ConversationKey,
-    initialAgentId: String? = null,
+    initialTarget: SubagentInspectTarget? = null,
     onOpenConversation: ((ConversationKey) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
-    var subagentEntries by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    var selectedAgent by remember(initialAgentId) { mutableStateOf<Pair<String, String>?>(null) }
+    var refreshTick by remember { mutableStateOf(0) }
+    var subagentEntries by remember { mutableStateOf<List<SubagentDescriptor>>(emptyList()) }
+    var selectedAgent by remember(key, initialTarget) { mutableStateOf<SubagentDescriptor?>(null) }
+    var initialTargetConsumed by remember(key, initialTarget) { mutableStateOf(false) }
     var transcript by remember { mutableStateOf<List<SubagentMessageEntry>>(emptyList()) }
     var loadingTranscript by remember { mutableStateOf(false) }
 
-    suspend fun loadTranscriptFor(targetId: String): List<SubagentMessageEntry> = when {
-        key.engine.isClaudeFamily ->
-            runCatching { app.conversations.claudeFor(key.engine).subagentMessages(key, targetId) }.getOrDefault(emptyList())
-        key.engine.isAntigravityFamily ->
-            runCatching { app.conversations.hub.agySubagentMessages(key, targetId) }.getOrDefault(emptyList())
-        key.engine.isCodexFamily -> {
-            val childKey = ConversationKey(key.engine, targetId)
-            val existing = app.conversations.state(childKey)
-            val items = if (existing?.loaded == true) existing.items else {
-                runCatching { app.conversations.open(childKey) }
-                app.conversations.state(childKey)?.items.orEmpty()
+    suspend fun loadTranscriptFor(desc: SubagentDescriptor): List<SubagentMessageEntry> {
+        val remote: List<SubagentMessageEntry> = when {
+            key.engine.isClaudeFamily -> runCatching {
+                app.conversations.claudeFor(key.engine).subagentMessages(
+                    key = key,
+                    agentId = desc.remoteId ?: desc.id,
+                    toolUseId = desc.toolCallId,
+                    role = desc.role ?: desc.title,
+                    prompt = desc.promptPreview,
+                )
+            }.getOrDefault(emptyList())
+            key.engine.isAntigravityFamily -> runCatching {
+                app.conversations.hub.agySubagentMessages(
+                    key = key,
+                    subagentId = desc.remoteId,
+                    role = desc.role ?: desc.title,
+                    prompt = desc.promptPreview,
+                    includeThoughts = true,
+                )
+            }.getOrDefault(emptyList())
+            key.engine.isCodexFamily -> {
+                val tid = desc.remoteId?.takeIf(String::isNotBlank)
+                if (tid != null) {
+                    runCatching { app.conversations.codexFor(key.engine).subagentMessages(tid) }.getOrDefault(emptyList())
+                } else emptyList()
             }
-            items.mapNotNull { item ->
-                when (item) {
-                    is TimelineItem.UserMessage -> SubagentMessageEntry("user", "指令", item.text)
-                    is TimelineItem.AgentMessage -> SubagentMessageEntry("assistant", "子代理", item.text)
-                    is TimelineItem.CommandRun -> SubagentMessageEntry("tool", "命令 · ${item.command.take(40)}", item.output.take(1200))
-                    is TimelineItem.ToolCall -> SubagentMessageEntry("tool", item.name, item.result?.take(1200) ?: item.input.take(600))
-                    else -> null
-                }
-            }
+            else -> emptyList()
         }
-        else -> emptyList()
+        return remote.ifEmpty { desc.fallbackEntries }
     }
 
-    LaunchedEffect(key, initialAgentId) {
-        scope.launch {
-            loading = true
-            val list: List<Pair<String, String>> = when {
-                key.engine.isClaudeFamily ->
-                    runCatching { app.conversations.claudeFor(key.engine).listSubagents(key) }.getOrDefault(emptyList()).map { it to it }
-                key.engine.isAntigravityFamily ->
-                    runCatching { app.conversations.hub.listAgySubagents(key) }.getOrDefault(emptyList())
-                key.engine.isCodexFamily ->
-                    app.conversations.summaries.value
-                        .filter { it.parent == key && it.parentKind == ConversationParentKind.SUBAGENT }
-                        .map { it.key.id to it.title.ifBlank { it.key.shortId } }
-                else -> emptyList()
-            }
-            subagentEntries = list
-            loading = false
-            val target = initialAgentId?.takeIf { it.isNotBlank() }?.let { raw ->
-                list.firstOrNull { (id, title) -> id == raw || id.contains(raw, ignoreCase = true) || title.contains(raw, ignoreCase = true) }
-                    ?: if (list.size == 1) list.first() else (raw to raw.take(16))
-            }
-            if (target != null) {
-                selectedAgent = target
-                loadingTranscript = true
-                transcript = loadTranscriptFor(target.first)
-                loadingTranscript = false
-            }
+    LaunchedEffect(key, initialTarget, refreshTick) {
+        loading = true
+        val timelineCalls = app.conversations.state(key)?.items.orEmpty().filterIsInstance<TimelineItem.ToolCall>()
+        val referencedIds = timelineCalls.mapNotNull(::extractSubagentHintId).toSet()
+        val backend: List<SubagentDescriptor> = when {
+            key.engine.isClaudeFamily ->
+                runCatching { app.conversations.claudeFor(key.engine).listSubagentDescriptors(key) }.getOrDefault(emptyList())
+            key.engine.isAntigravityFamily ->
+                runCatching { app.conversations.hub.listAgySubagentDescriptors(key) }.getOrDefault(emptyList())
+            key.engine.isCodexFamily ->
+                runCatching { app.conversations.codexFor(key.engine).listSubagents(key, referencedIds = referencedIds) }.getOrDefault(emptyList())
+            else -> emptyList()
+        }
+        val merged = mergeSubagentDescriptors(backend, timelineCalls)
+        subagentEntries = merged
+        loading = false
+
+        val activeSelection = selectedAgent?.let { prev ->
+            matchSubagentDescriptor(
+                merged,
+                SubagentInspectTarget(
+                    hintId = prev.remoteId,
+                    toolCallId = prev.toolCallId,
+                    title = prev.title,
+                    role = prev.role,
+                    prompt = prev.promptPreview,
+                    fallbackEntries = prev.fallbackEntries,
+                ),
+            )
+        } ?: if (!initialTargetConsumed && initialTarget != null) {
+            initialTargetConsumed = true
+            matchSubagentDescriptor(merged, initialTarget)
+        } else null
+
+        if (activeSelection != null) {
+            selectedAgent = activeSelection
+            loadingTranscript = true
+            transcript = loadTranscriptFor(activeSelection)
+            loadingTranscript = false
         }
     }
 
@@ -1097,23 +1277,25 @@ fun SubagentsInspectorSheet(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (selectedAgent != null) {
                     IconButton(onClick = { selectedAgent = null; transcript = emptyList() }) {
                         Icon(GaliaisIcons.ArrowBack, contentDescription = "返回列表", tint = G.ink, modifier = Modifier.size(18.dp))
                     }
                 }
                 Text(
-                    selectedAgent?.let { "子代理 · ${it.second}" } ?: "子代理执行记录",
+                    selectedAgent?.let { "子代理 · ${it.title}" } ?: "子代理执行记录",
                     style = MaterialTheme.typography.titleLarge,
                     color = G.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (selectedAgent != null && key.engine.isCodexFamily && onOpenConversation != null) {
+                CompactActionButton(text = "刷新", tonal = true, enabled = !loading && !loadingTranscript, onClick = { refreshTick++ })
+                val codexThreadId = selectedAgent?.remoteId?.takeIf(String::isNotBlank)
+                if (codexThreadId != null && key.engine.isCodexFamily && onOpenConversation != null) {
                     CompactActionButton(text = "进入线程", primary = true, onClick = {
-                        val ck = ConversationKey(key.engine, selectedAgent!!.first)
+                        val ck = ConversationKey(key.engine, codexThreadId)
                         onDismiss()
                         onOpenConversation(ck)
                     })
@@ -1127,13 +1309,12 @@ fun SubagentsInspectorSheet(
                     CrispCard { Text("当前会话暂无子代理执行记录。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted) }
                 } else {
                     ScrollableItems(subagentEntries) { entry ->
-                        val (aid, label) = entry
                         Surface(
                             onClick = {
                                 selectedAgent = entry
                                 scope.launch {
                                     loadingTranscript = true
-                                    transcript = loadTranscriptFor(aid)
+                                    transcript = loadTranscriptFor(entry)
                                     loadingTranscript = false
                                 }
                             },
@@ -1142,10 +1323,18 @@ fun SubagentsInspectorSheet(
                             border = BorderStroke(1.dp, G.border),
                         ) {
                             Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(label, style = MaterialTheme.typography.bodyMedium, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (label != aid) {
-                                        Text(aid, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(entry.title, style = MaterialTheme.typography.bodyMedium, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val subMeta = listOfNotNull(
+                                        entry.role?.takeIf { it != entry.title },
+                                        entry.agentType?.takeIf { it != entry.title && it != entry.role },
+                                        entry.remoteId?.take(12),
+                                    ).joinToString(" · ")
+                                    if (subMeta.isNotBlank()) {
+                                        Text(subMeta, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    entry.preview?.takeIf(String::isNotBlank)?.let { prev ->
+                                        Text(prev, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                                 TagPill("查看详情", fg = G.accent, bg = G.accentContainer)
@@ -1156,12 +1345,19 @@ fun SubagentsInspectorSheet(
             } else if (loadingTranscript) {
                 GaliaisProgressBar(progress = null)
             } else if (transcript.isEmpty()) {
-                CrispCard { Text("未读取到该子代理的详细记录。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted) }
+                CrispCard { Text("未读取到该子代理的详细记录，可点击右上角「刷新」重试。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted) }
             } else {
                 ScrollableItems(transcript, maxHeight = 440.dp) { entry ->
+                    val roleColor = when (entry.role.lowercase()) {
+                        "user" -> G.accent
+                        "thought" -> G.inkMuted
+                        "tool" -> G.codex
+                        "system" -> G.warning
+                        else -> G.claude
+                    }
                     CrispCard {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(entry.title, style = MaterialTheme.typography.labelMedium, color = G.accent)
+                            Text(entry.title, style = MaterialTheme.typography.labelMedium, color = roleColor)
                             CodeContent(AnnotatedString(entry.body, SpanStyle(color = G.ink)), baseSize = 11.5f, softWrap = true)
                         }
                     }
@@ -1287,8 +1483,12 @@ fun ClaudeSessionControlSheet(
             }
 
             CrispCard {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("Ultracode 模式", style = MaterialTheme.typography.titleSmall, color = G.ink)
                         Text("在本会话中启用 Ultracode 深度编码模式", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                     }

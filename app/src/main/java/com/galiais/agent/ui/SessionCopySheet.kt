@@ -209,7 +209,7 @@ fun SessionCopyDialog(
         CrispCard(padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
             SettingsToggleRow(
                 title = "同步对话图片附件",
-                subtitle = "按内容寻址复用至新会话，不重复占用磁盘空间",
+                subtitle = "将图片附件复制到目标会话，删除源会话后仍可使用",
                 checked = includeImages,
                 onCheckedChange = { includeImages = it },
             )

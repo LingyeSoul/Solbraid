@@ -1,5 +1,9 @@
 package com.galiais.agent.ui
 
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.view.Choreographer
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -33,18 +37,21 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +62,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.galiais.agent.ui.ds.SolMotionTokens
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -91,8 +99,8 @@ object GaliaisMotion {
     /** 出版级四次方丝滑减速曲线（对标 Claude `Lj80/cj`：`CubicBezier(0.165, 0.84, 0.44, 1.0)`）。 */
     val QuartOutEasing = CubicBezierEasing(0.165f, 0.84f, 0.44f, 1.0f)
 
-    /** 脆弹按压弹簧（对标 ChatGPT `BouncyIndicationScale`：`dampingRatio = 0.5f, stiffness = 10000f`）。 */
-    val BouncyPressSpring = spring<Float>(dampingRatio = 0.5f, stiffness = 10_000f)
+    /** 干脆阻尼按压弹簧（高刚度无过冲回弹，杜绝松手时的微抖闪烁）。 */
+    val BouncyPressSpring = spring<Float>(dampingRatio = 0.86f, stiffness = 950f)
 
     /** 多级弹窗/菜单堆叠景深弹簧（对标 ChatGPT `PopupMenuStack`：`dampingRatio = 1.0f, stiffness = 1500f`）。 */
     val PopupStackSpring = spring<Float>(dampingRatio = 1.0f, stiffness = 1_500f)
@@ -132,26 +140,30 @@ object GaliaisMotion {
     val fabExit: ExitTransition = scaleOut(tween(100, easing = SnappyEaseExit), targetScale = 0.88f) + fadeOut(tween(90))
 }
 
-/** 脆弹按压微缩放（对标 ChatGPT `BouncyIndicationScale`：`0.92f` + `spring(0.5f, 10000f)`）。 */
+/** 按压微缩放：保持 graphicsLayer 节点树稳定（enabled 切换不拆装节点），动画仅在图层绘制阶段读取，零重组零闪烁。 */
 fun Modifier.bouncyPressScale(
     interactionSource: InteractionSource,
     enabled: Boolean = true,
     pressedScale: Float = 0.92f,
 ): Modifier = composed {
+    val reducedMotion = LocalReducedMotion.current
+    if (reducedMotion) return@composed this
     val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (enabled && pressed) pressedScale else 1f,
         animationSpec = GaliaisMotion.BouncyPressSpring,
         label = "bouncyPressScale",
     )
     graphicsLayer {
-        scaleX = scale
-        scaleY = scale
+        val s = scaleState.value
+        scaleX = s
+        scaleY = s
     }
 }
 
-/** 多级浮层堆叠景深微缩（对标 ChatGPT `PopupMenuStack`：`depth=0` 原尺寸，每退后一层平滑微缩 3%）。 */
+/** 多级浮层堆叠景深微缩（对标 ChatGPT `PopupMenuStack`：`depth=0` 原尺寸，每退后一层平滑微缩 3%，减弱动效时静默）。 */
 fun Modifier.popupMenuStackDepth(depth: Int): Modifier = composed {
+    if (LocalReducedMotion.current) return@composed this
     val scale by animateFloatAsState(
         targetValue = GaliaisMotion.popupMenuStackScale(depth),
         animationSpec = GaliaisMotion.PopupStackSpring,
@@ -163,13 +175,22 @@ fun Modifier.popupMenuStackDepth(depth: Int): Modifier = composed {
     }
 }
 
-/** 折叠区域只在显隐切换时改变高度；使用统一减速曲线与同步淡入淡出，父容器不应叠加 spacedBy 或 animateItem 避免跳变。 */
+/** 折叠区域只在显隐切换时改变高度；使用统一减速曲线与同步淡入淡出，减弱动效开启时瞬时切换零位移。 */
 @Composable
 fun AnimatedExpandable(
     expanded: Boolean,
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    if (LocalReducedMotion.current) {
+        if (expanded) {
+            androidx.compose.foundation.layout.Column(
+                modifier = modifier.fillMaxWidth(),
+                content = content,
+            )
+        }
+        return
+    }
     AnimatedVisibility(
         visible = expanded,
         modifier = modifier,
@@ -191,7 +212,7 @@ fun AnimatedExpandable(
     }
 }
 
-/** 箭头与折叠区域使用同一减速曲线与时长同步旋转。 */
+/** 箭头与折叠区域使用同一减速曲线与时长同步旋转（自动响应 `LocalReducedMotion`）。 */
 @Composable
 fun AnimatedChevron(
     expanded: Boolean,
@@ -199,9 +220,10 @@ fun AnimatedChevron(
     size: Dp = 15.dp,
     modifier: Modifier = Modifier,
 ) {
+    val dur = SolMotionTokens.resolveDuration(210, LocalReducedMotion.current)
     val angle by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
-        animationSpec = tween(210, easing = GaliaisMotion.NavEasing),
+        animationSpec = tween(dur, easing = GaliaisMotion.NavEasing),
         label = "chevronAngle",
     )
     Icon(
@@ -218,6 +240,48 @@ fun AnimatedChevron(
  * - 当用户在 `KeepAliveTabHost` 切走标签、在 `NavHost` 离开当前页或按 Home 退后台/息屏时变为 `false` 或离开 `RESUMED`，立即停止全部动效与时钟。
  */
 internal val LocalPageAnimationsActive = compositionLocalOf { true }
+
+/**
+ * 减弱动效一等设计状态（对标系统 `ANIMATOR_DURATION_SCALE == 0f` 或用户/测试显式覆写）：
+ * 开启时禁止位移动画、按压缩放、连续流光与旋转，保留颜色/透明度状态反馈与清晰文字提示。
+ */
+val LocalReducedMotion = compositionLocalOf { false }
+
+/** 读取并实时监听系统动画时长缩放因子，0f 视为开启减弱动效；单元测试或受限环境安全回落 `false`。 */
+@Composable
+fun rememberSystemReducedMotion(): Boolean {
+    val context = LocalContext.current
+    fun readScaleZero(): Boolean = runCatching {
+        Settings.Global.getFloat(
+            context.contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+    }.getOrDefault(false)
+
+    var reduced by remember(context) { mutableStateOf(readScaleZero()) }
+    DisposableEffect(context) {
+        val resolver = runCatching { context.contentResolver }.getOrNull()
+        val uri = runCatching { Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE) }.getOrNull()
+        if (resolver == null || uri == null) {
+            onDispose { }
+        } else {
+            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    reduced = readScaleZero()
+                }
+            }
+            val registered = runCatching {
+                resolver.registerContentObserver(uri, false, observer)
+                true
+            }.getOrDefault(false)
+            onDispose {
+                if (registered) runCatching { resolver.unregisterContentObserver(observer) }
+            }
+        }
+    }
+    return reduced
+}
 
 /**
  * 全局共享智能自适应环境动画时钟（双频道严格截止时间 VSync 锁相 · 静默/失焦在页 30 FPS 省电续跑 / 交互与流式 60 FPS 丝滑提频）：
@@ -411,7 +475,7 @@ internal object AmbientAnimationClock {
 @Composable
 internal fun rememberAmbientAnimationActive(
     active: Boolean = true,
-): Boolean = active && LocalPageAnimationsActive.current
+): Boolean = active && LocalPageAnimationsActive.current && !LocalReducedMotion.current
 
 /**
  * 订阅全局智能 VSync 锁相环境动画时钟，仅在当前页处于活跃（[LocalPageAnimationsActive] 且 `Lifecycle.State.RESUMED`）期间推进；

@@ -923,7 +923,7 @@ class SuperAgentCoordinator internal constructor(
             throw cancel
         } catch (error: Exception) {
             DiffSnapshot(ticket.diffText, ticket.filesChanged, ticket.addedLines, ticket.removedLines,
-                "变更读取失败：${error.message ?: "请重试"}。请在工作区核对后再合并。")
+                "变更读取失败：${error.message ?: error.javaClass.simpleName}。请在工作区核对后再合并。")
         }
     }
 
@@ -1132,7 +1132,7 @@ class SuperAgentCoordinator internal constructor(
                 if (initial.isolated) host.trust(initial.targetCwd)
             }
             var ticket = initial
-            if (ticket.diffText.isBlank() && ticket.filesChanged.isEmpty()) {
+            if (ticket.diffText.isBlank()) {
                 ticket = refreshTicketDiff(ticketId) ?: ticket
             }
             upsert(ticket.copy(reviewStatus = WorkTicket.REVIEW_RUNNING, reviewSummary = "正在由 ${engine.label} 执行代码审查…", updatedAt = System.currentTimeMillis()))
@@ -1203,6 +1203,7 @@ class SuperAgentCoordinator internal constructor(
         if (ticket.filesChanged.isNotEmpty()) {
             appendLine("改动文件（+${ticket.addedLines} / -${ticket.removedLines}）：${ticket.filesChanged.joinToString("、")}")
         }
+        ticket.diffWarning?.takeIf { it.isNotBlank() }?.let { appendLine("变更采集提示：$it") }
         val diff = ticket.diffText.trim()
         if (diff.isNotEmpty()) {
             appendLine()

@@ -469,6 +469,7 @@ internal fun ExpandedComposerDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        SyncFullscreenDialogWindow(G.canvas)
         Surface(
             modifier = Modifier
                 .fillMaxSize()

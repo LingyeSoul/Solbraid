@@ -36,6 +36,10 @@ import {
   isAgyModelCatalogError,
   isSocketPermissionOrNetworkBlocked,
   isSoftNetworkReply,
+  isSoftAgentErrorReply,
+  stripSoftErrorPrefix,
+  extractHttpStatusFromSoftError,
+  splitTrailingSoftAgentError,
   isRetryableAcpError,
   formatAcpNetworkReason,
   parseAgyInternalRetryLine,
@@ -507,8 +511,16 @@ async function testExtensionSyncClaudeHooks() {
       const settings = JSON.parse(fs.readFileSync(path.join(process.env.HOME, ".claude", "settings.json"), "utf8"));
       assert.equal(settings.theme, "dark");
       assert.equal(settings.hooks.PreToolUse.length, 2);
-      assert.ok(settings.hooks.PreToolUse.some(e => !e._solbraidManaged && e.matcher === "Bash"));
-      assert.ok(settings.hooks.PreToolUse.some(e => e._solbraidManaged && e.matcher === "Write"));
+      assert.ok(settings.hooks.PreToolUse.every(e => !Object.hasOwn(e, "_solbraidManaged")));
+      assert.ok(settings.hooks.PreToolUse.some(e => e.matcher === "Bash" && e.hooks?.[0]?.command === "echo user-custom"));
+      assert.ok(settings.hooks.PreToolUse.some(e => e.matcher === "Write" && e.hooks?.[0]?.command === "echo managed"));
+      const res2 = await syncExtensions({
+        registry: {mcpServers: [], skills: [], plugins: [], instructions: [], subagents: [], hooks: []},
+      });
+      assert.equal(res2.claudeHooks, 0);
+      const settingsAfter = JSON.parse(fs.readFileSync(path.join(process.env.HOME, ".claude", "settings.json"), "utf8"));
+      assert.equal(settingsAfter.hooks.PreToolUse.length, 1);
+      assert.equal(settingsAfter.hooks.PreToolUse[0].matcher, "Bash");
     `;
     await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
@@ -727,8 +739,9 @@ async function testDevToolsAndDelegateMcp() {
 
   // 2. 测试通用多边委派 MCP 服务器（delegate_to_agent + delegate_to_codex：并行、无默认超时、可选参数与续跑）
   const pipePath = process.platform === "win32"
-    ? `\\\\.\\pipe\\galiais-del-test-${process.pid}`
-    : path.join(os.tmpdir(), `galiais-del-test-${process.pid}.sock`);
+    ? `\\\\.\\pipe\\galiais-del-test-${process.pid}-${Date.now()}`
+    : path.join(os.tmpdir(), `galiais-del-test-${process.pid}-${Date.now()}.sock`);
+  if (process.platform !== "win32") fs.rmSync(pipePath, {force: true});
   const capturedCalls = [];
   let pendingConns = [];
   const delSrv = net.createServer(conn => {
@@ -818,7 +831,7 @@ async function testDevToolsAndDelegateMcp() {
   // 非法 effort 与非法 resume_session_id 必须明确拒绝
   mcp.stdin.write(JSON.stringify({
     jsonrpc: "2.0", id: 5, method: "tools/call",
-    params: {name: "delegate_to_codex", arguments: {task: "Check", effort: "turbo"}},
+    params: {name: "delegate_to_codex", arguments: {task: "Check", effort: "bad;effort"}},
   }) + "\n");
   const badEffort = await waitMcp(5);
   assert.ok(badEffort.error && /Invalid effort/.test(badEffort.error.message));
@@ -869,6 +882,7 @@ async function testDevToolsAndDelegateMcp() {
 
   mcp.kill("SIGTERM");
   delSrv.close();
+  if (process.platform !== "win32") fs.rmSync(pipePath, {force: true});
 }
 
 async function testPluginKernel() {
@@ -2985,7 +2999,11 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     const mcpSrc = fs.readFileSync(path.join(rootDir, "runtime", "plugin-mcp.mjs"), "utf8");
     assert.ok(mcpSrc.includes('"build_and_apply"'), "solbraid_self_build MCP schema must support build_and_apply");
     const selfBuildScript = fs.readFileSync(path.join(rootDir, "runtime", "self-build-apk.sh"), "utf8");
-    assert.ok(selfBuildScript.includes("org.gradle.daemon.idletimeout=300000"), "self-build-apk.sh must enable auto-expiring Gradle daemon");
+    const idleTimeoutMatch = selfBuildScript.match(/org\.gradle\.daemon\.idletimeout=(\d+)/);
+    assert.ok(
+      idleTimeoutMatch && Number(idleTimeoutMatch[1]) > 0 && Number(idleTimeoutMatch[1]) <= 300000,
+      "self-build-apk.sh must enable auto-expiring Gradle daemon",
+    );
   } finally {
     fs.rmSync(sbHome, {recursive: true, force: true});
   }
@@ -3035,6 +3053,38 @@ async function testAntigravityResilienceAndWatchdog() {
   assert.equal(isSoftNetworkReply("已定位锁屏后出现 failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found 的原因：这是后台断网所致。"), false);
   assert.equal(isSoftNetworkReply("A".repeat(450) + " There was a network issue connecting to the server, please try again."), false);
   assert.equal(isSoftNetworkReply("已为你修复了所有问题。"), false);
+  assert.equal(isSoftNetworkReply("⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use."), false);
+  assert.equal(isSoftNetworkReply("⚠ NOT_FOUND (code 404): Requested entity was not found."), false);
+  assert.equal(isSoftNetworkReply("⚠ PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time."), false);
+
+  // 2b. Antigravity / ACP 软错误识别（含不可重试 400/403/404 gRPC 错误与末尾拼接错误拆分，零误伤正常回复）
+  assert.equal(isSoftAgentErrorReply("⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use."), true);
+  assert.equal(isSoftAgentErrorReply("\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"), true);
+  assert.equal(isSoftAgentErrorReply("⚠ PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time. Detected location: CN."), true);
+  assert.equal(isSoftAgentErrorReply("FAILED_PRECONDITION (code 400): User location is not supported for the API use."), true);
+  assert.equal(isSoftAgentErrorReply("⚠ There was a network issue connecting to the server, please try again."), true);
+  assert.equal(isSoftAgentErrorReply("⚠ 模型请求失败，请检查代理配置"), true);
+  assert.equal(isSoftAgentErrorReply("⚠️ 注意：修改前请先备份数据库。"), false);
+  assert.equal(isSoftAgentErrorReply("### 排查结论\n\n⚠ 这是正常 Markdown 说明文档"), false);
+  assert.equal(isSoftAgentErrorReply("从截图看，状态栏显示：\n```text\n⚠ 完全访问 ▾\n```"), false);
+  assert.equal(
+    stripSoftErrorPrefix("\n⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.\n"),
+    "FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+  );
+  assert.equal(extractHttpStatusFromSoftError("⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use."), 400);
+  assert.equal(extractHttpStatusFromSoftError("⚠ NOT_FOUND (code 404): Requested entity was not found."), 404);
+  const splitTrailing = splitTrailingSoftAgentError("已完成前两步分析。\n\n⚠ NOT_FOUND (code 404): Requested entity was not found.");
+  assert.deepEqual(splitTrailing, {
+    body: "已完成前两步分析。",
+    error: "NOT_FOUND (code 404): Requested entity was not found.",
+    rawError: "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+  });
+  assert.equal(splitTrailingSoftAgentError("示例：\n```text\n⚠ FAILED_PRECONDITION (code 400): demo\n```"), null);
+
+  assert.equal(isRetryableAcpError(new Error("FAILED_PRECONDITION (code 400): User location is not supported for the API use.")), false);
+  assert.equal(isRetryableAcpError(new Error("NOT_FOUND (code 404): Requested entity was not found.")), false);
+  assert.equal(isRetryableAcpError(new Error("PERMISSION_DENIED (code 403): Your location is not eligible.")), false);
+  assert.equal(isRetryableAcpError(new Error("getaddrinfo ENOTFOUND daily-cloudcode-pa.googleapis.com")), true);
 
   assert.equal(isAgyModelCatalogError("failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found"), true);
   assert.equal(isSocketPermissionOrNetworkBlocked(new Error("failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found")), true);
@@ -4343,6 +4393,7 @@ async function testComputerUseEndToEnd() {
     processAction: async p => ({ok: true, action: p.action, processes: [{pid: 42, name: "node"}]}),
     systemAction: async p => ({ok: true, action: p.action, hostname: "test-pc"}),
     clipboardAction: async p => ({ok: true, text: p.action === "set" ? p.text : "CLIP_OK"}),
+    desktopSecurity: async () => ({secureInput: false, appName: "Notepad", bundleId: "com.example.notepad"}),
   };
 
   const token = "solbraid-test-secret-token-256bit-value";
@@ -5273,10 +5324,28 @@ async function testDownloadableAgentNpmUninstall() {
   }
 }
 
+async function testDualModeBackgroundAndSelfBuildHardening() {
+  const claudeHostSrc = fs.readFileSync(path.join(rootDir, "runtime", "claude-host.mjs"), "utf8");
+  assert.ok(claudeHostSrc.includes('env.BASH_DEFAULT_TIMEOUT_MS = "600000"'), "claude-host.mjs must raise default Bash timeout for mobile builds");
+  assert.ok(claudeHostSrc.includes('env.BASH_MAX_TIMEOUT_MS = "3600000"'), "claude-host.mjs must raise max Bash timeout for mobile builds");
+  assert.ok(claudeHostSrc.includes('env.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS = "3600000"'), "claude-host.mjs must raise background Bash timeout");
+  assert.ok(claudeHostSrc.includes('env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "1"'), "claude-host.mjs must disable Android memory-pressure background shell reaping");
+
+  const runLinuxSrc = fs.readFileSync(path.join(rootDir, "runtime", "run-linux.sh"), "utf8");
+  const runProotSrc = fs.readFileSync(path.join(rootDir, "runtime", "run-proot.sh"), "utf8");
+  const selfBuildSrc = fs.readFileSync(path.join(rootDir, "runtime", "self-build-apk.sh"), "utf8");
+  assert.ok(runLinuxSrc.includes('bind_custom_mount "$base/vm-runtime" "/opt/galiais-codex/vm-runtime" "ro"'), "Root mode run-linux.sh must mount vm-runtime read-only for self-build offline hydration");
+  assert.ok(runProotSrc.includes('-b "$base/proot-archives:/opt/galiais-codex/vm-runtime"'), "PRoot mode run-proot.sh must bind isolated proot-archives for self-build offline hydration without exposing privileged vm-runtime");
+  assert.ok(!runProotSrc.includes('-b "$base/vm-runtime:'), "PRoot mode run-proot.sh must never expose host privileged vm-runtime directly");
+  assert.ok(selfBuildSrc.includes('"/opt/galiais-codex/vm-runtime"'), "self-build-apk.sh must read /opt/galiais-codex/vm-runtime in both Root and PRoot modes");
+  assert.ok(selfBuildSrc.includes('"$rt_src"/xterm-*.tgz'), "self-build-apk.sh must hydrate xterm-*.tgz offline terminal archives");
+}
+
 await testLatestThreeAgentProtocolAdaptations();
 await testLiveUsageAndTelemetryRealtime();
 await testThreeAgentRetryAndThoughtAlignment();
 await testDownloadableAgentNpmUninstall();
+await testDualModeBackgroundAndSelfBuildHardening();
 const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();
 await testDesktopParity();

@@ -9,7 +9,17 @@ import org.json.JSONObject
 internal class ExecutionPlanStore(private val directory: File) {
     private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
         .joinToString("") { "%02x".format(it) }
-    private fun conversation(key: ConversationKey) = File(directory, hash(key.route))
+    private fun conversation(key: ConversationKey): File {
+        val legacy = File(directory, hash(key.route))
+        val target = File(File(File(directory, "profiles"), hash(key.engine.id)), legacy.name)
+        if (legacy.isDirectory) {
+            target.parentFile!!.mkdirs()
+            check(legacy.renameTo(target)) { "无法迁移执行计划" }
+        }
+        return target
+    }
+
+    fun purgeEngine(engineId: String) { check(File(File(directory, "profiles"), hash(engineId)).deleteRecursively()) }
     private fun file(key: ConversationKey, id: String) = File(conversation(key), "${hash(id)}.json")
 
     fun restore(key: ConversationKey, message: TimelineItem.UserMessage): TimelineItem.UserMessage {

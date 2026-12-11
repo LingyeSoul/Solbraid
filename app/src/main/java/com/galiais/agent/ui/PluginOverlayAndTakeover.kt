@@ -1,6 +1,5 @@
 package com.galiais.agent.ui
 
-import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -52,7 +51,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -394,10 +392,7 @@ fun PluginFullPageRouteScreen(
                     "navigate" -> parsePluginNavigateTarget(action, pluginId)?.let { (pid, sid) ->
                         if (pluginNav != null) pluginNav(pid, sid) else openingSurface = pid to sid
                     }
-                    "copy" -> action.optString("text").takeIf { it.isNotBlank() }?.let { txt ->
-                        clipboard.setClipEntry(ClipData.newPlainText("sdui", txt).toClipEntry())
-                        app.conversations.notify("已复制到剪贴板")
-                    }
+                    else -> applySduiFormAction(action, formState, clipboard, app.conversations::notify)
                 }
             } catch (e: Exception) {
                 app.conversations.notify("执行插件页面交互失败：${e.message}")

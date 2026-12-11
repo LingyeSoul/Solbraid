@@ -7,6 +7,8 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import com.galiais.agent.ui.ds.SolMotionTokens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -251,7 +253,11 @@ fun OpenSourceLicensesScreen(snackbar: SnackbarHostState? = null, onBack: () -> 
         CrispCard(padding = PaddingValues(0.dp)) {
             OPEN_SOURCE_ENTRIES.forEachIndexed { index, entry ->
                 val expanded = entry.name in expandedNames
-                val chevronRot by animateFloatAsState(if (expanded) 90f else 0f, label = "oss_chevron")
+                val chevronRot by animateFloatAsState(
+                    targetValue = if (expanded) 90f else 0f,
+                    animationSpec = tween(SolMotionTokens.resolveDuration(SolMotionTokens.EXPAND_MS, LocalReducedMotion.current)),
+                    label = "oss_chevron",
+                )
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()

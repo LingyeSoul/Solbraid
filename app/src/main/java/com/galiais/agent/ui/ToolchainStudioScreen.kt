@@ -8,12 +8,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -37,6 +37,8 @@ import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.ProjectDepEcosystem
 import com.galiais.agent.engine.ToolchainCmdResult
 import com.galiais.agent.engine.ToolchainItem
+import com.galiais.agent.ui.ds.SolLinearProgress
+import com.galiais.agent.ui.ds.solVerticalScrollFade
 import kotlinx.coroutines.launch
 
 /** 编译器多版本管理、项目依赖、Ubuntu 系统包与编译工坊。 */
@@ -130,118 +132,132 @@ fun ToolchainStudioScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
         )
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
-        ) {
-            if (!runtime.ready) {
-                CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("运行环境未启动，启动后可管理多版本编译器、项目依赖与系统包。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted, modifier = Modifier.weight(1f))
-                        if (!runtime.busy && runtime.bound) TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
+        if (!runtime.ready || progress != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(D.space(8.dp)),
+            ) {
+                if (!runtime.ready) {
+                    CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("运行环境未启动，启动后可管理多版本编译器、项目依赖与系统包。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                            if (!runtime.busy && runtime.bound) TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
+                        }
                     }
                 }
-            }
 
-            // 实时进度、下载速率/ETA 遥测、镜像源显示与一键终止/重试
-            progress?.let { p ->
-                val isError = p.stage == "error"
-                val isCancelled = p.stage == "cancelled"
-                val isDone = !busyOp && !isError && !isCancelled && p.percent >= 100
-                val toneFg = when {
-                    isError -> G.danger
-                    isCancelled -> G.inkMuted
-                    isDone -> G.success
-                    else -> G.accent
-                }
-                val toneBg = when {
-                    isError -> G.dangerTint.copy(alpha = 0.55f)
-                    isCancelled -> G.surfaceSubtle
-                    isDone -> G.successTint.copy(alpha = 0.5f)
-                    else -> G.accentContainer.copy(alpha = 0.42f)
-                }
-                val phaseLabel = when (p.phase) {
-                    "prepare" -> "准备"
-                    "download" -> "下载中"
-                    "verify" -> "校验中"
-                    "extract" -> "解压中"
-                    "install" -> "安装中"
-                    else -> ""
-                }
-                CrispCard(background = toneBg, borderColor = toneFg.copy(alpha = 0.35f), padding = PaddingValues(12.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (phaseLabel.isNotEmpty() && busyOp) {
-                                TagPill(phaseLabel, fg = toneFg, bg = G.surface)
+                // 实时进度、下载速率/ETA 遥测、镜像源显示与一键终止/重试
+                progress?.let { p ->
+                    val isError = p.stage == "error"
+                    val isCancelled = p.stage == "cancelled"
+                    val isDone = !busyOp && !isError && !isCancelled && p.percent >= 100
+                    val toneFg = when {
+                        isError -> G.danger
+                        isCancelled -> G.inkMuted
+                        isDone -> G.success
+                        else -> G.accent
+                    }
+                    val toneBg = when {
+                        isError -> G.dangerTint.copy(alpha = 0.55f)
+                        isCancelled -> G.surfaceSubtle
+                        isDone -> G.successTint.copy(alpha = 0.5f)
+                        else -> G.accentContainer.copy(alpha = 0.42f)
+                    }
+                    val phaseLabel = when (p.phase) {
+                        "prepare" -> "准备"
+                        "download" -> "下载中"
+                        "verify" -> "校验中"
+                        "extract" -> "解压中"
+                        "install" -> "安装中"
+                        else -> ""
+                    }
+                    CrispCard(background = toneBg, borderColor = toneFg.copy(alpha = 0.35f), padding = PaddingValues(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (phaseLabel.isNotEmpty() && busyOp) {
+                                    TagPill(phaseLabel, fg = toneFg, bg = G.surface)
+                                }
+                                Text(
+                                    p.message.ifBlank { p.stage },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (isError) G.danger else G.ink,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (!isError && !isCancelled) {
+                                    Text("${p.percent.coerceIn(0, 100)}%", fontFamily = Mono, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = toneFg)
+                                }
+                                if (busyOp) {
+                                    CompactActionButton(text = "终止", danger = true, onClick = { scope.launch { app.toolchains.cancelActive() } })
+                                } else {
+                                    if ((isError || isCancelled) && lastInstallSpec != null && runtime.ready) {
+                                        CompactActionButton(text = "重试", primary = true, onClick = {
+                                            val s = lastInstallSpec!!
+                                            app.toolchains.launchInstall(s.id, s.version, s.setDefault, s.extraTargets, s.aptComponents)
+                                        })
+                                    }
+                                    CompactActionButton(text = "收起", onClick = { app.toolchains.clearProgress() })
+                                }
                             }
-                            Text(
-                                p.message.ifBlank { p.stage },
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                color = if (isError) G.danger else G.ink,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                             if (!isError && !isCancelled) {
-                                Text("${p.percent.coerceIn(0, 100)}%", fontFamily = Mono, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = toneFg)
+                                SolLinearProgress(
+                                    progress = p.percent.coerceIn(0, 100) / 100f,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = toneFg,
+                                    trackColor = G.surface,
+                                    height = 5.dp,
+                                    shape = D.chipShape,
+                                )
                             }
-                            if (busyOp) {
-                                CompactActionButton(text = "终止", danger = true, onClick = { scope.launch { app.toolchains.cancelActive() } })
-                            } else {
-                                if ((isError || isCancelled) && lastInstallSpec != null && runtime.ready) {
-                                    CompactActionButton(text = "重试", primary = true, onClick = {
-                                        val s = lastInstallSpec!!
-                                        app.toolchains.launchInstall(s.id, s.version, s.setDefault, s.extraTargets, s.aptComponents)
-                                    })
-                                }
-                                CompactActionButton(text = "收起", onClick = { app.toolchains.clearProgress() })
-                            }
-                        }
-                        if (!isError && !isCancelled) {
-                            LinearProgressIndicator(
-                                progress = { p.percent.coerceIn(0, 100) / 100f },
-                                modifier = Modifier.fillMaxWidth().clip(D.chipShape),
-                                color = toneFg,
-                                trackColor = G.surface,
-                            )
-                        }
-                        val hasMetrics = p.downloadedBytes > 0L || p.speedBytesPerSec > 0L || p.mirror.isNotBlank()
-                        if (hasMetrics && !isError && !isCancelled) {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (p.downloadedBytes > 0L) {
-                                    val dlMb = String.format("%.1f MB", p.downloadedBytes / 1048576.0)
-                                    val txt = if (p.totalBytes > 0L) "$dlMb / ${String.format("%.1f MB", p.totalBytes / 1048576.0)}" else "已下 $dlMb"
-                                    TagPill(txt, fg = G.ink, bg = G.surface)
-                                }
-                                if (p.speedBytesPerSec >= 1024L && busyOp) {
-                                    val spd = if (p.speedBytesPerSec >= 1048576L) String.format("%.2f MB/s", p.speedBytesPerSec / 1048576.0) else "${p.speedBytesPerSec / 1024L} KB/s"
-                                    TagPill(spd, fg = G.accent, bg = G.surface)
-                                }
-                                if (p.etaSeconds > 0 && busyOp) {
-                                    val eta = if (p.etaSeconds >= 60) "剩余 ${p.etaSeconds / 60}m${p.etaSeconds % 60}s" else "剩余 ${p.etaSeconds}s"
-                                    TagPill(eta, fg = G.inkMuted, bg = G.surface)
-                                }
-                                if (p.mirror.isNotBlank()) {
-                                    TagPill(p.mirror, fg = G.inkMuted, bg = G.surface)
+                            val hasMetrics = p.downloadedBytes > 0L || p.speedBytesPerSec > 0L || p.mirror.isNotBlank()
+                            if (hasMetrics && !isError && !isCancelled) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (p.downloadedBytes > 0L) {
+                                        val dlMb = String.format("%.1f MB", p.downloadedBytes / 1048576.0)
+                                        val txt = if (p.totalBytes > 0L) "$dlMb / ${String.format("%.1f MB", p.totalBytes / 1048576.0)}" else "已下 $dlMb"
+                                        TagPill(txt, fg = G.ink, bg = G.surface)
+                                    }
+                                    if (p.speedBytesPerSec >= 1024L && busyOp) {
+                                        val spd = if (p.speedBytesPerSec >= 1048576L) String.format("%.2f MB/s", p.speedBytesPerSec / 1048576.0) else "${p.speedBytesPerSec / 1024L} KB/s"
+                                        TagPill(spd, fg = G.accent, bg = G.surface)
+                                    }
+                                    if (p.etaSeconds > 0 && busyOp) {
+                                        val eta = if (p.etaSeconds >= 60) "剩余 ${p.etaSeconds / 60}m${p.etaSeconds % 60}s" else "剩余 ${p.etaSeconds}s"
+                                        TagPill(eta, fg = G.inkMuted, bg = G.surface)
+                                    }
+                                    if (p.mirror.isNotBlank()) {
+                                        TagPill(p.mirror, fg = G.inkMuted, bg = G.surface)
+                                    }
                                 }
                             }
-                        }
-                        if (logLines.isNotEmpty()) {
-                            Column(Modifier.fillMaxWidth().clip(D.shape(8.dp)).background(G.surfaceSubtle).padding(8.dp)) {
-                                Text(logLines.takeLast(6).joinToString("\n"), fontFamily = Mono, fontSize = 10.sp, lineHeight = 14.sp, color = G.inkMuted)
+                            if (logLines.isNotEmpty()) {
+                                Column(Modifier.fillMaxWidth().clip(D.shape(8.dp)).background(G.surfaceSubtle).padding(8.dp)) {
+                                    Text(logLines.takeLast(6).joinToString("\n"), fontFamily = Mono, fontSize = 10.sp, lineHeight = 14.sp, color = G.inkMuted)
+                                }
                             }
                         }
                     }
                 }
             }
+        }
 
-            KeepAliveTabHost(activeTab = section, modifier = Modifier.fillMaxWidth()) { activeSection ->
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
+        KeepAliveTabHost(
+            activeTab = section,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) { activeSection ->
+            val tabScrollState = rememberScrollState()
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .solVerticalScrollFade(tabScrollState)
+                    .verticalScroll(tabScrollState)
+                    .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
+            ) {
             when (activeSection) {
                 "compilers" -> {
                     CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
@@ -454,9 +470,7 @@ fun ToolchainStudioScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                     )
                 }
             }
-                }
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
 
@@ -527,7 +541,11 @@ fun ToolchainStudioScreen(app: GaliaisApplication, snackbar: SnackbarHostState, 
                 modifier = Modifier.fillMaxWidth(),
             )
             if (eco.ecosystem !in setOf("go", "dotnet")) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     Text("作为开发依赖（devDependencies）安装", style = MaterialTheme.typography.bodySmall, color = G.ink, modifier = Modifier.weight(1f))
                     GaliaisSwitch(checked = isDev, onCheckedChange = { isDev = it })
                 }

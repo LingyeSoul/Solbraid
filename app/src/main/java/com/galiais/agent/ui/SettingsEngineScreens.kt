@@ -31,7 +31,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -60,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.ui.ds.SolLinearProgress
 import com.galiais.agent.engine.AgentAuthState
 import com.galiais.agent.engine.ClaudeAgentSummary
 import com.galiais.agent.engine.CliAuthStatus
@@ -771,7 +771,13 @@ private fun RoutingGroupEditorDialog(
 
 /** Codex 设置专属设置子页面。 */
 @Composable
-fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBack: () -> Unit, onOpenProviders: () -> Unit) {
+fun CodexSettingsScreen(
+    app: GaliaisApplication,
+    snackbar: SnackbarHostState,
+    onBack: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenExtensions: () -> Unit = {},
+) {
     val runtime by app.runtime.snapshot.collectAsState()
     val settings by app.settings.state.collectAsState()
     val accountVersion by app.conversations.codex.accountVersion.collectAsState()
@@ -786,6 +792,9 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
     var skills by remember { mutableStateOf<List<SkillSummary>>(emptyList()) }
     var nativeHooks by remember { mutableStateOf<List<CodexHookSummary>>(emptyList()) }
     var nativePlugins by remember { mutableStateOf<List<CodexPluginSummary>>(emptyList()) }
+    var codexApps by remember { mutableStateOf<List<com.galiais.agent.engine.CodexAppSummary>>(emptyList()) }
+    var inspectingPluginDetail by remember { mutableStateOf<com.galiais.agent.engine.CodexPluginDetail?>(null) }
+    var addMarketplaceDialog by remember { mutableStateOf(false) }
     var pluginActionBusy by remember { mutableStateOf<String?>(null) }
     var rateLimits by remember { mutableStateOf<List<RateLimitSummary>>(emptyList()) }
     var expFeatures by remember { mutableStateOf<List<ExperimentalFeatureItem>>(emptyList()) }
@@ -801,7 +810,7 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
     LaunchedEffect(runtime.ready, accountVersion) {
         if (!runtime.ready) {
             account = null; accountSessions = emptyList(); mcpServers = emptyList(); skills = emptyList()
-            nativeHooks = emptyList(); nativePlugins = emptyList(); rateLimits = emptyList(); expFeatures = emptyList()
+            nativeHooks = emptyList(); nativePlugins = emptyList(); codexApps = emptyList(); rateLimits = emptyList(); expFeatures = emptyList()
             return@LaunchedEffect
         }
         account = try {
@@ -819,7 +828,8 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
         mcpServers = try { app.conversations.codex.mcpServers() } catch (_: Exception) { emptyList() }
         skills = try { app.conversations.codex.skills(settings.defaultCwd) } catch (_: Exception) { emptyList() }
         nativeHooks = try { app.conversations.codex.listHooks() } catch (_: Exception) { emptyList() }
-        nativePlugins = try { app.conversations.codex.listNativePlugins() } catch (_: Exception) { emptyList() }
+        nativePlugins = try { app.conversations.codex.listNativePlugins(settings.defaultCwd) } catch (_: Exception) { emptyList() }
+        codexApps = try { app.conversations.codex.listApps() } catch (_: Exception) { emptyList() }
         rateLimits = try { app.conversations.codex.rateLimits() } catch (_: Exception) { emptyList() }
         expFeatures = try { app.conversations.codex.experimentalFeatures() } catch (_: Exception) { emptyList() }
     }
@@ -1186,11 +1196,13 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                                     color = if (rl.usedPercent >= 85) G.danger else G.inkMuted,
                                 )
                             }
-                            LinearProgressIndicator(
-                                progress = { rl.progressFraction() },
-                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                            SolLinearProgress(
+                                progress = rl.progressFraction(),
+                                modifier = Modifier.fillMaxWidth(),
                                 color = if (rl.usedPercent >= 85) G.danger else if (rl.usedPercent >= 65) G.warning else G.codex,
                                 trackColor = G.surfaceSubtle,
+                                height = 5.dp,
+                                shape = CircleShape,
                             )
                         }
                     }
@@ -1248,14 +1260,25 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                         }
                     }
                     Hairline()
-                    Text("工作区技能（${skills.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("工作区技能（${skills.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
+                        CompactActionButton(text = "刷新", onClick = {
+                            report("刷新技能失败") {
+                                skills = app.conversations.codex.skills(settings.defaultCwd, forceReload = true)
+                            }
+                        })
+                        CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                    }
                     if (skills.isEmpty()) {
                         Text("当前工作区未发现 Codex 技能。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                     } else {
                         ScrollableItems(skills) { sk ->
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(sk.name, fontFamily = Mono, fontSize = 12.sp, color = if (sk.enabled) G.ink else G.inkSubtle, fontWeight = FontWeight.Medium)
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(sk.name, fontFamily = Mono, fontSize = 12.sp, color = if (sk.enabled) G.ink else G.inkSubtle, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                        if (sk.scope.isNotBlank()) TagPill(sk.scope, fg = G.inkMuted, bg = G.surfaceSubtle)
+                                    }
                                     if (sk.description.isNotBlank()) Text(sk.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                                 GaliaisSwitch(checked = sk.enabled, onCheckedChange = { checked ->
@@ -1273,14 +1296,17 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
             SectionLabel("原生插件与 Hooks")
             CrispCard {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("Codex 原生插件（${nativePlugins.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
+                        TagPill("+ 市场", fg = G.codex, bg = G.codexTint, onClick = { addMarketplaceDialog = true })
                         CompactActionButton(text = "刷新", tonal = true, onClick = {
                             report("刷新原生插件失败") {
-                                nativePlugins = app.conversations.codex.listNativePlugins()
+                                nativePlugins = app.conversations.codex.listNativePlugins(settings.defaultCwd, forceRefetch = true)
                                 nativeHooks = app.conversations.codex.listHooks()
+                                codexApps = app.conversations.codex.listApps(forceRefetch = true)
                             }
                         })
+                        CompactActionButton(text = "资源库", onClick = onOpenExtensions)
                     }
                     if (nativePlugins.isEmpty()) {
                         Text("暂无可用的 Codex 原生插件。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
@@ -1290,12 +1316,37 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(pl.name, fontFamily = Mono, fontSize = 12.sp, color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                        Text(pl.name, fontFamily = Mono, fontSize = 12.sp, color = if (pl.enabled || !pl.installed) G.ink else G.inkSubtle, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                                         if (pl.version.isNotBlank()) TagPill("v${pl.version}", fg = G.inkMuted, bg = G.surfaceSubtle)
+                                        if (pl.marketplaceName.isNotBlank()) TagPill(pl.marketplaceName, fg = G.codex, bg = G.codexTint)
                                     }
                                     if (pl.description.isNotBlank()) {
                                         Text(pl.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
+                                }
+                                CompactActionButton(text = "详情", enabled = pluginActionBusy == null, onClick = {
+                                    report("读取插件详情失败") {
+                                        val detail = app.conversations.codex.readNativePluginDetail(pl)
+                                        if (detail != null) inspectingPluginDetail = detail
+                                        else app.conversations.notify("未返回插件 ${pl.name} 的更多详情")
+                                    }
+                                })
+                                if (pl.installed) {
+                                    GaliaisSwitch(checked = pl.enabled, onCheckedChange = { checked ->
+                                        if (pluginActionBusy != null) return@GaliaisSwitch
+                                        pluginActionBusy = pl.id
+                                        scope.launch {
+                                            try {
+                                                app.conversations.codex.setNativePluginEnabled(pl.id, checked)
+                                                nativePlugins = nativePlugins.map { if (it.id == pl.id) it.copy(enabled = checked) else it }
+                                                app.conversations.notify("${if (checked) "已启用" else "已停用"}插件 ${pl.name}")
+                                            } catch (e: Exception) {
+                                                app.conversations.notify("切换插件失败：${e.message}")
+                                            } finally {
+                                                pluginActionBusy = null
+                                            }
+                                        }
+                                    })
                                 }
                                 TagPill(
                                     text = when {
@@ -1311,7 +1362,7 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                                             try {
                                                 if (pl.installed) app.conversations.codex.uninstallNativePlugin(pl.id)
                                                 else app.conversations.codex.installNativePlugin(pl)
-                                                nativePlugins = app.conversations.codex.listNativePlugins()
+                                                nativePlugins = app.conversations.codex.listNativePlugins(settings.defaultCwd, forceRefetch = true)
                                                 app.conversations.notify(if (pl.installed) "已卸载插件 ${pl.name}" else "已安装插件 ${pl.name}")
                                             } catch (e: Exception) {
                                                 app.conversations.notify("操作插件失败：${e.message}")
@@ -1338,6 +1389,25 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                                 if (hk.command.isNotBlank()) {
                                     Text(hk.command, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
+                            }
+                        }
+                    }
+                    if (codexApps.isNotEmpty()) {
+                        Hairline()
+                        Text("已接入应用与连接器（${codexApps.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                        ScrollableItems(codexApps) { appItem ->
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(appItem.name, fontFamily = Mono, fontSize = 12.sp, color = if (appItem.isEnabled) G.ink else G.inkSubtle, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (appItem.description.isNotBlank()) {
+                                        Text(appItem.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                TagPill(
+                                    if (appItem.isAccessible) "已连接" else if (appItem.isEnabled) "待授权" else "已停用",
+                                    fg = if (appItem.isAccessible) G.success else G.inkMuted,
+                                    bg = if (appItem.isAccessible) G.successTint else G.surfaceSubtle,
+                                )
                             }
                         }
                     }
@@ -1372,6 +1442,53 @@ fun CodexSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, on
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+    if (addMarketplaceDialog) {
+        TextInputDialog(
+            title = "添加 Codex 插件市场",
+            initial = "",
+            onDismiss = { addMarketplaceDialog = false },
+        ) { raw ->
+            val src = raw.trim()
+            addMarketplaceDialog = false
+            if (src.isNotEmpty()) {
+                report("添加插件市场失败") {
+                    val added = app.conversations.codex.addMarketplace(src)
+                    nativePlugins = app.conversations.codex.listNativePlugins(settings.defaultCwd, forceRefetch = true)
+                    app.conversations.notify("已添加插件市场：$added")
+                }
+            }
+        }
+    }
+    inspectingPluginDetail?.let { detail ->
+        GaliaisAlertDialog(
+            title = detail.name,
+            onDismissRequest = { inspectingPluginDetail = null },
+            confirmText = "关闭",
+            onConfirm = { inspectingPluginDetail = null },
+            dismissText = null,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (detail.description.isNotBlank()) {
+                    Text(detail.description, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                }
+                if (detail.skills.isNotEmpty()) {
+                    Text("包含技能：${detail.skills.joinToString("、")}", style = MaterialTheme.typography.bodySmall, color = G.ink)
+                }
+                if (detail.mcpServers.isNotEmpty()) {
+                    Text("包含 MCP：${detail.mcpServers.joinToString("、")}", style = MaterialTheme.typography.bodySmall, color = G.ink)
+                }
+                if (detail.hooks.isNotEmpty()) {
+                    Text("包含 Hooks：${detail.hooks.joinToString("、")}", style = MaterialTheme.typography.bodySmall, color = G.ink)
+                }
+                if (detail.apps.isNotEmpty()) {
+                    Text("关联应用：${detail.apps.joinToString("、")}", style = MaterialTheme.typography.bodySmall, color = G.ink)
+                }
+                if (detail.skills.isEmpty() && detail.mcpServers.isEmpty() && detail.hooks.isEmpty() && detail.apps.isEmpty()) {
+                    Text("此插件未声明额外组件清单。", style = MaterialTheme.typography.bodySmall, color = G.inkSubtle)
                 }
             }
         }
@@ -1476,7 +1593,13 @@ fun WebSearchProxySheet(app: GaliaisApplication, onDismiss: () -> Unit) {
 
 /** Claude Code 设置专属设置子页面。 */
 @Composable
-fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBack: () -> Unit, onOpenProviders: () -> Unit) {
+fun ClaudeSettingsScreen(
+    app: GaliaisApplication,
+    snackbar: SnackbarHostState,
+    onBack: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenExtensions: () -> Unit = {},
+) {
     val runtime by app.runtime.snapshot.collectAsState()
     val settings by app.settings.state.collectAsState()
     val authMap by app.conversations.hub.authStates.collectAsState()
@@ -1787,7 +1910,7 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                 Hairline()
                 AgentOptionChips(
                     title = "思维链展示",
-                    options = listOf("auto" to "默认", "summarized" to "显示", "omitted" to "隐藏"),
+                    options = listOf("auto" to "默认", "summarized" to "详细", "highlights" to "要点", "omitted" to "隐藏"),
                     selected = settings.claudeThinkingDisplay,
                     onSelect = { if (it != null) app.settings.setClaudeThinkingDisplay(it) },
                 )
@@ -1949,6 +2072,12 @@ fun ClaudeSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, o
                     }
                 }
             }
+            ClaudeEcosystemSection(
+                app = app,
+                cwd = settings.defaultCwd,
+                runtimeReady = runtime.ready,
+                onOpenExtensions = onOpenExtensions,
+            )
         }
 
         SectionLabel("已信任的项目目录")
@@ -2012,7 +2141,7 @@ private fun ProviderPickerRow(label: String, currentId: String?, officialLabel: 
             }
             Icon(GaliaisIcons.ChevronDown, contentDescription = "选择", tint = G.inkMuted, modifier = Modifier.size(16.dp))
         }
-        GaliaisDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        GaliaisDropdownMenu(expanded = open, onDismissRequest = { open = false }, matchAnchorWidth = true) {
             Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 GaliaisMenuRow(title = officialLabel, selected = currentId == null, onClick = { onSelect(null); open = false })
                 providers.forEach { p ->
@@ -2051,7 +2180,7 @@ private fun ModelPickerRow(label: String, current: String?, options: List<ModelO
             }
             Icon(GaliaisIcons.ChevronDown, contentDescription = "选择", tint = if (options.isNotEmpty()) G.inkMuted else G.inkSubtle, modifier = Modifier.size(16.dp))
         }
-        GaliaisDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        GaliaisDropdownMenu(expanded = open, onDismissRequest = { open = false }, matchAnchorWidth = true) {
             Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (allowDefault) GaliaisMenuRow(title = "引擎默认", selected = current == null, onClick = { onSelect(null); open = false })
                 options.forEach { option ->

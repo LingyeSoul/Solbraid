@@ -58,13 +58,14 @@ class AgentProfileAndLinuxEnvTest {
         assertNotEquals("codex", sanitizedBase)
         assertTrue(AgentProfile.fromJson(original.toJson().put("id", "claude")) == null)
 
-        // AgentCatalog 动态挂载克隆同时保持基础三 Agent 不可变
+        // AgentCatalog 动态挂载克隆同时保持基础内置 Agent 不可变
         AgentCatalog.setClonedProfiles(listOf(original))
         try {
             assertEquals(6, AgentCatalog.baseOnly().size)
             assertEquals(7, AgentCatalog.all().size)
             assertTrue(AgentCatalog.isClonedProfile(original.id))
             assertFalse(AgentCatalog.isClonedProfile("codex"))
+            assertFalse(AgentCatalog.isClonedProfile("pi"))
             assertEquals("claude", AgentCatalog.baseEngineOf(original.id))
         } finally {
             AgentCatalog.setClonedProfiles(emptyList())

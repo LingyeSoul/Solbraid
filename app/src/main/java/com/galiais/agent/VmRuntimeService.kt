@@ -1,5 +1,6 @@
 package com.galiais.agent
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -20,6 +21,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.system.Os
+import com.galiais.agent.engine.Decision
+import com.galiais.agent.engine.PendingRequest
+import com.galiais.agent.island.DynamicIslandNotificationAdapter
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
 import com.galiais.agent.engine.RUNTIME_MODE_ROOT
 import com.galiais.agent.engine.WorkspaceArchive
@@ -54,6 +58,7 @@ class VmRuntimeService : Service() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_RESTART_UPDATED_RUNTIME = "restartUpdatedRuntime"
         const val EXTRA_ENGINE = "engine"
+        const val EXTRA_CONVERSATION_ID = "approvalConversationId"
         const val EXTRA_REQ_ID = "reqId"
         const val OP_RESET_VM = "reset-vm"
         const val OP_DELETE_ALL = "delete-all"
@@ -456,11 +461,7 @@ class VmRuntimeService : Service() {
                 return START_NOT_STICKY
             }
             APPROVE_REQ, DENY_REQ -> {
-                val eng = intent.getStringExtra(EXTRA_ENGINE)
-                val reqId = intent.getStringExtra(EXTRA_REQ_ID)
-                if (!eng.isNullOrBlank() && !reqId.isNullOrBlank()) {
-                    (application as GaliaisApplication).conversations.resolveFromNotification(eng, reqId, intent.action == APPROVE_REQ)
-                }
+                handleNotificationDecision(application as GaliaisApplication, intent)
                 if (!busy && state != "standby") {
                     startedByCommand = false
                     stopSelf()
@@ -582,7 +583,7 @@ class VmRuntimeService : Service() {
                 update("preparing", "新组件启动失败，正在尝试上次可用版本", progress = 0.25f, step = 1, label = "恢复运行组件")
                 try {
                     closeStartupConnections(mode, stopDaemons = false)
-                    checkpoint.restore(File(filesDir, "vm-runtime")) { cancelled.get() }
+                    restoreRuntimeAssets(checkpoint)
                     writeNativeLibMarker()
                     syncHotRuntimeScripts(mode)
                     if (daemonPresent(mode)) stopMuxDaemons(mode)
@@ -623,7 +624,7 @@ class VmRuntimeService : Service() {
         update("preparing", if (firstTimeSetup) "正在准备安装文件" else "正在检查本地运行环境",
             progress = if (firstTimeSetup) 0.05f else 0.18f, step = 1, label = if (firstTimeSetup) "安装 Linux 系统" else "检查运行环境")
         if (!restored) {
-            if (recovered) checkpoint.restore(File(filesDir, "vm-runtime")) { cancelled.get() }
+            if (recovered) restoreRuntimeAssets(checkpoint)
             else copyRuntimeAssets()
         }
         writeNativeLibMarker()
@@ -862,6 +863,13 @@ class VmRuntimeService : Service() {
         if (overflow) fail("界面未及时接收引擎消息，连接已停止；任务结果以引擎记录为准")
     }
 
+    private fun restoreRuntimeAssets(checkpoint: RuntimeCheckpoint) {
+        val host = File(filesDir, "vm-runtime")
+        checkpoint.restore(host) { cancelled.get() }
+        for (name in listOf("run-proot.sh", "run-linux.sh", "chroot-keepalive.sh")) copyRuntimeAsset(host, name)
+        copyProotGuestAssets()
+    }
+
     private fun copyRuntimeAssets() {
         val directory = File(filesDir, "vm-runtime")
         check(directory.isDirectory || directory.mkdirs()) { "无法创建平台程序目录" }
@@ -869,16 +877,43 @@ class VmRuntimeService : Service() {
         check("prepare-vm-runtime.sh" in runtimeAssets && "run-linux.sh" in runtimeAssets && "run-proot.sh" in runtimeAssets) { "安装包缺少运行环境平台程序" }
         for (name in runtimeAssets) {
             check(!cancelled.get()) { "已取消准备运行环境" }
-            val target = File(directory, name)
-            val assetBytes = assets.open("$RUNTIME_ASSETS/$name").use { it.readBytes() }
-            if (target.isFile && target.length() == assetBytes.size.toLong() && runCatching { target.readBytes().contentEquals(assetBytes) }.getOrDefault(false)) {
-                continue
-            }
-            val partial = File(directory, "$name.part")
-            partial.outputStream().use { output -> output.write(assetBytes); output.fd.sync() }
-            check(partial.renameTo(target)) { "无法更新平台程序：$name" }
+            copyRuntimeAsset(directory, name)
         }
         File(directory, RUNTIME_GENERATION_FILE).writeText(runtimeAssetsHash(runtimeAssets) + "\n", Charsets.US_ASCII)
+        copyProotGuestAssets()
+    }
+
+    private fun copyProotGuestAssets() {
+        val cli = setOf(
+            "solbraid-cli.mjs",
+            "solbraid-ctl-client.mjs",
+            "security-policy.mjs",
+            "env-pty-bridge.mjs",
+            "terminal-hub.mjs",
+        )
+        for (name in assets.list(RUNTIME_ASSETS).orEmpty()) {
+            val directory = when {
+                name.endsWith(".tgz") -> "proot-archives"
+                name in cli -> "proot-guest"
+                else -> continue
+            }
+            copyRuntimeAsset(File(filesDir, directory), name)
+        }
+    }
+
+    private fun copyRuntimeAsset(directory: File, name: String) {
+        val target = checkedLocalChild(filesDir, File(directory, name))
+        check(directory.isDirectory || directory.mkdirs())
+        val bytes = assets.open("$RUNTIME_ASSETS/$name").use { it.readBytes() }
+        if (!java.nio.file.Files.isSymbolicLink(target.toPath()) && target.isFile &&
+            target.length() == bytes.size.toLong() && target.readBytes().contentEquals(bytes)) return
+        val partial = File.createTempFile(".asset-", ".part", directory)
+        try {
+            partial.outputStream().use { output -> output.write(bytes); output.fd.sync() }
+            check(partial.renameTo(target)) { "无法更新平台程序：$name" }
+        } finally {
+            partial.delete()
+        }
     }
 
     /** Content hash of every packaged platform script, so daemons restart when scripts change. */
@@ -1738,6 +1773,38 @@ class VmRuntimeService : Service() {
     }
 }
 
+internal fun pendingNotificationDecision(
+    locked: Boolean,
+    engine: String?,
+    conversation: String?,
+    requestId: String?,
+    pending: List<PendingRequest>,
+): PendingRequest? {
+    if (locked || engine.isNullOrBlank() || conversation.isNullOrBlank() || requestId.isNullOrBlank()) return null
+    return pending.singleOrNull {
+        it.engine.id == engine && it.conversation?.engine?.id == engine && it.conversation?.id == conversation &&
+            it.requestId.toString() == requestId && it !is PendingRequest.UserInput && it !is PendingRequest.Elicitation
+    }
+}
+
+private fun handleNotificationDecision(app: GaliaisApplication, intent: Intent) {
+    val engine = intent.getStringExtra(VmRuntimeService.EXTRA_ENGINE)
+    val conversation = intent.getStringExtra(VmRuntimeService.EXTRA_CONVERSATION_ID)
+    val locked = app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
+    if (locked || conversation.isNullOrBlank()) {
+        // Legacy notifications have no bound conversation. Open the normal keyguard-protected UI for review.
+        android.widget.Toast.makeText(app, "请进入 Solbraid 查看待处理审批", android.widget.Toast.LENGTH_SHORT).show()
+        val review = Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ENGINE, engine)
+            .putExtra(DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ID, conversation)
+        runCatching { app.startActivity(review) }
+        return
+    }
+    val target = pendingNotificationDecision(locked, engine, conversation, intent.getStringExtra(VmRuntimeService.EXTRA_REQ_ID),
+        app.conversations.requests.value) ?: return
+    app.conversations.resolve(target, if (intent.action == VmRuntimeService.APPROVE_REQ) Decision.Allow else Decision.Deny("通知栏拒绝"))
+}
+
 /** 通知栏操作非导出广播接收器：规避 Android 12+ 后台点击通知 PendingIntent.getService() 触发 BackgroundServiceStartNotAllowedException。 */
 class VmRuntimeActionReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: android.content.Context, intent: Intent?) {
@@ -1750,11 +1817,7 @@ class VmRuntimeActionReceiver : android.content.BroadcastReceiver() {
             VmRuntimeService.STOP -> if (!VmRuntimeService.requestStopIfRunning()) app.runtime.stop()
             VmRuntimeService.EXIT_STANDBY -> if (!VmRuntimeService.requestExitStandbyIfRunning()) app.runtime.exitStandby()
             VmRuntimeService.APPROVE_REQ, VmRuntimeService.DENY_REQ -> {
-                val eng = intent.getStringExtra(VmRuntimeService.EXTRA_ENGINE)
-                val reqId = intent.getStringExtra(VmRuntimeService.EXTRA_REQ_ID)
-                if (!eng.isNullOrBlank() && !reqId.isNullOrBlank()) {
-                    app.conversations.resolveFromNotification(eng, reqId, intent.action == VmRuntimeService.APPROVE_REQ)
-                }
+                handleNotificationDecision(app, intent)
             }
             com.galiais.agent.island.DynamicIslandNotificationAdapter.ACTION_INTERRUPT_CONV -> {
                 val eng = intent.getStringExtra(com.galiais.agent.island.DynamicIslandNotificationAdapter.EXTRA_OPEN_CONV_ENGINE)

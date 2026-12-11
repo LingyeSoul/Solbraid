@@ -80,6 +80,88 @@ async function verifyEntry(apk, entries, name, expected) {
   return {name, size, sha256:expected.sha256};
 }
 
+function readEntryBuffer(apk, entry) {
+  const fd = fs.openSync(apk, 'r');
+  try {
+    const local = readExactly(fd, 30, entry.offset);
+    if (local.readUInt32LE(0) !== 0x04034b50) throw new Error(`Invalid APK local header: ${entry.name}`);
+    const nameLength = local.readUInt16LE(26), extraLength = local.readUInt16LE(28);
+    const bodyOffset = entry.offset + 30 + nameLength + extraLength;
+    const raw = readExactly(fd, entry.compressedSize, bodyOffset);
+    if (entry.method === 0) return raw;
+    if (entry.method === 8) return zlib.inflateRawSync(raw);
+    throw new Error(`Unsupported APK compression for ${entry.name}: ${entry.method}`);
+  } finally { fs.closeSync(fd); }
+}
+
+/**
+ * 守卫 AGP 9.0.1 / D8 8-bit 寄存器截断缺陷：当 DEX 方法 registers_size >= 256 时，
+ * D8 在 21t/22b 等 8-bit 寄存器指令（如 if-eqz vAA）中可能将高寄存器号 v256+ 静默截断为 v(reg & 0xFF)，
+ * 引发“源码已判空却稳定 NPE 闪退”。在打包验收阶段全量扫描 classes*.dex，强制要求全部自有方法 < 256 寄存器。
+ */
+function verifyDexRegisterBudget(apk, entries, packagePrefix = 'Lcom/galiais/agent/', maxAllowedRegisters = 255) {
+  const violations = [];
+  let maxRegisters = 0;
+  let maxMethod = '';
+  let scannedMethods = 0;
+  for (const [name, entry] of entries.entries()) {
+    if (!/^classes\d*\.dex$/.test(name)) continue;
+    const buf = readEntryBuffer(apk, entry);
+    if (buf.length < 112 || buf.subarray(0, 4).toString('ascii') !== 'dex\n') continue;
+    const u32 = off => buf.readUInt32LE(off);
+    const u16 = off => buf.readUInt16LE(off);
+    const readUleb = off => {
+      let res = 0, shift = 0, b;
+      do { b = buf[off++]; res |= (b & 0x7f) << shift; shift += 7; } while (b & 0x80);
+      return [res, off];
+    };
+    const strOff = u32(60), typeOff = u32(68), methodOff = u32(92), classCount = u32(96), classOff = u32(100);
+    const getStr = idx => {
+      const [, p] = readUleb(u32(strOff + idx * 4));
+      let end = p;
+      while (end < buf.length && buf[end] !== 0) end++;
+      return buf.subarray(p, end).toString('utf8');
+    };
+    const getType = idx => getStr(u32(typeOff + idx * 4));
+    const getMethod = idx => `${getType(u16(methodOff + idx * 8))}.${getStr(u32(methodOff + idx * 8 + 4))}`;
+    for (let c = 0; c < classCount; c++) {
+      const cd = classOff + c * 32;
+      const clsName = getType(u32(cd));
+      if (!clsName.startsWith(packagePrefix)) continue;
+      const dataOff = u32(cd + 24);
+      if (!dataOff) continue;
+      let p = dataOff, sf, ifld, dm, vm;
+      [sf, p] = readUleb(p);
+      [ifld, p] = readUleb(p);
+      [dm, p] = readUleb(p);
+      [vm, p] = readUleb(p);
+      for (let i = 0; i < sf + ifld; i++) { [, p] = readUleb(p); [, p] = readUleb(p); }
+      for (const cnt of [dm, vm]) {
+        let mid = 0;
+        for (let i = 0; i < cnt; i++) {
+          let diff, codeOff;
+          [diff, p] = readUleb(p); mid += diff;
+          [, p] = readUleb(p);
+          [codeOff, p] = readUleb(p);
+          if (!codeOff) continue;
+          scannedMethods++;
+          const regs = u16(codeOff);
+          const ins = u16(codeOff + 2);
+          if (regs > maxRegisters) { maxRegisters = regs; maxMethod = getMethod(mid); }
+          if (regs > maxAllowedRegisters) {
+            violations.push({dex: name, regs, ins, method: getMethod(mid)});
+          }
+        }
+      }
+    }
+  }
+  if (violations.length) {
+    const detail = violations.map(v => `${v.method} (${v.regs} regs, ins=${v.ins}, ${v.dex})`).join('; ');
+    throw new Error(`DEX register budget exceeded (limit <= ${maxAllowedRegisters} to avoid D8 8-bit register truncation bug): ${detail}`);
+  }
+  return {scannedMethods, maxRegisters, maxMethod};
+}
+
 async function verify() {
   const assets = path.join(assetDirectory, 'galiais', 'runtime');
   const components = readManifest(path.join(assets, 'components.json'));
@@ -104,7 +186,8 @@ async function verify() {
     const verified = [];
     for (const expected of components.native[abi]) verified.push(await verifyEntry(apk, entries, `lib/${abi}/${expected.name}`, expected));
     for (const expected of expectedAssets) verified.push(await verifyEntry(apk, entries, runtimePrefix + expected.name, expected));
-    packages.push({file:element.outputFile, abi, nativeFiles:components.native[abi].length, runtimeFiles:expectedAssets.length, verified});
+    const dexAudit = verifyDexRegisterBudget(apk, entries);
+    packages.push({file:element.outputFile, abi, nativeFiles:components.native[abi].length, runtimeFiles:expectedAssets.length, maxDexRegisters:dexAudit.maxRegisters, maxDexMethod:dexAudit.maxMethod, verified});
   }
   return {verified:true, engines:components.engines,
     planVersion:components.plan.version, planFiles:manifest.planFiles, packages};
@@ -113,7 +196,7 @@ async function verify() {
 verify().then(report => {
   fs.mkdirSync(path.dirname(reportFile), {recursive:true});
   fs.writeFileSync(reportFile, JSON.stringify(report, null, 2) + '\n');
-  console.log(JSON.stringify({verified:true, packages:report.packages.map(({file, abi, nativeFiles, runtimeFiles}) => ({file, abi, nativeFiles, runtimeFiles})), planFiles:report.planFiles}));
+  console.log(JSON.stringify({verified:true, packages:report.packages.map(({file, abi, nativeFiles, runtimeFiles, maxDexRegisters}) => ({file, abi, nativeFiles, runtimeFiles, maxDexRegisters})), planFiles:report.planFiles, sdkFiles:report.sdkFiles}));
 }).catch(error => {
   fs.mkdirSync(path.dirname(reportFile), {recursive:true});
   fs.writeFileSync(reportFile, JSON.stringify({verified:false, error:error.message}, null, 2) + '\n');

@@ -1,6 +1,9 @@
 package com.galiais.agent.ui
 
+import android.content.Context
 import android.os.Trace
+import androidx.core.content.res.ResourcesCompat
+import com.galiais.agent.R
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.HISTORY_PAGE_TURNS
@@ -8,6 +11,7 @@ import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.splitMessageSegments
 import com.galiais.agent.engine.MessageSegment
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -16,6 +20,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.commonmark.node.FencedCodeBlock
@@ -30,6 +37,65 @@ internal inline fun <T> traceChatEntry(sectionName: String, block: () -> T): T {
     } finally {
         if (started) runCatching { Trace.endSection() }
     }
+}
+
+internal data class MigratedChatHandoff(
+    val traceChoices: Map<String, Boolean> = emptyMap(),
+)
+
+/**
+ * 聊天页时间线挂载门控纯函数：
+ * - 已挂载过绝不反向卸载；
+ * - 路由迁移（Claude 分支替换）或内存中已是完整热会话（`loaded == true` 且首帧 O(1) 命中分组缓存）立即在首帧挂载；
+ * - 冷启动/未加载完会话在 260ms 推入转场期间暂缓挂载 `LazyColumn`，让分组、AST、语法高亮与网络拉取在后台并行完成，
+ *   待转场落稳（或安全兜底超时）后一次性挂载，彻底消除安装重启后进会话转场期掉帧。
+ */
+internal fun shouldMountChatTimeline(
+    alreadyMounted: Boolean,
+    hasReadyTimeline: Boolean,
+    wasWarmLoadedOnEntry: Boolean,
+    isMigratedRoute: Boolean,
+    navTransitionSettled: Boolean,
+    transitionFallbackElapsed: Boolean,
+): Boolean {
+    if (alreadyMounted) return true
+    if (!hasReadyTimeline) return false
+    if (isMigratedRoute || wasWarmLoadedOnEntry) return true
+    return navTransitionSettled || transitionFallbackElapsed
+}
+
+internal data class ChatTailLayout(val count: Int, val tailGapPx: Int?, val fits: Boolean) {
+    val aligned get() = count > 0 && tailGapPx != null && (fits || kotlin.math.abs(tailGapPx) <= 2)
+}
+
+/** The recovery budget starts at first layout, however long mounting/measurement took. */
+internal suspend fun awaitChatTail(
+    layouts: Flow<ChatTailLayout>,
+    position: (Int) -> Unit,
+    recover: suspend () -> Unit,
+) {
+    val first = layouts.first { it.count > 0 }
+    if (first.aligned) return
+    val aligned = withTimeoutOrNull(1_200L) {
+        layouts.first { layout ->
+            if (layout.count > 0 && !layout.aligned) position(layout.count - 1)
+            layout.aligned
+        }
+    }
+    if (aligned == null) recover()
+}
+
+internal fun remapTraceChoicesForMigration(
+    traceChoices: Map<String, Boolean>,
+    oldToNewUserId: Map<String, String>,
+): Map<String, Boolean> {
+    if (traceChoices.isEmpty()) return emptyMap()
+    if (oldToNewUserId.isEmpty()) return traceChoices
+    val out = LinkedHashMap<String, Boolean>(traceChoices.size)
+    for ((k, v) in traceChoices) {
+        out[oldToNewUserId[k] ?: k] = v
+    }
+    return out
 }
 
 internal data class PreparedTurnSnapshot(
@@ -80,9 +146,47 @@ internal object ChatTimelinePrepCache {
 
     private val lock = Any()
     private val pool = LinkedHashMap<ConversationKey, Entry>(MAX_CONVERSATIONS + 2, 0.75f, true)
+    private val migratedHandoffs = LinkedHashMap<ConversationKey, MigratedChatHandoff>(6, 0.75f, true)
+    private val coldEnginesWarmed = AtomicBoolean(false)
 
-    private fun entryOf(key: ConversationKey): Entry = synchronized(lock) {
-        pool.getOrPut(key) { Entry() }.also {
+    /** 进程冷启动首帧后在后台一次性预热 CommonMark 解析器、代码高亮词法表与 JetBrains Mono 字体资源，避免首次进入聊天页主线程冷初始化掉帧。 */
+    fun warmColdUiEngines(context: Context) {
+        if (!coldEnginesWarmed.compareAndSet(false, true)) return
+        val appContext = context.applicationContext
+        prepScope.launch {
+            runCatching {
+                parseMarkdownDoc("**warmup** `code`\n\n```kotlin\nval x = 1\n```", renderMath = true)
+            }
+            runCatching {
+                SyntaxHighlight.highlight("val x = 1\nfun run() = x", "kotlin", CodePalettes.githubDark, cacheResult = false)
+            }
+            withContext(Dispatchers.IO) {
+                runCatching { ResourcesCompat.getFont(appContext, R.font.jetbrains_mono_regular) }
+                runCatching { ResourcesCompat.getFont(appContext, R.font.jetbrains_mono_medium) }
+            }
+        }
+    }
+
+    /** 记录 Claude 分支迁移后的零闪烁接管状态（展开轨迹状态 + 首帧立即揭示许可）。 */
+    fun recordMigratedHandoff(
+        newKey: ConversationKey,
+        traceChoices: Map<String, Boolean>,
+        oldToNewUserId: Map<String, String> = emptyMap(),
+    ) = synchronized(lock) {
+        val remapped = remapTraceChoicesForMigration(traceChoices, oldToNewUserId)
+        migratedHandoffs[newKey] = MigratedChatHandoff(traceChoices = remapped)
+        while (migratedHandoffs.size > 6) {
+            val eldest = migratedHandoffs.keys.iterator().next()
+            migratedHandoffs.remove(eldest)
+        }
+    }
+
+    fun consumeMigratedHandoff(key: ConversationKey): MigratedChatHandoff? = synchronized(lock) {
+        migratedHandoffs.remove(key)
+    }
+
+    private fun entryOf(key: ConversationKey, create: () -> Entry = { Entry() }): Entry = synchronized(lock) {
+        pool.getOrPut(key, create).also {
             while (pool.size > MAX_CONVERSATIONS) {
                 val eldest = pool.entries.iterator().next()
                 if (eldest.key == key) break
@@ -270,27 +374,38 @@ internal object ChatTimelinePrepCache {
         turnDurations: Map<String, Long>,
         running: Boolean = false,
     ) {
-        invalidate(oldKey)
-        if (items.isEmpty()) {
-            invalidate(newKey)
-            return
-        }
+        publishMigration(oldKey, newKey, prepareMigration(items, turnDurations, running))
+    }
+
+    class PreparedMigration(val snapshot: PreparedTurnSnapshot, val incremental: TurnBlockIncrementalCache)
+
+    fun prepareMigration(
+        items: List<TimelineItem>, turnDurations: Map<String, Long>, running: Boolean,
+    ): PreparedMigration? {
+        if (items.isEmpty()) return null
         val firstVisible = computeFirstVisibleIndex(items)
         val slice = if (firstVisible == 0) items else items.subList(firstVisible, items.size)
-        val entry = entryOf(newKey)
-        val blocks = entry.incremental.group(slice, turnDurations, running)
+        val incremental = TurnBlockIncrementalCache()
+        val blocks = incremental.group(slice, turnDurations, running)
+        return PreparedMigration(PreparedTurnSnapshot(slice, turnDurations, running, blocks), incremental)
+    }
+
+    fun publishMigration(
+        oldKey: ConversationKey, newKey: ConversationKey, prepared: PreparedMigration?,
+        traceChoices: Map<String, Boolean>? = null, oldToNewUserId: Map<String, String> = emptyMap(),
+    ) {
         synchronized(lock) {
-            entry.inFlightJob?.cancel()
-            entry.inFlightJob = null
-            entry.inFlightKey = null
-            entry.generation++
-            entry.latest = PreparedTurnSnapshot(slice, turnDurations, running, blocks)
+            invalidate(oldKey)
+            invalidate(newKey)
+            if (prepared != null) entryOf(newKey) { Entry(prepared.incremental, prepared.snapshot) }
+            if (traceChoices != null) recordMigratedHandoff(newKey, traceChoices, oldToNewUserId)
         }
     }
 
     fun clearForTests() = synchronized(lock) {
         pool.values.forEach { it.inFlightJob?.cancel() }
         pool.clear()
+        migratedHandoffs.clear()
     }
 
     private fun scheduleTailPrewarm(

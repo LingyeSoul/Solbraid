@@ -38,8 +38,8 @@ sealed class ParsedRemoteQr {
  * 支持离线即时解析与单元测试，无需往返 Node 运行时。
  */
 object RemoteQrParser {
-    private val claudeCodePathRegex = Regex("""claude\.ai/code/((?:cse|session)_[A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
-    private val claudeQuerySessionRegex = Regex("""[?&](?:session|session_id)=((?:cse|session)_[A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+    private val claudeCodePathRegex = Regex("""/code/((?:cse|session)_[A-Za-z0-9_-]+)/?""")
+    private val claudeQuerySessionRegex = Regex("""(?:cse|session)_[A-Za-z0-9_-]+""")
     private val bareClaudeSessionRegex = Regex("""^((?:cse|session)_[A-Za-z0-9_-]{8,})$""")
     private val fragmentTokenRegex = Regex("""token=([^&]+)""")
 
@@ -49,6 +49,21 @@ object RemoteQrParser {
         val digest = MessageDigest.getInstance("SHA-256").digest(trimmed.toByteArray(Charsets.UTF_8))
         val hex = digest.take(8).joinToString("") { "%02x".format(it) }
         return hex.chunked(4).joinToString("-")
+    }
+
+    fun officialWebService(raw: String): String? {
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", true) || uri.rawUserInfo != null || uri.port !in setOf(-1, 443)) return null
+        val host = uri.host?.lowercase() ?: return null
+        if (!uri.rawAuthority.equals(host, true) && !uri.rawAuthority.equals("$host:443", true)) return null
+        val path = uri.rawPath.orEmpty()
+        if (!Regex("""(?:/[A-Za-z0-9._~-]*)*""").matches(path) || path.split('/').any { it == "." || it == ".." }) return null
+        return when {
+            host == "claude.ai" && (path == "/code" || path.startsWith("/code/")) -> "claude"
+            host in setOf("chatgpt.com", "www.chatgpt.com") && (path == "/codex" || path.startsWith("/codex/")) -> "codex"
+            host == "antigravity.google.com" && path in setOf("", "/", "/pair", "/pair/") -> "antigravity"
+            else -> null
+        }
     }
 
     fun parse(rawInput: String): ParsedRemoteQr {
@@ -127,9 +142,13 @@ object RemoteQrParser {
         }
 
         // 3. Claude Code Remote Control URL 或 cse_* / session_* ID
-        val claudeSid = claudeCodePathRegex.find(raw)?.groupValues?.getOrNull(1)
-            ?: claudeQuerySessionRegex.find(raw)?.groupValues?.getOrNull(1)
-            ?: bareClaudeSessionRegex.find(raw)?.groupValues?.getOrNull(1)
+        val service = officialWebService(raw)
+        val claudeSid = if (service == "claude") {
+            val uri = URI(raw)
+            val query = parseQueryParams(uri.rawQuery)
+            claudeCodePathRegex.matchEntire(uri.rawPath)?.groupValues?.getOrNull(1)
+                ?: (query["session"] ?: query["session_id"])?.takeIf { claudeQuerySessionRegex.matches(it) }
+        } else bareClaudeSessionRegex.matchEntire(raw)?.groupValues?.getOrNull(1)
         if (!claudeSid.isNullOrBlank()) {
             return ParsedRemoteQr.UpsertEndpoint(
                 label = "Claude 桌面会话 (${claudeSid.take(14)})",
@@ -212,10 +231,7 @@ object RemoteQrParser {
         }
 
         // 6. Antigravity Remote Control / DesktopHost URL
-        if (raw.startsWith("https://antigravity.google", ignoreCase = true) ||
-            raw.startsWith("http://antigravity.google", ignoreCase = true) ||
-            raw.startsWith("antigravity://", ignoreCase = true)
-        ) {
+        if (service == "antigravity" || raw.substringBefore("?").equals("antigravity://pair", true)) {
             val uri = runCatching { URI(raw) }.getOrNull()
             val queryParams = parseQueryParams(uri?.rawQuery)
             val pubKey = (queryParams["pubkey"] ?: queryParams["public_key"] ?: "").trim()
@@ -231,7 +247,7 @@ object RemoteQrParser {
                         name = name,
                         desktopHostPubKey = pubKey,
                         desktopHostFingerprint = fp,
-                        webUrl = if (raw.startsWith("http", ignoreCase = true)) raw else "https://antigravity.google.com",
+                        webUrl = if (service == "antigravity") raw else "https://antigravity.google.com",
                         localOnlyGuard = true,
                     ),
                 )
@@ -239,13 +255,13 @@ object RemoteQrParser {
             return ParsedRemoteQr.OpenWeb(
                 engine = "antigravity",
                 label = name,
-                webUrl = if (raw.startsWith("http", ignoreCase = true)) raw else "https://antigravity.google.com",
+                webUrl = if (service == "antigravity") raw else "https://antigravity.google.com",
                 detail = "已识别 Antigravity 远控链接，可直接在浏览器中以同 Google 账号打开并控制电脑端。",
             )
         }
 
         // 7. ChatGPT Codex 远控链接
-        if (raw.contains("chatgpt.com/codex", ignoreCase = true) && raw.startsWith("http", ignoreCase = true)) {
+        if (service == "codex") {
             return ParsedRemoteQr.OpenWeb(
                 engine = "codex",
                 label = "ChatGPT Codex 远控",
@@ -255,7 +271,7 @@ object RemoteQrParser {
         }
 
         // 8. 通用 claude.ai/code 链接
-        if (raw.contains("claude.ai/code", ignoreCase = true) && raw.startsWith("http", ignoreCase = true)) {
+        if (service == "claude") {
             return ParsedRemoteQr.OpenWeb(
                 engine = "claude",
                 label = "Claude Code 远控页",

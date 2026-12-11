@@ -17,7 +17,7 @@ import kotlinx.coroutines.withContext
 class DebugToolboxRepository(private val app: GaliaisApplication) {
     private val android = DebugAndroidCollector(app)
     private val multiOs = DebugMultiOsExecutor(app)
-    private val networkLab = DebugNetworkLab(app)
+    private val networkLab = DebugNetworkLab(app, multiOs)
 
     fun buildTargets(): List<DebugTarget> {
         val out = mutableListOf<DebugTarget>()

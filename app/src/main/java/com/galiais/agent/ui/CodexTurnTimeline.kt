@@ -2,8 +2,6 @@ package com.galiais.agent.ui
 
 import android.content.ClipData
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -78,13 +76,17 @@ import com.galiais.agent.engine.ChatArtifact
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.ItemStatus
+import com.galiais.agent.engine.SubagentInspectTarget
 import com.galiais.agent.engine.TimelineItem
+import com.galiais.agent.ui.ds.solPressScale
 import com.galiais.agent.engine.extractArtifactsFromItems
+import com.galiais.agent.engine.isMidTurnTraceNotice
+import com.galiais.agent.engine.normalizeSoftErrorTimelineItems
+import com.galiais.agent.engine.stripSoftErrorPrefix
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val TIMELINE_WS_RE = Regex("\\s+")
-private val TIMELINE_AGENT_ID_RE = Regex("""agentId["']?\s*[:=]\s*["']?([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
 
 /** 单文件变更汇总（按路径去重合并）。 */
 @Immutable
@@ -178,7 +180,7 @@ class ChatTimelineActions(
     val onForkAt: ((TimelineItem.UserMessage) -> Unit)? = null,
     val onInspectDiffs: (List<FileDiff>) -> Unit,
     val onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
-    val onInspectSubagent: ((String?) -> Unit)? = null,
+    val onInspectSubagent: ((SubagentInspectTarget?) -> Unit)? = null,
     val onApprovePlan: ((TimelineItem.Plan) -> Unit)? = null,
     val onRevisePlan: ((TimelineItem.Plan, String) -> Unit)? = null,
 )
@@ -256,8 +258,11 @@ private fun buildSingleTurnBlock(
     durMs: Long?,
     inProgress: Boolean,
 ): TurnBlock {
-    // 清理空推理摘要块（GPT/Claude 省略摘要时常产生空占位，不应展示空白折叠行）
-    val cleaned = body.filterNot { it is TimelineItem.Reasoning && it.summaryText.isBlank() && !it.streaming }
+    // 清理空推理摘要块（GPT/Claude 省略摘要时常产生空占位，不应展示空白折叠行），并兜底将未归类的软错误正文升格为错误卡片
+    val cleaned = normalizeSoftErrorTimelineItems(
+        body.filterNot { it is TimelineItem.Reasoning && it.summaryText.isBlank() && !it.streaming },
+        allTurns = true,
+    )
 
     val finalCandidate: TimelineItem.AgentMessage? = run {
         val msgs = cleaned.filterIsInstance<TimelineItem.AgentMessage>().filter { it.questions.isEmpty() }
@@ -278,7 +283,21 @@ private fun buildSingleTurnBlock(
         }
     }
 
-    val trailingNotices = cleaned.filterIsInstance<TimelineItem.Notice>().filter { it.error }
+    // 仅将真正位于轮次末端的致命报错提升到 trailingNotices（底部红色告警卡）；
+    // 轮次执行过程中产生的后台任务通知、单次权限/Hook 拦截或后续仍有继续执行步骤的通知一律留在 traceItems 原始时间位，
+    // 防止长任务期间底部堆积成片红框、顺序倒置或把最终成功的轮次误标为失败。
+    val trailingNotices = cleaned.withIndex().mapNotNull { (idx, item) ->
+        if (item !is TimelineItem.Notice || !item.error || isMidTurnTraceNotice(item)) return@mapNotNull null
+        val hasWorkAfter = cleaned.drop(idx + 1).any { next ->
+            next is TimelineItem.CommandRun ||
+                next is TimelineItem.FileEdit ||
+                next is TimelineItem.ToolCall ||
+                next is TimelineItem.Delegation ||
+                next is TimelineItem.Reasoning ||
+                (next is TimelineItem.AgentMessage && (next.text.isNotBlank() || next.streaming))
+        }
+        if (hasWorkAfter) null else item
+    }
     val planItems = cleaned.filterIsInstance<TimelineItem.Plan>().filter { it.text.isNotBlank() || it.streaming }
     val visualTools = cleaned.filter(::isVisualToolCallWithArtifact).filterIsInstance<TimelineItem.ToolCall>()
     val questionMessages = cleaned.filterIsInstance<TimelineItem.AgentMessage>().filter { it.questions.isNotEmpty() }
@@ -588,9 +607,10 @@ fun LazyListScope.turnBlockItems(
 
     val answerText = block.finalMessage?.takeIf { !it.streaming && it.text.isNotBlank() }?.text
     val canEditUser = editableUser != null && actions.onEditResend != null
-    val canRegenUser = editableUser != null &&
-        (editableUser.text.isNotBlank() || editableUser.imageCount > 0 || editableUser.images.isNotEmpty()) &&
-        actions.onRegenerate != null
+    val regenUser = editableUser?.takeIf {
+        it.text.isNotBlank() || it.imageCount > 0 || it.images.isNotEmpty()
+    }
+    val canRegenUser = regenUser != null && actions.onRegenerate != null
     val turnFailed = block.trailingNotices.any { it.error }
     val hasFooterTrigger = answerText != null || canEditUser || canRegenUser
     if (!block.inProgress && hasFooterTrigger) {
@@ -604,8 +624,8 @@ fun LazyListScope.turnBlockItems(
             val editCb = remember(editableUser, actions.onEditResend) {
                 editableUser?.let { u -> actions.onEditResend?.let { cb -> ({ cb(u) }) } }
             }
-            val regenCb = remember(canRegenUser, editableUser, actions.onRegenerate) {
-                if (canRegenUser && editableUser != null) actions.onRegenerate?.let { cb -> ({ cb(editableUser) }) } else null
+            val regenCb = remember(regenUser, actions.onRegenerate) {
+                regenUser?.let { u -> actions.onRegenerate?.let { cb -> ({ cb(u) }) } }
             }
             TurnFooterActionBar(
                 copyText = answerText,
@@ -714,9 +734,10 @@ fun TurnBlockView(
 
         val answerText = block.finalMessage?.takeIf { !it.streaming && it.text.isNotBlank() }?.text
         val canEditUser = editableUser != null && onEditResend != null
-        val canRegenUser = editableUser != null &&
-            (editableUser.text.isNotBlank() || editableUser.imageCount > 0 || editableUser.images.isNotEmpty()) &&
-            onRegenerate != null
+        val regenUser = editableUser?.takeIf {
+            it.text.isNotBlank() || it.imageCount > 0 || it.images.isNotEmpty()
+        }
+        val canRegenUser = regenUser != null && onRegenerate != null
         val turnFailed = block.trailingNotices.any { it.error }
         val hasFooterTrigger = answerText != null || canEditUser || canRegenUser
         if (!block.inProgress && hasFooterTrigger) {
@@ -727,7 +748,7 @@ fun TurnBlockView(
                     onQuote("> $snippet\n\n")
                 }) else null,
                 onEditResend = editableUser?.let { u -> onEditResend?.let { cb -> ({ cb(u) }) } },
-                onRegenerate = if (canRegenUser && editableUser != null) onRegenerate?.let { cb -> ({ cb(editableUser) }) } else null,
+                onRegenerate = regenUser?.let { u -> onRegenerate?.let { cb -> ({ cb(u) }) } },
                 emphasizeRetry = turnFailed,
             )
         }
@@ -782,7 +803,7 @@ private fun CodexTurnTrace(
     onOpenConversation: (ConversationKey) -> Unit,
     onCancelDelegation: (String) -> Unit,
     onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
-    onInspectSubagent: ((String?) -> Unit)? = null,
+    onInspectSubagent: ((SubagentInspectTarget?) -> Unit)? = null,
 ) {
     var userOverride by rememberSaveable(block.id) { mutableStateOf<Boolean?>(null) }
     val open = userOverride ?: block.traceExpandedByDefault(expandByDefault)
@@ -860,7 +881,7 @@ private fun TraceItemRow(
     onOpenConversation: (ConversationKey) -> Unit,
     onCancelDelegation: (String) -> Unit,
     onOpenArtifact: ((ChatArtifact) -> Unit)?,
-    onInspectSubagent: ((String?) -> Unit)?,
+    onInspectSubagent: ((SubagentInspectTarget?) -> Unit)?,
     turnRunning: Boolean,
     awaitingApproval: Boolean = false,
 ) {
@@ -886,8 +907,102 @@ private fun TraceItemRow(
                 awaitingApproval = awaitingApproval,
             )
             is TimelineItem.InteractionReceipt -> InteractionReceiptCard(item, initiallyExpanded = false)
+            is TimelineItem.Notice -> CompactTraceNoticeRow(item)
             else -> TimelineItemView(item, onOpenConversation, onCancelDelegation, expandThinking = expandThinking,
                 onOpenArtifact = onOpenArtifact, onInspectSubagent = onInspectSubagent)
+        }
+    }
+}
+
+@Composable
+private fun CompactTraceNoticeRow(item: TimelineItem.Notice) {
+    var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var copied by remember(item.id, item.text) { mutableStateOf(false) }
+    LaunchedEffect(copied) { if (copied) { delay(1200); copied = false } }
+    val fullText = remember(item.text, item.error) {
+        if (item.error) stripSoftErrorPrefix(item.text).ifBlank { item.text } else item.text
+    }
+    val oneLinePreview = remember(fullText) {
+        fullText.replace(TIMELINE_WS_RE, " ").trim().ifBlank { if (item.error) "执行告警" else "系统提示" }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .testTag("trace-notice-toggle-${item.id}")
+                .semantics { stateDescription = if (expanded) "已展开" else "已折叠" }
+                .clickable(interactionSource = null, indication = null, role = Role.Button) { expanded = !expanded }
+                .padding(vertical = 4.dp, horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                if (item.error) GaliaisIcons.AlertTriangle else GaliaisIcons.Info,
+                contentDescription = null,
+                tint = if (item.error) G.danger else G.inkSubtle,
+                modifier = Modifier.size(13.5.dp),
+            )
+            Text(
+                text = oneLinePreview,
+                fontSize = 12.sp,
+                color = if (item.error) G.danger else G.inkMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            AnimatedChevron(
+                expanded = expanded,
+                tint = if (item.error) G.danger.copy(alpha = 0.72f) else G.inkSubtle,
+                size = 12.5.dp,
+            )
+        }
+        AnimatedExpandable(expanded = expanded) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().padding(top = 3.dp, bottom = 1.dp),
+                shape = D.shape(8.dp),
+                color = if (item.error) G.dangerTint else G.surfaceSubtle,
+                border = BorderStroke(
+                    D.borderWidth,
+                    if (item.error) G.danger.copy(alpha = 0.30f) else G.border,
+                ),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = fullText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (item.error) G.danger else G.inkMuted,
+                        )
+                    }
+                    if (fullText.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(D.shape(6.dp))
+                                .semantics { contentDescription = if (copied) "已复制通知" else "复制通知" }
+                                .clickable(role = Role.Button) {
+                                    scope.launch {
+                                        clipboard.setClipEntry(ClipData.newPlainText("notice", fullText).toClipEntry())
+                                        copied = true
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                if (copied) GaliaisIcons.Check else GaliaisIcons.Copy,
+                                contentDescription = null,
+                                tint = if (copied) G.success else if (item.error) G.danger.copy(alpha = 0.72f) else G.inkSubtle,
+                                modifier = Modifier.size(12.5.dp),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -937,7 +1052,7 @@ private fun CompactCommandRow(item: TimelineItem.CommandRun, sessionCwd: String?
             )
             AnimatedChevron(expanded = showOutput, tint = G.inkSubtle, size = 12.5.dp)
             item.durationMs?.takeIf { it >= 200L }?.let { ms ->
-                Text(formatCompactDuration(ms), fontFamily = Mono, fontSize = 11.sp, color = G.inkSubtle)
+                Text(formatCompactDuration(ms), fontFamily = Mono, fontSize = 11.sp, color = G.inkSubtle, maxLines = 1, softWrap = false)
             }
             if (failed) TagPill(item.exitCode?.let { "退出码 $it" } ?: "失败", fg = G.danger, bg = G.dangerTint)
         }
@@ -958,7 +1073,7 @@ private fun CompactCommandRow(item: TimelineItem.CommandRun, sessionCwd: String?
                         verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text("$", fontFamily = Mono, fontSize = 11.sp, color = G.codex, fontWeight = FontWeight.Bold)
+                        Text("$", fontFamily = Mono, fontSize = 11.sp, color = G.codeCodex, fontWeight = FontWeight.Bold)
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -976,10 +1091,12 @@ private fun CompactCommandRow(item: TimelineItem.CommandRun, sessionCwd: String?
                         }
                         if (isLongCommand) {
                             Text(
-                                if (expandFullCommand) "收起" else "展开(${cmdLines.size}行)",
+                                if (expandFullCommand) "收起" else if (cmdLines.size > 1) "展开(${cmdLines.size}行)" else "展开",
                                 fontSize = 11.sp,
-                                color = G.accent,
+                                color = G.codeAccent,
                                 fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier
                                     .clip(D.shape(4.dp))
                                     .clickable { expandFullCommand = !expandFullCommand }
@@ -996,10 +1113,11 @@ private fun CompactCommandRow(item: TimelineItem.CommandRun, sessionCwd: String?
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
-                            Icon(if (copiedKind == "cmd") GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copiedKind == "cmd") G.success else G.codeMuted, modifier = Modifier.size(11.dp))
-                            Text(if (copiedKind == "cmd") "已复制" else "复制", fontSize = 11.sp, color = if (copiedKind == "cmd") G.success else G.codeMuted)
+                            Icon(if (copiedKind == "cmd") GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copiedKind == "cmd") G.codeSuccess else G.codeMuted, modifier = Modifier.size(11.dp))
+                            Text(if (copiedKind == "cmd") "已复制" else "复制", fontSize = 11.sp, color = if (copiedKind == "cmd") G.codeSuccess else G.codeMuted, maxLines = 1, softWrap = false)
                         }
                     }
+                    Box(Modifier.fillMaxWidth().height(D.hairline).background(G.codeBorder.copy(alpha = 0.65f)))
                     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         val showMetaRow = (!item.cwd.isNullOrBlank() && item.cwd != sessionCwd) || item.output.isNotBlank() || item.exitCode != null
                         if (showMetaRow) {
@@ -1015,7 +1133,9 @@ private fun CompactCommandRow(item: TimelineItem.CommandRun, sessionCwd: String?
                                         "exit $code",
                                         fontFamily = Mono,
                                         fontSize = 10.sp,
-                                        color = if (code == 0) G.success else G.danger,
+                                        color = if (code == 0) G.codeSuccess else G.codeDanger,
+                                        maxLines = 1,
+                                        softWrap = false,
                                     )
                                 }
                                 if (item.output.isNotBlank()) {
@@ -1029,8 +1149,8 @@ private fun CompactCommandRow(item: TimelineItem.CommandRun, sessionCwd: String?
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                                     ) {
-                                        Icon(if (copiedKind == "out") GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copiedKind == "out") G.success else G.codeMuted, modifier = Modifier.size(11.dp))
-                                        Text(if (copiedKind == "out") "已复制" else "复制输出", fontSize = 11.sp, color = if (copiedKind == "out") G.success else G.codeMuted)
+                                        Icon(if (copiedKind == "out") GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copiedKind == "out") G.codeSuccess else G.codeMuted, modifier = Modifier.size(11.dp))
+                                        Text(if (copiedKind == "out") "已复制" else "复制输出", fontSize = 11.sp, color = if (copiedKind == "out") G.codeSuccess else G.codeMuted, maxLines = 1, softWrap = false)
                                     }
                                 }
                             }
@@ -1048,7 +1168,7 @@ private fun CompactCommandRow(item: TimelineItem.CommandRun, sessionCwd: String?
                                     fontFamily = Mono,
                                     fontSize = D.codeSize(11.5f),
                                     lineHeight = D.codeSize(16f),
-                                    color = G.codeMuted,
+                                    color = G.codeInk,
                                     modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp)
                                         .verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()),
                                 )
@@ -1106,10 +1226,10 @@ private fun CompactFileEditRow(item: TimelineItem.FileEdit, cwd: String?) {
             AnimatedChevron(expanded = open, tint = G.inkSubtle, size = 12.5.dp)
             if (item.isFailedExecution()) TagPill("失败", fg = G.danger, bg = G.dangerTint)
             if (stats.first > 0) {
-                Text("+${stats.first}", fontFamily = Mono, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = G.diffAddedInk, modifier = Modifier.clip(D.shape(4.dp)).background(G.diffAddedBg).padding(horizontal = 4.dp, vertical = 1.dp))
+                Text("+${stats.first}", fontFamily = Mono, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = G.diffAddedInk, maxLines = 1, softWrap = false, modifier = Modifier.clip(D.shape(4.dp)).background(G.diffAddedBg).padding(horizontal = 4.dp, vertical = 1.dp))
             }
             if (stats.second > 0) {
-                Text("-${stats.second}", fontFamily = Mono, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = G.diffRemovedInk, modifier = Modifier.clip(D.shape(4.dp)).background(G.diffRemovedBg).padding(horizontal = 4.dp, vertical = 1.dp))
+                Text("-${stats.second}", fontFamily = Mono, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = G.diffRemovedInk, maxLines = 1, softWrap = false, modifier = Modifier.clip(D.shape(4.dp)).background(G.diffRemovedBg).padding(horizontal = 4.dp, vertical = 1.dp))
             }
         }
         AnimatedExpandable(expanded = open) {
@@ -1125,7 +1245,7 @@ private fun CompactToolRow(
     item: TimelineItem.ToolCall,
     cwd: String?,
     onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
-    onInspectSubagent: ((String?) -> Unit)? = null,
+    onInspectSubagent: ((SubagentInspectTarget?) -> Unit)? = null,
 ) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val meta = remember(item.name, item.input, item.kind) { describeToolCall(item.name, item.input, item.kind) }
@@ -1152,22 +1272,53 @@ private fun CompactToolRow(
                 },
                 modifier = Modifier.size(13.5.dp),
             )
-            Text(meta.badge, style = MaterialTheme.typography.labelSmall, color = G.inkSubtle, fontWeight = FontWeight.Medium)
+            Text(meta.badge, style = MaterialTheme.typography.labelSmall, color = G.inkSubtle, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
             Text(summary, fontFamily = Mono, fontSize = 12.sp, color = if (open) G.ink else G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             AnimatedChevron(expanded = open, tint = G.inkSubtle, size = 12.5.dp)
             if (widgetArtifact != null && onOpenArtifact != null) {
                 CompactActionButton(text = "预览", tonal = true, onClick = { onOpenArtifact(widgetArtifact) })
             }
-            if (meta.kind == ToolCallKind.SUBAGENT && onInspectSubagent != null) {
-                val hintId = remember(item.result, item.id) {
-                    TIMELINE_AGENT_ID_RE
-                        .find(item.result.orEmpty())?.groupValues?.getOrNull(1)
-                        ?: item.id.takeIf { it.isNotBlank() }
+            if (meta.kind == ToolCallKind.SUBAGENT && isInspectableSubagentToolCall(item) && onInspectSubagent != null) {
+                val target = remember(item.id, item.name, item.input, item.result, item.status) {
+                    extractSubagentInspectTarget(item)
                 }
-                TagPill("查看记录", fg = G.claude, bg = G.claudeTint, onClick = { onInspectSubagent(hintId) })
+                TagPill("查看记录", fg = G.claude, bg = G.claudeTint, onClick = { onInspectSubagent(target) })
             }
             if (item.status == ItemStatus.FAILED) {
                 TagPill("失败", fg = G.danger, bg = G.dangerTint)
+            }
+        }
+        val recallPreview = remember(item.name, item.input, item.result, item.status) {
+            if (meta.kind == ToolCallKind.SUBAGENT && (item.status == ItemStatus.COMPLETED || item.status == ItemStatus.FAILED)) {
+                extractSubagentRecallPreview(item)
+            } else null
+        }
+        if (!open && recallPreview != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, top = 2.dp, bottom = 3.dp)
+                    .clip(D.shape(7.dp))
+                    .background(G.surfaceSubtle)
+                    .clickable(interactionSource = null, indication = null, role = Role.Button) { open = true }
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Text(
+                    "↩ 召回",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (item.status == ItemStatus.FAILED) G.danger else G.claude,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    recallPreview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = G.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
         AnimatedExpandable(expanded = open) {
@@ -1219,8 +1370,8 @@ fun EditedFilesSummaryCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("+$totalAdded", fontFamily = Mono, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = G.success)
-                    Text("-$totalRemoved", fontFamily = Mono, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = G.danger)
+                    Text("+$totalAdded", fontFamily = Mono, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = G.success, maxLines = 1, softWrap = false)
+                    Text("-$totalRemoved", fontFamily = Mono, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = G.danger, maxLines = 1, softWrap = false)
                 }
             }
             if (onUndo != null) {
@@ -1233,7 +1384,7 @@ fun EditedFilesSummaryCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Icon(GaliaisIcons.Undo, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(13.5.dp))
-                    Text("撤销", style = MaterialTheme.typography.labelMedium, color = G.inkMuted, fontWeight = FontWeight.Medium)
+                    Text("撤销", style = MaterialTheme.typography.labelMedium, color = G.inkMuted, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                 }
             }
             TagPill("查看变更", fg = G.ink, bg = G.surfaceSubtle, border = G.borderStrong, onClick = onViewAll)
@@ -1376,16 +1527,11 @@ private fun TurnFooterActionBar(
         if (copyText != null) {
             val copyInteraction = remember { MutableInteractionSource() }
             val copyPressed by copyInteraction.collectIsPressedAsState()
-            val copyScale by animateFloatAsState(
-                targetValue = if (copyPressed) 0.90f else 1f,
-                animationSpec = spring(dampingRatio = 0.84f, stiffness = 920f),
-                label = "footerCopyScale",
-            )
             Box(
                 modifier = Modifier
                     .height(34.dp)
                     .widthIn(min = 34.dp)
-                    .graphicsLayer { scaleX = copyScale; scaleY = copyScale }
+                    .solPressScale(copyInteraction, enabled = true, pressedScale = 0.90f)
                     .clip(D.shape(9.dp))
                     .background(if (copyPressed) G.surfaceSubtle.copy(alpha = 0.72f) else androidx.compose.ui.graphics.Color.Transparent)
                     .semantics { contentDescription = if (copied) "已复制" else "复制回复" }
@@ -1412,7 +1558,7 @@ private fun TurnFooterActionBar(
                             modifier = Modifier.size(15.dp),
                         )
                         if (isCopied) {
-                            Text("已复制", style = MaterialTheme.typography.labelSmall, color = G.success)
+                            Text("已复制", style = MaterialTheme.typography.labelSmall, color = G.success, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -1502,15 +1648,10 @@ private fun TurnFooterIconButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.88f else 1f,
-        animationSpec = spring(dampingRatio = 0.84f, stiffness = 920f),
-        label = "footerBtnScale",
-    )
     Box(
         modifier = Modifier
             .size(34.dp)
-            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .solPressScale(interaction, enabled = true, pressedScale = 0.88f)
             .clip(D.shape(9.dp))
             .background(if (pressed) G.surfaceSubtle.copy(alpha = 0.72f) else androidx.compose.ui.graphics.Color.Transparent)
             .semantics { this.contentDescription = contentDescription }

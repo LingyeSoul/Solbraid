@@ -112,13 +112,17 @@ class GaliaisApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        val unlocked = runCatching { getSystemService(UserManager::class.java)?.isUserUnlocked != false }.getOrDefault(true)
-        if (unlocked) {
+        fun isUnlocked() = runCatching { getSystemService(UserManager::class.java)?.isUserUnlocked == true }.getOrDefault(false)
+        if (isUnlocked()) {
             initializeCredentialEncryptedComponents()
         } else {
             // 系统化常驻模式在锁屏解锁前被拉起时，延后到 ACTION_USER_UNLOCKED 再访问 CE 存储，防止直启崩溃。
             val unlockReceiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
+                    if (intent?.action == Intent.ACTION_USER_UNLOCKED) finish()
+                }
+
+                fun finish() {
                     runCatching { unregisterReceiver(this) }
                     initializeCredentialEncryptedComponents()
                 }
@@ -130,6 +134,7 @@ class GaliaisApplication : Application() {
                 @Suppress("UnspecifiedRegisterReceiverFlag")
                 registerReceiver(unlockReceiver, filter)
             }
+            if (isUnlocked()) unlockReceiver.finish()
         }
     }
 

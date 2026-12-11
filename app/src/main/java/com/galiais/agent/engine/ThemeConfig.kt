@@ -36,6 +36,9 @@ data class ThemeConfig(
     val inlineCodeColor: Long = 0L,
     val linkColor: Long = 0L,
     val linkStyle: String = "underline",
+    val backdropArt: String = "none",
+    val backdropOpacity: Float = 0.28f,
+    val customBackdropPath: String = "",
 ) {
     val isMaterial: Boolean get() = style == STYLE_MATERIAL
 
@@ -66,9 +69,16 @@ data class ThemeConfig(
         .put("inlineCodeColor", inlineCodeColor)
         .put("linkColor", linkColor)
         .put("linkStyle", linkStyle)
+        .put("backdropArt", backdropArt)
+        .put("backdropOpacity", backdropOpacity.toDouble())
+        .put("customBackdropPath", customBackdropPath)
 
     /** 统一做白名单与范围校验，保证任何来源的数据都能安全渲染。 */
-    fun sanitized(): ThemeConfig = copy(
+    fun sanitized(): ThemeConfig {
+        val safeCustomBackdrop = sanitizeCustomBackdropName(customBackdropPath)
+        val rawArt = backdropArt.takeIf { it in BACKDROP_ARTS } ?: "none"
+        val resolvedArt = if (rawArt == BACKDROP_CUSTOM && safeCustomBackdrop.isEmpty()) "none" else rawArt
+        return copy(
         style = style.takeIf { it in STYLES } ?: STYLE_GALIAIS,
         mode = mode.takeIf { it in MODES } ?: "system",
         seedColor = seedColor or 0xFF000000,
@@ -93,11 +103,23 @@ data class ThemeConfig(
         inlineCodeColor = if (inlineCodeColor == 0L) 0L else inlineCodeColor or 0xFF000000,
         linkColor = if (linkColor == 0L) 0L else linkColor or 0xFF000000,
         linkStyle = linkStyle.takeIf { it in LINK_STYLES } ?: "underline",
+        backdropArt = resolvedArt,
+        backdropOpacity = backdropOpacity.coerceIn(0.08f, 0.75f).takeIf { !it.isNaN() } ?: 0.28f,
+        customBackdropPath = safeCustomBackdrop,
     )
+    }
 
     companion object {
         const val STYLE_GALIAIS = "galiais"
         const val STYLE_MATERIAL = "material"
+        const val BACKDROP_CUSTOM = "custom"
+        private val CUSTOM_BACKDROP_NAME_RE = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+
+        fun sanitizeCustomBackdropName(raw: String?): String {
+            val s = raw?.trim().orEmpty()
+            if (s.isEmpty() || s.contains("..") || s.contains('/') || s.contains('\\')) return ""
+            return if (CUSTOM_BACKDROP_NAME_RE.matches(s)) s else ""
+        }
 
         val STYLES = setOf(STYLE_GALIAIS, STYLE_MATERIAL)
         val MODES = setOf("system", "light", "dark")
@@ -121,10 +143,11 @@ data class ThemeConfig(
         val LIST_LAYOUTS = setOf("cards", "tree_guide", "grouped")
         val TYPOGRAPHY_STYLES = setOf("editorial", "serif_editorial", "mono_tech", "rounded")
         val DENSITIES = setOf("compact", "standard", "relaxed")
-        val CODE_THEMES = setOf("auto", "github-dark", "one-dark", "dracula", "nord", "github-light", "solarized-light")
+        val CODE_THEMES = setOf("auto", "github-dark", "one-dark", "dracula", "nord", "solarized-dark", "github-light", "solarized-light")
         val BUBBLE_STYLES = setOf("auto", "neutral", "accent")
         val INLINE_CODE_STYLES = setOf("tinted_pill", "soft_shadow", "outlined", "plain_text")
         val LINK_STYLES = setOf("underline", "none", "pill")
+        val BACKDROP_ARTS = setOf("none", "solbraid_aurora", "kyoto_washi", "cyber_atelier", "alpine_mist", BACKDROP_CUSTOM)
 
         fun fromJson(raw: String?, legacyMode: String? = null): ThemeConfig {
             if (raw.isNullOrBlank()) return ThemeConfig(mode = legacyMode ?: "system").sanitized()
@@ -160,6 +183,9 @@ data class ThemeConfig(
                     inlineCodeColor = o.optLong("inlineCodeColor", d.inlineCodeColor),
                     linkColor = o.optLong("linkColor", d.linkColor),
                     linkStyle = o.optString("linkStyle", d.linkStyle),
+                    backdropArt = o.optString("backdropArt", d.backdropArt),
+                    backdropOpacity = o.optDouble("backdropOpacity", d.backdropOpacity.toDouble()).toFloat(),
+                    customBackdropPath = o.optString("customBackdropPath", d.customBackdropPath),
                 ).sanitized()
             } catch (_: Exception) {
                 ThemeConfig(mode = legacyMode ?: "system").sanitized()

@@ -346,21 +346,22 @@ internal fun SqliteBrowserViewer(file: File) {
 internal fun ArchiveInspectorViewer(app: GaliaisApplication, fileRef: FileRef, file: File, onExtracted: () -> Unit) {
     val scope = rememberCoroutineScope()
     var items by remember(file) { mutableStateOf<List<ArchiveItem>>(emptyList()) }
+    var truncated by remember(file) { mutableStateOf(false) }
     var previewEntry by remember { mutableStateOf<Pair<String, String>?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember(file) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(file) {
         if (fileRef.name.lowercase().let { it.endsWith(".zip") || it.endsWith(".jar") || it.endsWith(".aar") || it.endsWith(".apk") }) {
-            runCatching { withContext(Dispatchers.IO) { ArchiveEngine.listZipEntries(file) } }
-                .onSuccess { items = it }
+            runCatching { withContext(Dispatchers.IO) { ArchiveEngine.previewZip(file) } }
+                .onSuccess { items = it.items; truncated = it.truncated }
                 .onFailure { error = it.message }
         }
     }
 
     Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("压缩包条目（${items.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
+            Text(if (truncated) "仅展示前 ${items.size} 项（已截断）" else "压缩包条目（${items.size}）", style = MaterialTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
             PrimaryPillButton(if (busy) "解压中…" else "解压到同名文件夹", enabled = !busy, onClick = {
                 scope.launch {
                     busy = true

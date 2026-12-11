@@ -10,17 +10,16 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,6 +49,7 @@ import com.galiais.agent.engine.McpProbeResult
 import com.galiais.agent.engine.SkillCompanionFile
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileScope
+import com.galiais.agent.ui.ds.solVerticalScrollFade
 import com.galiais.agent.ui.files.CodeEditorDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -131,6 +131,8 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
         onBack = onBack,
         snackbar = snackbar,
         loading = syncing || busyMessage != null,
+        scrollable = false,
+        contentPadding = PaddingValues(0.dp),
         actions = {
             if (runtime.ready) {
                 SecondaryPillButton(
@@ -155,74 +157,93 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                     Icon(GaliaisIcons.MoreHoriz, contentDescription = "资源库更多操作", tint = G.inkMuted, modifier = Modifier.size(18.dp))
                 }
                 GaliaisDropdownMenu(expanded = topMenuOpen, onDismissRequest = { topMenuOpen = false }) {
-                    DropdownMenuItem(
-                        text = { Text("查看同步路径") },
-                        onClick = { topMenuOpen = false; showSyncTargets = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("导出资源库备份 JSON") },
-                        onClick = {
-                            topMenuOpen = false
-                            copyText("solbraid-extensions", app.extensions.exportAllExtensionsJson(), "已复制备份，密钥未导出")
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("导入资源库备份 JSON") },
-                        onClick = { topMenuOpen = false; pasteImportMode = "backup" },
-                    )
+                    Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        GaliaisMenuRow(
+                            title = "查看同步路径",
+                            icon = GaliaisIcons.Folder,
+                            onClick = { topMenuOpen = false; showSyncTargets = true },
+                        )
+                        GaliaisMenuRow(
+                            title = "导出资源库备份 JSON",
+                            icon = GaliaisIcons.Download,
+                            onClick = {
+                                topMenuOpen = false
+                                copyText("solbraid-extensions", app.extensions.exportAllExtensionsJson(), "已复制备份，密钥未导出")
+                            },
+                        )
+                        GaliaisMenuRow(
+                            title = "导入资源库备份 JSON",
+                            icon = GaliaisIcons.Upload,
+                            onClick = { topMenuOpen = false; pasteImportMode = "backup" },
+                        )
+                    }
                 }
             }
         },
     ) {
-        if (!runtime.ready) {
-            CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "请启动运行环境以加载插件、检查 MCP 服务或同步资源。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = G.inkMuted,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (!runtime.busy && runtime.bound) {
-                        TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
+        ) {
+            if (!runtime.ready) {
+                CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "请启动运行环境以加载插件、检查 MCP 服务或同步资源。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = G.inkMuted,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!runtime.busy && runtime.bound) {
+                            TagPill("启动环境", fg = G.onAccent, bg = G.accent, onClick = app.runtime::start)
+                        }
                     }
+                }
+            }
+
+            GaliaisScrollableTabBar(
+                options = listOf(
+                    "plugins" to "插件",
+                    "market" to "市场",
+                    "instructions" to "指令",
+                    "mcp" to "MCP",
+                    "skills" to "技能",
+                    "subagents" to "子代理",
+                    "hooks" to "钩子",
+                ),
+                selected = section,
+                onSelect = { section = it },
+            )
+
+            if (section != "market") {
+                SearchBar(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = "搜索当前分类",
+                )
+            }
+
+            if (busyMessage != null) {
+                CrispCard(padding = PaddingValues(12.dp)) {
+                    Text(busyMessage!!, style = MaterialTheme.typography.bodySmall, color = G.accent)
+                    Spacer(Modifier.height(6.dp))
+                    GaliaisProgressBar(thin = false)
                 }
             }
         }
 
-        GaliaisScrollableTabBar(
-            options = listOf(
-                "plugins" to "插件",
-                "market" to "市场",
-                "instructions" to "指令",
-                "mcp" to "MCP",
-                "skills" to "技能",
-                "subagents" to "子代理",
-                "hooks" to "钩子",
-            ),
-            selected = section,
-            onSelect = { section = it },
-        )
-
-        if (section != "market") {
-            SearchBar(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = "搜索当前分类",
-            )
-        }
-
-        if (busyMessage != null) {
-            CrispCard(padding = PaddingValues(12.dp)) {
-                Text(busyMessage!!, style = MaterialTheme.typography.bodySmall, color = G.accent)
-                Spacer(Modifier.height(6.dp))
-                GaliaisProgressBar(thin = false)
-            }
-        }
-
-        Box(Modifier.fillMaxWidth().defaultMinSize(minHeight = 280.dp)) {
-            KeepAliveTabHost(activeTab = section, modifier = Modifier.fillMaxWidth()) { activeSection ->
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
+        KeepAliveTabHost(activeTab = section, modifier = Modifier.weight(1f).fillMaxWidth()) { activeSection ->
+            val tabScrollState = rememberScrollState()
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .solVerticalScrollFade(tabScrollState)
+                    .verticalScroll(tabScrollState)
+                    .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
+            ) {
                     when (activeSection) {
                         "market" -> {
                             MarketSection(
@@ -826,7 +847,6 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                 }
                             }
                         }
-                    }
                 }
             }
         }

@@ -24,7 +24,7 @@ object TerminalSixelDecoder {
         0xFF995499.toInt(), 0xFF549999.toInt(), 0xFF999954.toInt(), 0xFFCCCCCC.toInt(),
     )
 
-    fun decode(dcsPayload: String): DecodedFrame? {
+    fun decode(dcsPayload: String, maxSourceBytes: Long = MAX_W * MAX_H * 4L): DecodedFrame? {
         val qIdx = dcsPayload.indexOf('q')
         if (qIdx < 0 || qIdx + 1 >= dcsPayload.length) return null
         val header = dcsPayload.substring(0, qIdx)
@@ -195,6 +195,8 @@ object TerminalSixelDecoder {
         val finalH = max(maxY, rasterH).coerceIn(0, curH)
         if (finalW <= 0 || finalH <= 0) return null
 
+        if (finalW * finalH * 4L > maxSourceBytes) return null
+        if (finalW == curW && finalH == curH) return DecodedFrame(finalW, finalH, pixels)
         val out = IntArray(finalW * finalH)
         for (row in 0 until finalH) {
             System.arraycopy(pixels, row * curW, out, row * finalW, finalW)

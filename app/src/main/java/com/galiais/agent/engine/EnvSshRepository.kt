@@ -2,6 +2,8 @@ package com.galiais.agent.engine
 
 import android.util.Log
 import com.galiais.agent.LinuxRuntime
+import com.galiais.agent.engine.ssh.SftpEncoding
+import com.galiais.agent.engine.ssh.SftpEditorDocument
 import com.galiais.agent.engine.ssh.NativeSftpClient
 import com.galiais.agent.engine.ssh.NativeSshEngine
 import com.galiais.agent.engine.ssh.NativeTerminalManager
@@ -57,7 +59,9 @@ class EnvSshRepository(
     private val containerTunnelsFlow = MutableStateFlow<List<SshActiveTunnel>>(emptyList())
     private val transferJobs = ConcurrentHashMap<String, Pair<Job, java.util.concurrent.atomic.AtomicBoolean>>()
 
-    val nativeSsh = NativeSshEngine(runtime.app, settings)
+    val nativeSsh = NativeSshEngine(runtime.app, settings) {
+        if (runtime.hubAvailable) scope.launch { reportFailure("同步 SSH 主机密钥失败") { syncSshNow() } }
+    }
     val nativeSftp = NativeSftpClient(nativeSsh)
     val nativeTerminals = NativeTerminalManager(
         app = runtime.app,
@@ -321,7 +325,9 @@ class EnvSshRepository(
 
     suspend fun syncSshNow(): JSONObject = sshSyncMutex.withLock {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val hostsArr = JSONArray().apply { sshHostsFlow.value.forEach { put(it.toJson()) } }
+        val hostsArr = JSONArray().apply { sshHostsFlow.value.forEach { host ->
+            put(host.toJson().put("nativeKeys", JSONArray(nativeSsh.pinnedKeys(host))))
+        } }
         // 安全加固：绝不再向 Linux 容器磁盘落盘明文密码或私钥口令；原生 SSH/SFTP 直接从 Android Keystore 内存读取。
         val payload = jsonOf(
             "hosts" to hostsArr,
@@ -431,6 +437,7 @@ class EnvSshRepository(
 
     suspend fun removeKnownHost(id: String) {
         nativeSsh.removeKnownHost(id)
+        if (runtime.hubAvailable) syncSshNow()
     }
 
     // ── SSH 隧道（-L / -R 原生 JSch 无需本地 Linux，-D SOCKS5 使用容器 OpenSSH） ─────
@@ -470,13 +477,16 @@ class EnvSshRepository(
             return
         }
         check(runtime.hubAvailable) { "SOCKS5 动态代理 (-D) 需先启动本地运行环境；-L / -R 端口转发可直接原生运行" }
-        syncSshNow()
+        val sync = syncSshNow()
+        val pins = nativeSsh.pinnedKeys(host)
+        check(pins.isEmpty() || sync.optBoolean("nativeHostKeyChecking")) { "当前 SSH 运行环境不支持原生公钥校验" }
         val password = if (host.authType == "password") settings.extensionSecret(SSH_SECRET_BUCKET, host.id) else null
         val keyPassphrase = host.keyName.takeIf { it.isNotBlank() }?.let { settings.extensionSecret(SSH_KEY_SECRET_BUCKET, it) }
         val tunnelPayload = jsonOf(
             "id" to preset.id,
             "hostId" to preset.hostId,
             "alias" to preset.alias,
+            "nativeKeys" to JSONArray(pins),
             "mode" to preset.mode,
             "localPort" to preset.localPort,
             "remoteHost" to preset.remoteHost,
@@ -508,13 +518,15 @@ class EnvSshRepository(
 
     private fun resolveLocalTransferFile(path: String): File {
         val clean = path.trim()
-        if (clean.startsWith("/storage/") || clean.startsWith("/sdcard/") || clean.startsWith(runtime.app.filesDir.absolutePath)) {
+        val mode = settings.state.value.effectiveRuntimeMode.ifBlank { RUNTIME_MODE_ROOT }
+        val root = LinuxRuntime(runtime.app, mode).root
+        if (clean == root.path || clean.startsWith(root.path + "/")) {
+            return com.galiais.agent.engine.fs.LocalFsHelper.resolveGuestPath(root, clean.removePrefix(root.path))
+        }
+        if (clean.startsWith("/storage/") || clean.startsWith("/sdcard/") || clean.startsWith(runtime.app.filesDir.absolutePath + "/")) {
             return File(clean)
         }
-        val direct = File(clean)
-        if (direct.exists()) return direct
-        val mode = settings.state.value.effectiveRuntimeMode.ifBlank { RUNTIME_MODE_ROOT }
-        return File(LinuxRuntime(runtime.app, mode).root, clean.trimStart('/'))
+        return com.galiais.agent.engine.fs.LocalFsHelper.resolveGuestPath(root, clean)
     }
 
     suspend fun sftpList(host: SshHostConfig, remotePath: String = "."): Pair<String, List<SshRemoteEntry>> =
@@ -555,26 +567,9 @@ class EnvSshRepository(
                     val srcFile = resolveLocalTransferFile(localPath)
                     require(srcFile.exists()) { "本地文件不存在：$localPath" }
                     if (srcFile.isDirectory) {
-                        val children = mutableListOf<File>()
-                        val visitedInodes = HashSet<Pair<Long, Long>>()
-                        val visitedPaths = HashSet<String>()
-                        fun walkNoSymlinks(dir: File, depth: Int) {
-                            if (depth > 64 || cancelFlag.get()) return
-                            val (isLink, inode) = com.galiais.agent.engine.fs.LocalFsHelper.lstatIdentity(dir)
-                            if (depth > 0 && isLink) return
-                            if (inode != null && !visitedInodes.add(inode)) return
-                            if (inode == null) {
-                                val canon = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
-                                if (!visitedPaths.add(canon)) return
-                            }
-                            for (c in dir.listFiles().orEmpty()) {
-                                val (cLink, _) = com.galiais.agent.engine.fs.LocalFsHelper.lstatIdentity(c)
-                                if (cLink) continue
-                                if (c.isDirectory) walkNoSymlinks(c, depth + 1)
-                                else if (c.isFile) children += c
-                            }
+                        val (children, skipped) = planDirectoryUpload(srcFile) {
+                            if (cancelFlag.get()) throw CancellationException("用户已取消")
                         }
-                        walkNoSymlinks(srcFile, 0)
                         val total = children.size.coerceAtLeast(1)
                         val baseRemote = "${remotePath.trimEnd('/')}/${srcFile.name}"
                         nativeSftp.mkdirs(host, sshHostsFlow.value, baseRemote)
@@ -582,11 +577,20 @@ class EnvSshRepository(
                             if (cancelFlag.get()) throw CancellationException("用户已取消")
                             val relDir = file.parentFile?.relativeTo(srcFile)?.path?.replace('\\', '/').orEmpty()
                             val targetDir = if (relDir.isEmpty()) baseRemote else "$baseRemote/$relDir"
-                            if (relDir.isNotEmpty()) nativeSftp.mkdirs(host, sshHostsFlow.value, targetDir)
+                            if (file.isDirectory) {
+                                nativeSftp.mkdirs(host, sshHostsFlow.value, "$targetDir/${file.name}")
+                                return@forEachIndexed
+                            }
                             nativeSftp.uploadFile(host, sshHostsFlow.value, file, targetDir, cancelled = cancelFlag) { pct ->
                                 val overall = ((idx * 100 + pct) / total).coerceIn(0, 100)
                                 acceptTransfer(initial.copy(progressPercent = overall, progressLabel = "${file.name} (${idx + 1}/$total)"))
                             }
+                        }
+                        if (skipped.isNotEmpty()) {
+                            val detail = "部分完成，超过遍历预算。跳过路径包括：" + skipped.joinToString("、")
+                            acceptTransfer(initial.copy(phase = "failed", error = detail, resultPath = baseRemote))
+                            onNotify(detail)
+                            return@launch
                         }
                         acceptTransfer(initial.copy(phase = "completed", progressPercent = 100, resultPath = baseRemote))
                     } else {
@@ -640,11 +644,11 @@ class EnvSshRepository(
         nativeSftp.chmod(host, sshHostsFlow.value, path, mode)
     }
 
-    suspend fun sftpReadText(host: SshHostConfig, path: String): SftpTextDocument =
+    suspend fun sftpReadText(host: SshHostConfig, path: String): SftpEditorDocument =
         nativeSftp.readText(host, sshHostsFlow.value, path)
 
-    suspend fun sftpWriteText(host: SshHostConfig, path: String, content: String, revision: String): String =
-        nativeSftp.writeText(host, sshHostsFlow.value, path, content, revision)
+    suspend fun sftpWriteText(host: SshHostConfig, path: String, content: String, revision: String, encoding: SftpEncoding): String =
+        nativeSftp.writeText(host, sshHostsFlow.value, path, content, revision, encoding)
 
     suspend fun sftpMkdir(host: SshHostConfig, remotePath: String) {
         nativeSftp.mkdir(host, sshHostsFlow.value, remotePath)
@@ -661,4 +665,45 @@ class EnvSshRepository(
         const val SSH_SECRET_BUCKET = "sshhost"
         const val SSH_KEY_SECRET_BUCKET = "sshkey"
     }
+}
+
+internal fun planDirectoryUpload(
+    root: File,
+    maxDepth: Int = 64,
+    maxEntries: Int = 50_000,
+    checkCancelled: () -> Unit = {},
+): Pair<List<File>, List<String>> {
+    val entries = mutableListOf<File>()
+    val skipped = mutableListOf<String>()
+    val visitedInodes = HashSet<Pair<Long, Long>>()
+    val visitedPaths = HashSet<String>()
+    var scanned = 0
+    fun skip(file: File) {
+        if (skipped.size < 5) skipped += file.relativeTo(root).path
+    }
+    fun walk(dir: File, depth: Int) {
+        val (link, inode) = com.galiais.agent.engine.fs.LocalFsHelper.lstatIdentity(dir)
+        if (link || (inode != null && !visitedInodes.add(inode))) return
+        if (inode == null && !visitedPaths.add(dir.canonicalPath)) return
+        java.nio.file.Files.newDirectoryStream(dir.toPath()).use { stream ->
+            for (path in stream) {
+                checkCancelled()
+                val file = path.toFile()
+                if (scanned >= maxEntries) {
+                    skip(file)
+                    break
+                }
+                scanned++
+                if (java.nio.file.Files.isSymbolicLink(path)) continue
+                if (file.isDirectory) {
+                    if (depth >= maxDepth) skip(file) else {
+                        entries += file
+                        walk(file, depth + 1)
+                    }
+                } else if (file.isFile) entries += file
+            }
+        }
+    }
+    walk(root, 0)
+    return entries to skipped
 }

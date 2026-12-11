@@ -537,6 +537,12 @@ fun ThemePresetCard(
     val fgOnBg = if (bgLight) Color(0xFF18181B) else Color(0xFFF3F4F8)
     val isHardware = presetConfig?.cardStyle == "hardware_tactile"
     val texture = presetConfig?.canvasTexture ?: "clean"
+    val backdropArt = presetConfig?.backdropArt ?: "none"
+    val backdropThumb = rememberThemeBackdropImage(
+        backdropArt = backdropArt,
+        customBackdropPath = presetConfig?.customBackdropPath.orEmpty(),
+        thumbnail = true,
+    )
     val navStyle = presetConfig?.navBarStyle ?: "floating_glass"
     val miniCardRadius = if (isHardware) 2.5.dp else if ((presetConfig?.corner ?: 1f) >= 1.15f) 6.dp else 4.dp
     Box(modifier = modifier.width(138.dp)) {
@@ -559,6 +565,11 @@ fun ThemePresetCard(
                     .clip(previewShape)
                     .background(bg)
                     .drawBehind {
+                        if (backdropThumb != null) {
+                            val (dstOff, dstSz) = computeCenterCropBounds(backdropThumb.width, backdropThumb.height, size.width, size.height)
+                            drawImage(backdropThumb, dstOffset = dstOff, dstSize = dstSz, alpha = 0.86f)
+                            drawRect(bg.copy(alpha = 0.22f))
+                        }
                         when (texture) {
                             "dot_grid" -> {
                                 val step = 7.dp.toPx()

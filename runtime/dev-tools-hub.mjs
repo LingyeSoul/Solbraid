@@ -18,7 +18,7 @@ const execFileAsync = promisify(execFile);
  */
 export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = null, preparePtyEnv = null}) {
   const terminals = createTerminalHub({home, baseEnv, notify, prepareSshPtyLaunch, preparePtyEnv});
-  const tcpConns = new Map(); // connId -> net.Socket
+  const tcpConns = new Map(); // connId -> {state, socket}
   const clones = new Set();
 
 
@@ -130,8 +130,13 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
     if (typeof connId !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(connId) || !Number.isInteger(p) || p < 1024 || p > 65535) throw new Error("无效连接标识或端口");
     if (tcpConns.has(connId)) throw new Error("连接标识已被占用");
     if (tcpConns.size >= 64) throw new Error("预览连接过多，请关闭不用的页面");
+    const entry = {state: "connecting", socket: null};
+    tcpConns.set(connId, entry);
+    const ownsEntry = () => tcpConns.get(connId) === entry;
     const connectHost = (host) => new Promise((resolve, reject) => {
       const s = net.createConnection({host, port: p});
+      entry.socket = s;
+      s.once("close", () => reject(new Error("连接已关闭")));
       let done = false;
       s.setTimeout(5_000, () => { if (!done) { done = true; s.destroy(); reject(new Error("连接超时")); } });
       s.once("connect", () => { if (!done) { done = true; s.setTimeout(0); resolve(s); } });
@@ -141,13 +146,17 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
     try {
       sock = await connectHost("127.0.0.1");
     } catch (err4) {
+      if (!ownsEntry()) throw err4;
       try {
         sock = await connectHost("::1");
       } catch {
+        if (ownsEntry()) tcpConns.delete(connId);
         throw new Error(`连接 localhost:${p} 失败：${err4.message}`);
       }
     }
-    tcpConns.set(connId, sock);
+    if (!ownsEntry()) { sock.destroy(); throw new Error("连接已关闭"); }
+    entry.state = "open";
+    let offset = 0;
     const MAX_CHUNK = 32 * 1024;
     let pumping = false;
     let socketEnded = false;
@@ -156,13 +165,16 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
     const emitClosedIfDone = () => {
       if (!socketEnded) return;
       if (queue.length > 0 && !aborted) return;
-      if (tcpConns.delete(connId)) notify("tcp/closed", {connId});
+      if (ownsEntry()) {
+        tcpConns.delete(connId);
+        notify("tcp/closed", {connId, finalOffset: offset});
+      }
     };
     const flushQueue = () => {
       if (pumping) return;
       pumping = true;
       const step = () => {
-        if (!tcpConns.has(connId) || aborted) { queue.length = 0; pumping = false; emitClosedIfDone(); return; }
+        if (!ownsEntry() || aborted) { queue.length = 0; pumping = false; emitClosedIfDone(); return; }
         if (queue.length === 0) {
           pumping = false;
           if (!socketEnded && !sock.destroyed && sock.isPaused()) sock.resume();
@@ -171,7 +183,8 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
         }
         const slice = queue.shift();
         try {
-          notify("tcp/data", {connId, dataBase64: slice.toString("base64")});
+          notify("tcp/data", {connId, offset, dataBase64: slice.toString("base64")});
+          offset += slice.length;
         } catch {
           aborted = true;
           sock.destroy();
@@ -197,10 +210,8 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
       flushQueue();
     });
     sock.once("error", () => {
-      aborted = true;
       socketEnded = true;
-      queue.length = 0;
-      emitClosedIfDone();
+      flushQueue();
     });
     sock.once("close", () => {
       socketEnded = true;
@@ -211,25 +222,26 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
   }
 
   async function writeTcp({connId, dataBase64}) {
-    const sock = tcpConns.get(connId);
-    if (!sock || sock.destroyed) return {ok: false};
+    const entry = tcpConns.get(connId);
+    const sock = entry?.socket;
+    if (entry?.state !== "open" || !sock || sock.destroyed) return {ok: false};
     if (typeof dataBase64 !== "string" || dataBase64.length > 1024 * 1024) throw new Error("TCP 数据超过传输上限");
     await new Promise((resolve, reject) => sock.write(Buffer.from(dataBase64, "base64"), error => error ? reject(error) : resolve()));
     return {ok: true};
   }
 
   function closeTcp({connId}) {
-    const sock = tcpConns.get(connId);
-    if (sock) {
+    const entry = tcpConns.get(connId);
+    if (entry) {
       tcpConns.delete(connId);
-      try { sock.destroy(); } catch {}
+      entry.socket?.destroy();
     }
     return {ok: true};
   }
 
   function endTcp({connId}) {
-    const sock = tcpConns.get(connId);
-    if (sock && !sock.destroyed) sock.end();
+    const entry = tcpConns.get(connId);
+    if (entry?.state === "open" && !entry.socket.destroyed) entry.socket.end();
     return {ok: true};
   }
 
@@ -339,7 +351,7 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
   }
 
   async function closeAll() {
-    for (const s of tcpConns.values()) { try { s.destroy(); } catch {} }
+    for (const entry of tcpConns.values()) { try { entry.socket?.destroy(); } catch {} }
     tcpConns.clear();
     for (const child of clones) {
       const send = sig => {

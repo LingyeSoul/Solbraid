@@ -11,7 +11,7 @@ import {createHash, randomUUID} from "node:crypto";
 const requests = new AsyncLocalStorage();
 const descending = (a, b) => b.localeCompare(a, undefined, {numeric: true});
 function cacheContext() {
-  return createHash("sha256").update(JSON.stringify({schema: 6, arch: process.arch, platform: process.platform, network: requests.getStore()?.config || {}})).digest("hex");
+  return createHash("sha256").update(JSON.stringify({schema: 7, arch: process.arch, platform: process.platform, network: requests.getStore()?.config || {}})).digest("hex");
 }
 
 function preferCnMirror(dlNet = {}) {
@@ -33,11 +33,11 @@ export function assertSafeVersion(ver) {
   return v;
 }
 
-async function readVersionCache(home, id) {
+async function readVersionCache(home, id, maxAge = CACHE_TTL_MS) {
   const file = path.join(home, ".galiais", "toolchains", "version-cache", `${id}.json`);
   try {
     const data = JSON.parse(await fs.readFile(file, "utf8"));
-    if (data?.context === cacheContext() && Date.now() - Number(data.fetchedAt || 0) < CACHE_TTL_MS && Array.isArray(data.versions)) {
+    if (data?.context === cacheContext() && Date.now() - Number(data.fetchedAt || 0) < maxAge && Array.isArray(data.versions)) {
       return data.versions;
     }
   } catch {}
@@ -153,8 +153,8 @@ async function fetchNodeVersions(dlNet = {}) {
           channel: item.lts ? `LTS (${item.lts})` : (out.length === 0 ? "current" : "archive"),
           url: `${base}/v${ver}/${filename}`,
           fallbackUrls: altBase ? [`${altBase}/v${ver}/${filename}`] : [],
-          shasumsUrl: `${base}/v${ver}/SHASUMS256.txt`,
-          fallbackShasumsUrls: altBase ? [`${altBase}/v${ver}/SHASUMS256.txt`] : [],
+          shasumsUrl: `https://nodejs.org/dist/v${ver}/SHASUMS256.txt`,
+
           filename,
           sha256: "",
           sizeBytes: 42 * 1024 * 1024,
@@ -216,11 +216,20 @@ async function fetchPnpmVersions(dlNet = {}) {
   throw new Error("无法获取 pnpm 版本列表，请检查 npm 源和代理设置");
 }
 
+function releaseChecksum(repo, url) {
+  if (repo === "oven-sh/bun") return {shasumsUrl: new URL("SHASUMS256.txt", url).href};
+  if (repo === "WebAssembly/wasi-sdk") {
+    const tag = new URL(url).pathname.split("/").at(-2);
+    return {digestApiUrl: "https://api.github.com/repos/WebAssembly/wasi-sdk/releases/tags/" + tag};
+  }
+  return {};
+}
+
 async function githubVersion(repo, tag, filename, version) {
   const release = await fetchJson(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`);
   const asset = release.assets?.find(a => a.name === filename);
   if (!asset?.browser_download_url) throw new Error(`上游未发布适用于本机的 ${filename}`);
-  return {version, channel: "custom", url: asset.browser_download_url, filename, sizeBytes: asset.size || 0,
+  return {version, channel: "custom", url: asset.browser_download_url, filename, ...releaseChecksum(repo, asset.browser_download_url), sizeBytes: asset.size || 0,
     sha256: /^sha256:([a-f0-9]{64})$/i.exec(asset.digest || "")?.[1] || "",
     checksumUrl: release.assets.find(a => a.name === filename + ".sha256")?.browser_download_url || ""};
 }
@@ -230,9 +239,8 @@ async function githubVersions(repo, assetName, versionFromTag, limit = 18) {
   try { releases = await fetchJson(`https://api.github.com/repos/${repo}/releases?per_page=${limit}`); }
   catch (error) {
     requests.getStore()?.signal?.throwIfAborted();
-    // Public Atom feeds work through download mirrors and are not subject to the
-    // GitHub API's anonymous rate limit. Never substitute hardcoded old releases.
-    const feed = await fetchText(`https://github.com/${repo}/releases.atom`);
+    const network = requests.getStore();
+    const feed = await downloadText(`https://github.com/${repo}/releases.atom`, {...network, config: {...network.config, githubMirrorPrefix: ""}});
     const tags = [...new Set([...feed.matchAll(/\/releases\/tag\/([^"<]+)/g)].map(m => decodeURIComponent(m[1])))];
     const versions = tags.map(tag => ({tag, version: versionFromTag(tag)})).filter(v => v.version && VALID_VERSION_RE.test(v.version));
     if (!versions.length) throw error;
@@ -240,6 +248,7 @@ async function githubVersions(repo, assetName, versionFromTag, limit = 18) {
       const filename = assetName(version);
       const url = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${filename}`;
       return {version, channel: i ? "archive" : "stable", url, filename, sha256: "",
+        ...releaseChecksum(repo, url),
         checksumUrl: repo === "JetBrains/kotlin" ? url + ".sha256" : "", sizeBytes: 0};
     });
   }
@@ -253,7 +262,7 @@ async function githubVersions(repo, assetName, versionFromTag, limit = 18) {
     const sha = /^sha256:([a-f0-9]{64})$/i.exec(asset.digest || "")?.[1] || "";
     const checksum = release.assets?.find(a => a.name === asset.name + ".sha256");
     out.push({version, channel: out.length ? "archive" : "stable", url: asset.browser_download_url,
-      filename: asset.name, sha256: sha, checksumUrl: checksum?.browser_download_url || "", sizeBytes: asset.size || 0});
+      ...releaseChecksum(repo, asset.browser_download_url), filename: asset.name, sha256: sha, checksumUrl: checksum?.browser_download_url || "", sizeBytes: asset.size || 0});
   }
   if (!out.length) throw new Error(`上游没有发布适用于 ${process.arch} 的 ${repo} 安装包`);
   return out;
@@ -388,8 +397,8 @@ async function fetchMavenVersions(dlNet = {}) {
           channel: out.length === 0 ? "stable" : "archive",
           url: dlUrl,
           fallbackUrls: altUrl ? [altUrl] : [],
-          checksumUrl: `${dlUrl}.sha512`,
-          fallbackChecksumUrls: altUrl ? [`${altUrl}.sha512`] : [],
+          checksumUrl: `${dlUrl.replace(base, "https://repo.maven.apache.org/maven2")}.sha512`,
+
           filename: `apache-maven-${ver}-bin.tar.gz`,
           sha256: "",
           sizeBytes: 9 * 1024 * 1024,
@@ -461,8 +470,8 @@ async function fetchDartVersions(dlNet = {}) {
       channel: idx === 0 ? "stable" : "archive",
       url: dlUrl,
       fallbackUrls: altUrl ? [altUrl] : [],
-      checksumUrl: `${dlUrl}.sha256sum`,
-      fallbackChecksumUrls: altUrl ? [`${altUrl}.sha256sum`] : [],
+      checksumUrl: `${dlUrl.replace(dlBase, "https://storage.googleapis.com/dart-archive")}.sha256sum`,
+
       filename: `dartsdk-linux-${dartArch}-${ver}.zip`,
       sha256: "",
       sizeBytes: 250 * 1024 * 1024,
@@ -569,6 +578,17 @@ async function fetchVersionIndex({home, id, dlNet, refresh}) {
   }
   requests.getStore()?.signal?.throwIfAborted();
   if (!versions.length) throw new Error(`未找到 ${id} 可用版本`);
+  if (id === "bun" || id === "wasi-sdk") {
+    const past = await readVersionCache(home, id, 30 * 86400_000) || [];
+    for (const release of versions) {
+      if (release.sha256) release.verifiedAt = Date.now();
+      else {
+        const official = past.find(p => p.url === release.url && p.filename === release.filename &&
+          p.sha256 && Date.now() - p.verifiedAt < 30 * 86400_000);
+        if (official) Object.assign(release, {sha256: official.sha256, verifiedAt: official.verifiedAt});
+      }
+    }
+  }
   if (id !== "cpp-apt") await writeVersionCache(home, id, versions);
   return {ok: true, id, cached: false, versions};
 }
@@ -625,7 +645,7 @@ async function resolveDownload({home, id, version, dlNet, env, signal}) {
     const base = cn ? "https://npmmirror.com/mirrors/node" : "https://nodejs.org/dist";
     const altBase = cn ? "https://nodejs.org/dist" : "https://npmmirror.com/mirrors/node";
     const filename = `node-v${clean}-linux-${nodeArch}.tar.gz`;
-    return {version: clean, channel: "custom", url: `${base}/v${clean}/${filename}`, fallbackUrls: [`${altBase}/v${clean}/${filename}`], shasumsUrl: `${base}/v${clean}/SHASUMS256.txt`, fallbackShasumsUrls: [`${altBase}/v${clean}/SHASUMS256.txt`], filename, sha256: "", sizeBytes: 0};
+    return {version: clean, channel: "custom", url: `${base}/v${clean}/${filename}`, fallbackUrls: [`${altBase}/v${clean}/${filename}`], shasumsUrl: `https://nodejs.org/dist/v${clean}/SHASUMS256.txt`, filename, sha256: "", sizeBytes: 0};
   }
   if (id === "zig") {
     const index = await fetchJson("https://ziglang.org/download/index.json");
@@ -649,7 +669,7 @@ async function resolveDownload({home, id, version, dlNet, env, signal}) {
   if (id === "maven") {
     const base = (dlNet.npmRegistry || "").includes("npmmirror") ? "https://maven.aliyun.com/repository/public" : "https://repo.maven.apache.org/maven2";
     const u = `${base}/org/apache/maven/apache-maven/${clean}/apache-maven-${clean}-bin.tar.gz`;
-    return {version: clean, channel: "custom", url: u, checksumUrl: `${u}.sha512`, filename: `apache-maven-${clean}-bin.tar.gz`, sha256: "", sizeBytes: 0};
+    return {version: clean, channel: "custom", url: u, checksumUrl: `${u.replace(base, "https://repo.maven.apache.org/maven2")}.sha512`, filename: `apache-maven-${clean}-bin.tar.gz`, sha256: "", sizeBytes: 0};
   }
   if (id === "dotnet") {
     const rid = process.arch === "arm64" ? "linux-arm64" : "linux-x64";
@@ -664,7 +684,7 @@ async function resolveDownload({home, id, version, dlNet, env, signal}) {
     const dartArch = process.arch === "arm64" ? "arm64" : "x64";
     const dlBase = (dlNet.npmRegistry || "").includes("npmmirror") ? "https://storage.flutter-io.cn/dart-archive" : "https://storage.googleapis.com/dart-archive";
     const u = `${dlBase}/channels/stable/release/${clean}/sdk/dartsdk-linux-${dartArch}-release.zip`;
-    return {version: clean, channel: "custom", url: u, checksumUrl: `${u}.sha256sum`, filename: `dartsdk-linux-${dartArch}-${clean}.zip`, sha256: "", sizeBytes: 0};
+    return {version: clean, channel: "custom", url: u, checksumUrl: `${u.replace(dlBase, "https://storage.googleapis.com/dart-archive")}.sha256sum`, filename: `dartsdk-linux-${dartArch}-${clean}.zip`, sha256: "", sizeBytes: 0};
   }
   if (id === "wasi-sdk") {
     const arch = process.arch === "arm64" ? "arm64" : "x86_64";

@@ -46,7 +46,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -101,8 +100,9 @@ import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisDropdownMenu
 import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.GaliaisMenuRow
-import com.galiais.agent.ui.Hairline
+import com.galiais.agent.ui.GaliaisSlider
 import com.galiais.agent.ui.HeaderProgressSlot
+import com.galiais.agent.ui.MenuDivider
 import com.galiais.agent.ui.Mono
 import com.galiais.agent.ui.PrimaryPillButton
 import com.galiais.agent.ui.SecondaryPillButton
@@ -114,6 +114,32 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+internal enum class PreviewLoadState(val readOnlyReason: String?) {
+    COMPLETE(null),
+    TRUNCATED("文件超过 4 MiB，仅预览前缀。请使用分页代码编辑器编辑原文件。"),
+    READ_ERROR("读取失败，无法保存原文件。"),
+}
+
+internal data class StudioPreview(val text: String?, val state: PreviewLoadState)
+
+internal fun loadStudioPreview(file: File, cap: Int = 4 * 1024 * 1024): StudioPreview = try {
+    file.inputStream().use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(32_768)
+        while (out.size() < cap) {
+            val count = input.read(buf, 0, minOf(buf.size, cap - out.size()))
+            if (count < 0) break
+            out.write(buf, 0, count)
+        }
+        val state = if (input.read() == -1) PreviewLoadState.COMPLETE else PreviewLoadState.TRUNCATED
+        StudioPreview(out.toString("UTF-8"), state)
+    }
+} catch (e: java.io.IOException) {
+    StudioPreview(null, PreviewLoadState.READ_ERROR)
+} catch (e: SecurityException) {
+    StudioPreview(null, PreviewLoadState.READ_ERROR)
+}
 
 /**
  * 统一全格式文件查看器路由对话框：
@@ -137,42 +163,29 @@ fun UniversalFileViewerDialog(
     val initialCategory = remember(fileRef) { TextCodec.classifyFile(fileRef.name, ByteArray(0)) }
     var loading by remember(fileRef) { mutableStateOf(true) }
     var error by remember(fileRef) { mutableStateOf<String?>(null) }
+    var initialFile by remember(fileRef) { mutableStateOf<File?>(null) }
     var stagedFile by remember(fileRef) { mutableStateOf<File?>(null) }
     var category by remember(fileRef) { mutableStateOf(initialCategory) }
-    var studioText by remember(fileRef) { mutableStateOf<String?>(null) }
+    var preview by remember(fileRef) { mutableStateOf<StudioPreview?>(null) }
     var forceHex by remember(fileRef) { mutableStateOf(false) }
     var activeRef by remember(fileRef) { mutableStateOf(fileRef) }
 
     LaunchedEffect(fileRef) {
-        loading = true; error = null; forceHex = false; activeRef = fileRef; studioText = null
+        loading = true; error = null; forceHex = false; activeRef = fileRef; preview = null
         try {
-            val f = fm.stageReadableFile(fileRef)
-            val (resolvedCat, loadedText) = withContext(Dispatchers.IO) {
-                val head = f.inputStream().use { inp -> ByteArray(512).let { b -> b.copyOf(inp.read(b).coerceAtLeast(0)) } }
-                val cat = TextCodec.classifyFile(fileRef.name, head)
-                val txt = if (cat in setOf(ViewerCategory.SVG, ViewerCategory.MARKDOWN, ViewerCategory.HTML)) {
-                    runCatching {
-                        val cap = 4 * 1024 * 1024
-                        f.inputStream().use { inp ->
-                            val out = java.io.ByteArrayOutputStream()
-                            val buf = ByteArray(32_768)
-                            var total = 0
-                            while (total < cap) {
-                                val n = inp.read(buf, 0, minOf(buf.size, cap - total))
-                                if (n <= 0) break
-                                out.write(buf, 0, n)
-                                total += n
-                            }
-                            out.toByteArray().toString(Charsets.UTF_8)
-                        }
-                    }.getOrDefault("")
-                } else null
-                cat to txt
-            }
-            stagedFile = f
+            val head = fm.readHeaderBytes(fileRef, 512)
+            val resolvedCat = TextCodec.classifyFile(fileRef.name, head)
+            val studio = resolvedCat in setOf(ViewerCategory.SVG, ViewerCategory.MARKDOWN, ViewerCategory.HTML)
+            val file = fm.stageReadableFile(fileRef, maxBytes = if (studio) 4L * 1024 * 1024 + 1 else -1L)
+            val loadedText = if (studio) withContext(Dispatchers.IO) { loadStudioPreview(file) } else null
+            initialFile = file
+            stagedFile = file
             category = resolvedCat
-            studioText = loadedText
+            preview = loadedText
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
+            preview = StudioPreview(null, PreviewLoadState.READ_ERROR)
             error = "加载文件失败：${e.message}"
         } finally {
             loading = false
@@ -186,15 +199,16 @@ fun UniversalFileViewerDialog(
             ViewerCategory.HTML -> ArtifactKind.HTML
             else -> ArtifactKind.MARKDOWN
         }
-        val text = studioText ?: ""
+        val text = preview?.text.orEmpty()
         ArtifactStudioSheet(
             app = app,
             artifacts = listOf(ChatArtifact("view:${fileRef.path}", fileRef.name, fileRef.name, kind, fileRef.name.substringAfterLast('.', ""), text)),
             initialArtifactId = "view:${fileRef.path}",
             cwd = fileRef.parentPath,
             savePath = if (fileRef.scope.id.startsWith("linux")) fileRef.path else null,
-            externalLoading = loading || (error == null && studioText == null),
-            externalError = error,
+            externalLoading = loading || (error == null && preview == null),
+            externalError = error ?: preview?.takeIf { it.state == PreviewLoadState.READ_ERROR }?.state?.readOnlyReason,
+            readOnlyReason = preview?.state?.readOnlyReason ?: if (loading) "正在读取原文件" else null,
             onDismiss = onDismiss,
         )
         return
@@ -247,10 +261,12 @@ fun UniversalFileViewerDialog(
                                 if (stagedFile != null && category in setOf(ViewerCategory.IMAGE, ViewerCategory.ANIMATED_IMAGE, ViewerCategory.VIDEO)) {
                                     GaliaisMenuRow("保存到相册", icon = GaliaisIcons.Image, onClick = {
                                         viewerMenu = false
+                                        val source = stagedFile ?: return@GaliaisMenuRow
+                                        val name = activeRef.name
                                         scope.launch {
                                             runCatching {
                                                 withContext(Dispatchers.IO) {
-                                                    ExternalStorageBridge.saveToGallery(context, stagedFile!!, activeRef.name, isVideo = category == ViewerCategory.VIDEO)
+                                                    ExternalStorageBridge.saveToGallery(context, source, name, isVideo = category == ViewerCategory.VIDEO)
                                                 }
                                             }.onSuccess { app.conversations.notify("已保存到相册：$it") }
                                                 .onFailure { app.conversations.notify("保存相册失败：${it.message}") }
@@ -260,17 +276,25 @@ fun UniversalFileViewerDialog(
                                 if (stagedFile != null) {
                                     GaliaisMenuRow("系统分享", icon = GaliaisIcons.Share, onClick = {
                                         viewerMenu = false
-                                        runCatching { ExternalStorageBridge.shareFile(context, stagedFile!!, activeRef.name) }
-                                            .onFailure { app.conversations.notify("分享失败：${it.message}") }
+                                        val source = stagedFile ?: return@GaliaisMenuRow
+                                        val name = activeRef.name
+                                        scope.launch {
+                                            runCatching { withContext(Dispatchers.IO) { ExternalStorageBridge.shareFile(context, source, name) } }
+                                                .onFailure { app.conversations.notify("分享失败：${it.message}") }
+                                        }
                                     })
                                     GaliaisMenuRow("用其他应用打开", icon = GaliaisIcons.Link, onClick = {
                                         viewerMenu = false
-                                        runCatching { ExternalStorageBridge.openWithExternalApp(context, stagedFile!!, activeRef.name) }
-                                            .onFailure { app.conversations.notify("无法调起外部应用：${it.message}") }
+                                        val source = stagedFile ?: return@GaliaisMenuRow
+                                        val name = activeRef.name
+                                        scope.launch {
+                                            runCatching { withContext(Dispatchers.IO) { ExternalStorageBridge.openWithExternalApp(context, source, name) } }
+                                                .onFailure { app.conversations.notify("无法调起外部应用：${it.message}") }
+                                        }
                                     })
                                 }
                                 if (category != ViewerCategory.BINARY_HEX) {
-                                    Hairline(Modifier.padding(vertical = 2.dp))
+                                    MenuDivider()
                                     GaliaisMenuRow(
                                         title = if (forceHex) "返回默认视图" else "Hex 十六进制透视",
                                         icon = GaliaisIcons.Code,
@@ -288,15 +312,16 @@ fun UniversalFileViewerDialog(
                         error != null -> Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
                             CrispCard { Text(error!!, color = G.danger, style = MaterialTheme.typography.bodyMedium) }
                         }
-                        stagedFile == null -> Unit
-                        forceHex || category == ViewerCategory.BINARY_HEX -> HexBinaryInspector(app, activeRef, stagedFile!!)
-                        category == ViewerCategory.IMAGE || category == ViewerCategory.ANIMATED_IMAGE -> ImageGalleryViewer(
+                        initialFile == null -> Unit
+                        !forceHex && category in setOf(ViewerCategory.IMAGE, ViewerCategory.ANIMATED_IMAGE) -> ImageGalleryViewer(
                             app = app,
                             initialRef = fileRef,
-                            initialFile = stagedFile,
+                            initialFile = initialFile,
                             siblings = siblingImages.ifEmpty { listOf(fileRef) },
-                            onActiveChanged = { ref, file -> activeRef = ref; if (file != null) stagedFile = file },
+                            onActiveChanged = { ref, file -> activeRef = ref; stagedFile = file },
                         )
+                        stagedFile == null -> Unit
+                        forceHex || category == ViewerCategory.BINARY_HEX -> HexBinaryInspector(app, activeRef, stagedFile!!)
                         category == ViewerCategory.PDF -> NativePdfViewer(stagedFile!!)
                         category == ViewerCategory.VIDEO -> NativeVideoPlayer(stagedFile!!)
                         category == ViewerCategory.AUDIO -> NativeAudioPlayer(stagedFile!!, activeRef.name)
@@ -332,6 +357,7 @@ private fun ImageGalleryViewer(
 
     LaunchedEffect(pager.currentPage) {
         val ref = siblings[pager.currentPage]
+        onActiveChanged(ref, null)
         val f = if (ref == initialRef && initialFile != null) initialFile
         else runCatching { app.fileManager.stageReadableFile(ref) }.getOrNull()
         currentFile = f
@@ -727,7 +753,7 @@ private fun NativeVideoPlayer(file: File) {
         Surface(color = G.surface, modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (meta.isNotBlank()) Text(meta, fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted)
-                Slider(
+                GaliaisSlider(
                     value = if (durationMs > 0) (posMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f,
                     onValueChange = { frac ->
                         val target = (frac * durationMs).toInt()
@@ -807,7 +833,7 @@ private fun NativeAudioPlayer(file: File, fileName: String) {
                     Text(listOf(meta.second, meta.third).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                 }
                 error?.let { Text(it, color = G.danger, style = MaterialTheme.typography.bodySmall) }
-                Slider(
+                GaliaisSlider(
                     value = if (durationMs > 0) (posMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f,
                     onValueChange = { frac ->
                         val t = (frac * durationMs).toInt()

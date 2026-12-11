@@ -23,12 +23,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,23 +68,37 @@ internal val LocalImageDirectory = staticCompositionLocalOf { DEFAULT_WORKSPACE 
 internal val LocalMarkdownImagePreview = staticCompositionLocalOf<((MessageImage) -> Unit)?> { null }
 private const val IMAGE_BYTE_LIMIT = 8 * 1024 * 1024
 
-private data class CachedMessageBitmap(val source: String, val bitmap: Bitmap, val imageBitmap: ImageBitmap)
-
-// Only immutable sources are cached. Files and URLs can change between previews.
-private val messageBitmapCache = object : LruCache<String, CachedMessageBitmap>(24 * 1024 * 1024) {
-    override fun sizeOf(key: String, value: CachedMessageBitmap): Int = value.bitmap.allocationByteCount
+private const val BITMAP_CACHE_BYTES = 24 * 1024 * 1024
+private val messageBitmapCache by lazy {
+    object : LruCache<String, Bitmap>(BITMAP_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            value.allocationByteCount + bitmapCacheOverhead(key)
+    }
 }
+
+// Allow space for the compact key, wrapper and LRU entry.
+private fun bitmapCacheOverhead(key: String) = 512 + 2 * key.length
 
 private fun isImmutableImageSource(source: String): Boolean =
     source.startsWith("data:image/", true) || source.startsWith("attachment:")
 
-private fun messageBitmapCacheKey(source: String, maxDimension: Int): String =
-    "$maxDimension:${source.length}:${source.hashCode()}"
-
-private fun peekCachedMessageImage(source: String, maxDimension: Int): ImageBitmap? {
-    if (!isImmutableImageSource(source)) return null
-    val entry = messageBitmapCache.get(messageBitmapCacheKey(source, maxDimension)) ?: return null
-    return if (entry.source == source) entry.imageBitmap else null
+internal fun messageBitmapCacheKey(source: String, maxDimension: Int): String {
+    // Digest UTF-16 code units in chunks, without duplicating the entire Data URI.
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val chunk = ByteArray(minOf(source.length, 4096) * 2)
+    var offset = 0
+    while (offset < source.length) {
+        val count = minOf(chunk.size / 2, source.length - offset)
+        for (i in 0 until count) {
+            val code = source[offset + i].code
+            chunk[2 * i] = (code ushr 8).toByte()
+            chunk[2 * i + 1] = code.toByte()
+        }
+        digest.update(chunk, 0, count * 2)
+        offset += count
+    }
+    val hash = digest.digest()
+    return "$maxDimension:${source.length}:${Base64.getEncoder().encodeToString(hash)}"
 }
 
 private fun InputStream.readImageBytes(): ByteArray {
@@ -156,10 +168,6 @@ internal fun clampImagePanOffset(
 
 @Composable
 private fun messageBitmap(image: MessageImage, maxDimension: Int, retry: Int = 0): MessageBitmap {
-    val cachedSync = remember(image.source, maxDimension, retry) {
-        if (retry == 0) peekCachedMessageImage(image.source, maxDimension) else null
-    }
-    if (cachedSync != null) return MessageBitmap(bitmap = cachedSync)
     val app = LocalContext.current.applicationContext as GaliaisApplication
     val directory = LocalImageDirectory.current
     val result by produceState(MessageBitmap(), image.source, directory, maxDimension, retry) {
@@ -169,14 +177,14 @@ private fun messageBitmap(image: MessageImage, maxDimension: Int, retry: Int = 0
                 val immutable = isImmutableImageSource(image.source)
                 val cacheKey = if (immutable) messageBitmapCacheKey(image.source, maxDimension) else null
                 val cached = if (retry == 0 && cacheKey != null) {
-                    messageBitmapCache.get(cacheKey)?.takeIf { it.source == image.source }?.imageBitmap
+                    messageBitmapCache.get(cacheKey)?.asImageBitmap()
                 } else null
                 cached ?: run {
                     val bytes = imageBytes(app, image, directory)
                     val decoded = requireNotNull(decodePreviewBitmap(bytes, maxDimension)) { "图片数据无效或格式不受支持" }
                     val composed = decoded.asImageBitmap()
-                    if (cacheKey != null) {
-                        messageBitmapCache.put(cacheKey, CachedMessageBitmap(image.source, decoded, composed))
+                    if (cacheKey != null && decoded.allocationByteCount <= BITMAP_CACHE_BYTES - bitmapCacheOverhead(cacheKey)) {
+                        messageBitmapCache.put(cacheKey, decoded)
                     }
                     composed
                 }

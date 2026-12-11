@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import {constants} from "node:fs";
 import path from "node:path";
 import {execFile, spawn} from "node:child_process";
 import {promisify} from "node:util";
@@ -314,15 +315,31 @@ export async function applyNetworkConfigFiles(rootPrefix, net = {}) {
 export function createServiceSupervisor(stateDir = "/tmp/solbraid-svcs") {
   const running = new Map(); // id -> {id, name, command, cwd, pid, startedAt, logFile, child}
 
+  function validateId(id) {
+    if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) throw new Error("非法服务 ID");
+  }
+
+  async function openLog(id, flags) {
+    validateId(id);
+    const dir = await fs.open(stateDir, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      const file = await fs.open(`/proc/self/fd/${dir.fd}/${id}.log`, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+      if ((await file.stat()).isFile()) return file;
+      await file.close();
+      throw new Error("服务日志不是普通文件");
+    } finally { await dir.close(); }
+  }
+
   async function startService(svc, env = process.env) {
     if (!svc?.id || !svc?.command) throw new Error("服务配置无效");
+    validateId(svc.id);
     const existing = running.get(svc.id);
     if (existing && existing.child && existing.child.exitCode === null) {
       return {ok: true, id: svc.id, pid: existing.pid, running: true};
     }
     await fs.mkdir(stateDir, {recursive: true});
     const logFile = path.join(stateDir, `${svc.id}.log`);
-    const fh = await fs.open(logFile, "a");
+    const fh = await openLog(svc.id, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND);
     const child = spawn("/bin/sh", ["-lc", svc.command], {
       cwd: svc.cwd || "/home/agent",
       env,
@@ -340,6 +357,7 @@ export function createServiceSupervisor(stateDir = "/tmp/solbraid-svcs") {
   }
 
   async function stopService(id) {
+    validateId(id);
     const rec = running.get(id);
     if (!rec) return {ok: true, id, stopped: true};
     running.delete(id);
@@ -348,17 +366,16 @@ export function createServiceSupervisor(stateDir = "/tmp/solbraid-svcs") {
   }
 
   async function readServiceLog(id, maxBytes = 32768) {
-    const logFile = path.join(stateDir, `${id}.log`);
     try {
-      const st = await fs.stat(logFile);
-      const start = Math.max(0, st.size - maxBytes);
-      const fh = await fs.open(logFile, "r");
+      const fh = await openLog(id, constants.O_RDONLY);
       try {
+        const st = await fh.stat();
+        const start = Math.max(0, st.size - maxBytes);
         const buf = Buffer.alloc(st.size - start);
         await fh.read(buf, 0, buf.length, start);
         return buf.toString("utf8");
       } finally { await fh.close(); }
-    } catch { return ""; }
+    } catch (err) { if (err.code === "ENOENT") return ""; throw err; }
   }
 
   function listServices() {

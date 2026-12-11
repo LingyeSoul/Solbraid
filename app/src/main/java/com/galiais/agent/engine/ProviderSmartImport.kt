@@ -374,17 +374,30 @@ private fun parseOpenCodeDraft(clean: String): ParsedProviderDraft? {
     }.getOrNull()
 }
 
-private fun registrableHost(urlStr: String): String {
-    val host = runCatching { URI(urlStr).host?.lowercase().orEmpty() }.getOrDefault("")
-    val parts = host.split('.').filter { it.isNotBlank() }
-    return if (parts.size >= 2) "${parts[parts.size - 2]}.${parts[parts.size - 1]}" else host
+/** 计算 URL 的精确源（协议 + 小写主机名 + 显式/默认端口），非法或含凭据时返回 null。 */
+fun exactUrlOrigin(urlStr: String): String? = runCatching {
+    val uri = URI(urlStr.trim())
+    val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: return null
+    val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+    if (uri.rawUserInfo != null) return null
+    val defaultPort = if (scheme == "https") 443 else 80
+    val port = if (uri.port == -1) defaultPort else uri.port
+    if (port !in 1..65535) return null
+    "$scheme://$host:$port"
+}.getOrNull()
+
+/** 严格校验两个 URL 是否精确同源（协议 + 主机 + 端口完全一致）。 */
+fun isSameExactOrigin(urlA: String, urlB: String): Boolean {
+    val originA = exactUrlOrigin(urlA) ?: return false
+    val originB = exactUrlOrigin(urlB) ?: return false
+    return originA == originB
 }
 
 /**
  * 安全解析 Deep-Link：`solbraid://provider/import?...` 或 `magpie://import?...`
  * 安全红线：
  * 1. 拒绝从 URL 读取认证头/Cookie 等高敏 Header；
- * 2. 自定义 balanceUrl 必须与 baseUrl 同主域，防止钓鱼/SSRF 窃取 API Key；
+ * 2. 自定义 balanceUrl 必须与 baseUrl 精确同源（协议 + 主机 + 端口一致），防止跨源/子域/公共后缀钓鱼窃取 API Key；
  * 3. 永不静默落盘，必须弹出编辑确认页供用户核对后手动保存。
  */
 fun parseProviderImportUri(rawUri: String): ParsedProviderDraft? {
@@ -420,7 +433,7 @@ fun parseProviderImportUri(rawUri: String): ParsedProviderDraft? {
     val rawBalUrl = params["balanceUrl"]?.trim().orEmpty()
     if (rawBalUrl.isNotEmpty()) {
         val validBal = normalizeParsedUrl(rawBalUrl)
-        if (validBal != null && registrableHost(validBal) == registrableHost(baseUrl)) {
+        if (validBal != null && isSameExactOrigin(validBal, baseUrl)) {
             balCfg = ProviderBalanceConfig(
                 mode = "custom",
                 url = validBal,
@@ -428,7 +441,7 @@ fun parseProviderImportUri(rawUri: String): ParsedProviderDraft? {
                 currency = params["balanceCurrency"]?.trim()?.ifEmpty { "USD" } ?: "USD",
             )
         } else {
-            warning = "已忽略与主服务商不同域名的自定义余额地址（安全保护）"
+            warning = "已忽略与主服务商不同源（协议/主机/端口不一致）的自定义余额地址，拒绝自动继承主 API Key（安全保护）"
         }
     }
     val rate = params["priceRate"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }
@@ -470,7 +483,7 @@ fun buildProviderShareUri(provider: CustomProvider): String {
     val safeHeaders = provider.headers.filterKeys { it.lowercase() !in SENSITIVE_HEADER_NAMES }
     if (safeHeaders.isNotEmpty()) pairs += "headers" to JSONObject(safeHeaders).toString()
     if (provider.balanceConfig.isCustom && provider.balanceConfig.url.isNotBlank() &&
-        registrableHost(provider.balanceConfig.url) == registrableHost(provider.baseUrl)
+        isSameExactOrigin(provider.balanceConfig.url, provider.baseUrl)
     ) {
         pairs += "balanceUrl" to provider.balanceConfig.url
         if (provider.balanceConfig.jsonPath.isNotBlank()) pairs += "balancePath" to provider.balanceConfig.jsonPath
@@ -531,6 +544,15 @@ fun parsePastedProvider(raw: String): ParsedProviderDraft? = runCatching {
         runCatching {
             val (list, _) = parseProvidersBundleJson(clean)
             val p = list.firstOrNull() ?: return@runCatching null
+            var balCfg: ProviderBalanceConfig? = p.balanceConfig
+            var warning = ""
+            if (p.balanceConfig.isCustom && p.balanceConfig.url.isNotBlank()) {
+                val validBal = normalizeParsedUrl(p.balanceConfig.url)
+                if (validBal == null || !isSameExactOrigin(validBal, p.baseUrl)) {
+                    balCfg = null
+                    warning = "已忽略与主服务商不同源（协议/主机/端口不一致）的自定义余额地址，拒绝自动继承主 API Key（安全保护）"
+                }
+            }
             ParsedProviderDraft(
                 sourceKind = "json",
                 sourceLabel = "Solbraid JSON",
@@ -547,9 +569,10 @@ fun parsePastedProvider(raw: String): ParsedProviderDraft? = runCatching {
                 headers = p.headers,
                 queryParams = p.queryParams,
                 extraBodyJson = p.extraBodyJson,
-                balanceConfig = p.balanceConfig,
+                balanceConfig = balCfg,
                 billingKind = p.billingKind,
                 priceRate = p.priceRate,
+                warning = warning,
             )
         }.getOrNull()?.let { return@runCatching it }
     }

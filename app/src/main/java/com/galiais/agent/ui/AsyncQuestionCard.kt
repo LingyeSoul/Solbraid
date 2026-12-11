@@ -21,8 +21,12 @@ import com.galiais.agent.engine.TimelineItem
 
 val LocalAsyncQuestionAnswer = compositionLocalOf<((String, Map<String, List<String>>) -> Unit)?> { null }
 
+internal fun TimelineItem.AgentMessage.hasPendingAsyncQuestion(): Boolean =
+    questions.isNotEmpty() && questionAnswers == null
+
 @Composable
 internal fun AsyncQuestionCard(item: TimelineItem.AgentMessage) {
+    val pending = item.hasPendingAsyncQuestion()
     val submit = LocalAsyncQuestionAnswer.current
     val request = remember(item.id, item.questions) {
         PendingRequest.UserInput(EngineKind.CODEX, item.id, null, item.questions, protocol = "codex_async")
@@ -31,11 +35,11 @@ internal fun AsyncQuestionCard(item: TimelineItem.AgentMessage) {
         color = G.surfaceSubtle, border = BorderStroke(D.borderWidth, G.border)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(when {
-                item.questionAnswers == null -> "需要你的选择"
-                item.questionAnswers.isEmpty() -> "已跳过提问"
+                pending -> "需要你的选择"
+                item.questionAnswers?.isEmpty() == true -> "已跳过提问"
                 else -> "已提交回答"
             }, style = MaterialTheme.typography.titleSmall, color = G.ink)
-            if (item.questionAnswers == null && submit != null) {
+            if (pending && submit != null) {
                 QuestionForm(request, onDecision = { decision ->
                     if (decision is Decision.Answers) submit(item.id, decision.values)
                 }, enabled = !item.questionSubmitting)
@@ -44,7 +48,7 @@ internal fun AsyncQuestionCard(item: TimelineItem.AgentMessage) {
                     Text(question.text, style = MaterialTheme.typography.bodyMedium, color = G.ink)
                     val answer = item.questionAnswers?.get(question.id)?.joinToString("；")
                     if (!answer.isNullOrBlank()) Text(answer, style = MaterialTheme.typography.bodyMedium, color = G.accent)
-                    else if (item.questionAnswers == null) question.options.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = G.inkMuted) }
+                    else if (pending) question.options.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = G.inkMuted) }
                 }
             }
         }

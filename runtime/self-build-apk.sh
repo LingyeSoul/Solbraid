@@ -3,7 +3,7 @@
 # 能力：
 #   1. status    : 检测本机 ARM64 JDK 17 / Android SDK (android-36) / 原生 aapt2 / 签名密钥 / 源码目录就绪度
 #   2. bootstrap : 配置 ARM64 依赖并复用离线组件；签名密钥必须由用户提供原版本密钥
-#   3. build     : 运行单测 + 单 ABI (arm64-v8a) Gradle 编译 + 运行时完整性校验，输出可直接安装的 APK
+#   3. build     : 运行单测、按选定 ABI 构建并从 Gradle 元数据选择目标 APK
 #   4. apply     : 经明确确认（--yes）后移交独立 Root 启动看门狗安装并验证首帧心跳（异常自动回滚）
 set -euo pipefail
 
@@ -11,7 +11,49 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOME_DIR="${HOME:-/home/agent}"
 SIGNING_PROPERTIES="${SOLBRAID_SIGNING_PROPERTIES:-$HOME_DIR/.galiais/self-build-signing.properties}"
 HEARTBEAT_FILE="/data/user/0/com.galiais.agent/files/self-update-healthy.json"
-WATCHDOG_STATUS_FILE="/data/local/tmp/solbraid-self-update/status.json"
+WATCHDOG_WORK_DIR="/data/adb/solbraid-self-update"
+WATCHDOG_STATUS_FILE="$WATCHDOG_WORK_DIR/status.json"
+LEGACY_WATCHDOG_WORK_DIR="/data/local/tmp/solbraid-self-update"
+
+update_sdk_dir() (
+    local properties="$1/local.properties" input=/dev/null tmp
+    tmp=$(mktemp "$1/.local.properties.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    if [[ -e "$properties" ]]; then
+        input="$properties"
+    fi
+    SDK_DIR="$2" awk '
+        function emit_sdk(ending,    value) {
+            value = ENVIRON["SDK_DIR"]
+            gsub(/\\/, "\\\\\\\\", value)
+            print "sdk.dir=" value ending
+            written = 1
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (!continued) {
+                sdk = line ~ /^[ \t\f]*sdk[.]dir([ \t\f:=]|$)/
+                comment = line ~ /^[ \t\f]*[#!]/
+                if (sdk && !written) emit_sdk($0 ~ /\r$/ ? "\r" : "")
+            }
+            if (!sdk) print
+            match(line, /\\*$/)
+            continued = !comment && RLENGTH % 2
+        }
+        END {
+            if (!written) {
+                if (continued) print ""
+                emit_sdk("")
+            }
+        }
+    ' "$input" > "$tmp"
+    if [[ -s "$input" && -n "$(tail -c 1 "$input")" ]]; then
+        truncate -s -1 "$tmp"
+    fi
+    if [[ -e "$properties" ]]; then chmod --reference="$properties" "$tmp"; fi
+    mv -f "$tmp" "$properties"
+)
 
 detect_arch() {
     uname -m 2>/dev/null || echo "unknown"
@@ -144,13 +186,13 @@ hydrate_offline_assets() {
             done
         fi
     fi
-    # 若宿主 runtime 缓存目录可读，顺带复用已落盘的 Claude SDK、Official Plan 与终端运行包
+    # 若宿主或容器内只读 vm-runtime 缓存目录可读，顺带复用已落盘的 Claude SDK、Official Plan 与 xterm 终端运行包（Root / PRoot 双模式通用）
     local rt_src
-    for rt_src in "/data/user/0/com.galiais.agent/files/vm-runtime" "$SCRIPT_DIR"; do
+    for rt_src in "/opt/galiais-codex/vm-runtime" "/data/user/0/com.galiais.agent/files/vm-runtime" "$SCRIPT_DIR"; do
         [ -d "$rt_src" ] || continue
         mkdir -p "$repo/downloads/runtime"
         local tgz base
-        for tgz in "$rt_src"/claude-agent-sdk-*.tgz "$rt_src"/official-plan-*.tgz "$rt_src"/*-terminal-*.tgz; do
+        for tgz in "$rt_src"/claude-agent-sdk-*.tgz "$rt_src"/official-plan-*.tgz "$rt_src"/xterm-*.tgz "$rt_src"/*-terminal-*.tgz; do
             [ -f "$tgz" ] || continue
             base="$(basename "$tgz")"
             [ -f "$repo/downloads/runtime/$base" ] || cp -f "$tgz" "$repo/downloads/runtime/$base"
@@ -283,9 +325,24 @@ cmd_status() {
     local hb="{}"
     hb="$(read_json_file_or_empty "$HEARTBEAT_FILE")"
     local wd="{}"
-    wd="$(read_json_file_or_empty "$WATCHDOG_STATUS_FILE")"
+    if [ -r "$WATCHDOG_STATUS_FILE" ]; then
+        wd="$(read_json_file_or_empty "$WATCHDOG_STATUS_FILE")"
+    elif [ -r "$LEGACY_WATCHDOG_WORK_DIR/status.json" ]; then
+        wd="$(read_json_file_or_empty "$LEGACY_WATCHDOG_WORK_DIR/status.json")"
+    fi
     local has_backup="false"
-    [ -f "/data/local/tmp/solbraid-self-update/last-known-good.apk" ] && has_backup="true"
+    if [ -r "$WATCHDOG_WORK_DIR/current" ]; then
+        local cur_gen
+        cur_gen="$(head -n 1 "$WATCHDOG_WORK_DIR/current" 2>/dev/null | tr -d '\r\n' || true)"
+        case "$cur_gen" in
+            backup-*)
+                [ -f "$WATCHDOG_WORK_DIR/$cur_gen/base.apk" ] && has_backup="true"
+                ;;
+        esac
+    fi
+    if [ "$has_backup" != "true" ] && { [ -f "$WATCHDOG_WORK_DIR/last-known-good.apk" ] || [ -f "$LEGACY_WATCHDOG_WORK_DIR/last-known-good.apk" ]; }; then
+        has_backup="true"
+    fi
 
     printf '{"arch":"%s","javaHome":"%s","javaVersion":"%s","javaOk":%s,"androidHome":"%s","platform36Ok":%s,"aapt2Bin":"%s","aapt2Ok":%s,"repoDir":"%s","repoOk":%s,"keystoreOk":%s,"signingPropertiesPath":"%s","signingCertSha256":"%s","nativeOfflineHydratable":%s,"readyForLocalBuild":%s,"hasBackup":%s,"missing":[%s],"heartbeat":%s,"watchdogStatus":%s}\n' \
         "$(json_escape "$arch")" \
@@ -381,7 +438,7 @@ cmd_bootstrap() {
     repo_dir="$(detect_repo_dir "$repo_arg" || true)"
     if [ -n "$repo_dir" ]; then
         hydrate_offline_assets "$repo_dir" "arm64-v8a"
-        printf 'sdk.dir=%s\n' "$android_home" > "$repo_dir/local.properties"
+        update_sdk_dir "$repo_dir" "$android_home"
     fi
     cmd_status "$repo_arg"
 }
@@ -425,17 +482,42 @@ stop_build_daemons() {
     fi
 }
 
+host_abi() {
+    case "$1" in
+        aarch64|arm64) echo arm64-v8a ;;
+        armv7*|armv8l) echo armeabi-v7a ;;
+        x86_64|amd64) echo x86_64 ;;
+        i?86|x86) echo x86 ;;
+        *) echo "未知设备架构 $1" >&2; return 1 ;;
+    esac
+}
+
+select_apk() {
+    node - "$1" "$2" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [dir, abi] = process.argv.slice(2);
+const {elements} = JSON.parse(fs.readFileSync(path.join(dir, "output-metadata.json")));
+const matches = elements.filter(e => e.filters?.some(f => f.filterType === "ABI" && f.value === abi));
+if (matches.length !== 1) throw new Error("无法唯一匹配 APK ABI " + abi);
+const file = matches[0].outputFile;
+if (file !== path.basename(file) || !file.endsWith(".apk")) throw new Error("APK 文件名无效");
+console.log(path.join(dir, file));
+NODE
+}
+
 cmd_build() {
     local repo_arg=""
     local skip_tests="false"
     local variant="debug"
-    local abis="arm64-v8a"
+    local abis="" target_abi=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --repo) repo_arg="${2:-}"; shift 2 ;;
             --skip-tests) skip_tests="true"; shift ;;
             --variant) variant="${2:-debug}"; shift 2 ;;
-            --abis) abis="${2:-arm64-v8a}"; shift 2 ;;
+            --abi) target_abi="${2:?}"; shift 2 ;;
+            --abis) abis="${2:?}"; shift 2 ;;
             *) shift ;;
         esac
     done
@@ -467,8 +549,12 @@ cmd_build() {
         exit 1
     fi
 
+    if [ -z "$target_abi" ]; then
+        case "$abis" in ""|*,*) target_abi="$(host_abi "$arch")" ;; *) target_abi="$abis" ;; esac
+    fi
+    abis="${abis:-$target_abi}"
     hydrate_offline_assets "$repo_dir" "$abis"
-    printf 'sdk.dir=%s\n' "$android_home" > "$repo_dir/local.properties"
+    update_sdk_dir "$repo_dir" "$android_home"
 
     export JAVA_HOME="$java_home"
     export ANDROID_HOME="$android_home"
@@ -531,17 +617,8 @@ cmd_build() {
     trap - EXIT INT TERM
 
     local apk_dir="$repo_dir/app/build/outputs/apk/$variant"
-    local out_apk="$apk_dir/app-arm64-v8a-$variant.apk"
-    if [ -f "$apk_dir/output-metadata.json" ]; then
-        local meta_file
-        meta_file="$(awk -F'"' '/"outputFile"/{print $4; exit}' "$apk_dir/output-metadata.json" || true)"
-        if [ -n "$meta_file" ] && [ -f "$apk_dir/$meta_file" ]; then
-            out_apk="$apk_dir/$meta_file"
-        fi
-    fi
-    if [ ! -f "$out_apk" ] && [ -f "$apk_dir/app-$variant.apk" ]; then
-        out_apk="$apk_dir/app-$variant.apk"
-    fi
+    local out_apk
+    out_apk="$(select_apk "$apk_dir" "$target_abi")" || exit 1
     [ -f "$out_apk" ] || { echo "ERROR: 编译完成但未找到产物 APK：$out_apk" >&2; exit 1; }
     local size sha
     size="$(stat -c %s "$out_apk" 2>/dev/null || wc -c < "$out_apk")"

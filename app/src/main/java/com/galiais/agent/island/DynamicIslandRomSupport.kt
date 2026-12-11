@@ -47,7 +47,7 @@ internal object DynamicIslandRomSupport {
         }
     }
 
-    fun probe(context: Context): DynamicIslandCapabilities {
+    private val staticRom by lazy {
         val inputs = RomProbeInputs(
             sdkInt = Build.VERSION.SDK_INT,
             manufacturer = Build.MANUFACTURER.orEmpty(),
@@ -60,7 +60,11 @@ internal object DynamicIslandRomSupport {
             oneUiVersion = getSystemProperty("ro.build.version.oneui"),
             magicVersion = getSystemProperty("ro.build.version.magic"),
         )
-        val (rom, romVer) = detectRom(inputs)
+        detectRom(inputs)
+    }
+
+    fun probe(context: Context): DynamicIslandCapabilities {
+        val (rom, romVer) = staticRom
         val nm = context.getSystemService(NotificationManager::class.java)
         val notifEnabled = runCatching { nm?.areNotificationsEnabled() != false }.getOrDefault(true)
         val supportsA16 = Build.VERSION.SDK_INT >= 36

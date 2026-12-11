@@ -33,6 +33,7 @@ import com.galiais.agent.engine.SELF_BUILD_HEAP_OPTIONS
 import com.galiais.agent.engine.SelfBuildConfig
 import com.galiais.agent.engine.cleanStr
 import com.galiais.agent.engine.jsonOf
+import com.galiais.agent.engine.mobile.watchdogPhaseLabel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -59,6 +60,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     var lastApkPath by remember { mutableStateOf<String?>(null) }
     var lastOutputTail by remember { mutableStateOf<String?>(null) }
     var confirmDialog by remember { mutableStateOf<String?>(null) }
+    var showWatchdogLog by remember { mutableStateOf(false) }
 
     fun persistAndSync(next: SelfBuildConfig, toast: String? = null) {
         try {
@@ -400,18 +402,142 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                             val wdObj = st.optJSONObject("watchdogStatus")
                             val wdDetail = wdObj?.cleanStr("detail").orEmpty()
                             val wdPhase = wdObj?.cleanStr("phase").orEmpty()
+                            val wdTs = wdObj?.optLong("ts", 0L) ?: 0L
+                            val wdTx = wdObj?.cleanStr("txId").orEmpty()
+                            val wdTargetVer = wdObj?.optLong("targetVersionCode", 0L) ?: 0L
+                            val wdDmSubmitted = wdObj?.optBoolean("dmSubmitted", false) == true
+                            val wdActive = st.optBoolean("watchdogActive", false)
+                            val wdActivePid = st.optInt("watchdogActivePid", 0)
+                            val hasBackup = st.optBoolean("hasBackup", false)
+                            val backupVer = st.optLong("backupVersionCode", 0L)
+                            val backupSizeBytes = st.optLong("backupSizeBytes", 0L)
+                            val diskFreeMb = st.optLong("diskFreeMb", 0L)
+                            val hbObj = st.optJSONObject("heartbeat")
+                            val hbVerName = hbObj?.cleanStr("versionName").orEmpty()
+                            val hbVerCode = hbObj?.optLong("versionCode", 0L) ?: 0L
+                            val hbPid = hbObj?.optInt("pid", 0) ?: 0
+                            val wdLogTail = st.optString("watchdogLogTail", "").trim()
+                            Hairline()
+                            Text("启动看门狗与回滚状态", style = MaterialTheme.typography.labelSmall, color = G.ink, fontWeight = FontWeight.Medium)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TagPill(
+                                    text = if (wdActive) "看门狗运行中 · PID $wdActivePid" else "看门狗就绪",
+                                    fg = if (wdActive) G.accent else G.success,
+                                    bg = if (wdActive) G.accentContainer else G.successTint,
+                                )
+                                if (wdPhase.isNotBlank()) {
+                                    val phaseColor = when {
+                                        wdObj?.optBoolean("rolledBack") == true -> G.warning
+                                        wdObj?.optBoolean("ok") == true -> G.success
+                                        wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" || wdPhase == "insufficient_space" -> G.danger
+                                        else -> G.inkMuted
+                                    }
+                                    val phaseBg = when {
+                                        wdObj?.optBoolean("rolledBack") == true -> G.warningTint
+                                        wdObj?.optBoolean("ok") == true -> G.successTint
+                                        wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" || wdPhase == "insufficient_space" -> G.dangerTint
+                                        else -> G.surface
+                                    }
+                                    TagPill(text = watchdogPhaseLabel(wdPhase), fg = phaseColor, bg = phaseBg)
+                                }
+                                TagPill(
+                                    text = if (hasBackup) {
+                                        buildString {
+                                            append("回滚点")
+                                            if (backupVer > 0L) append(" v$backupVer")
+                                            if (backupSizeBytes > 0L) append(" · %.0fMB".format(backupSizeBytes / (1024.0 * 1024.0)))
+                                        }
+                                    } else "无回滚点",
+                                    fg = if (hasBackup) G.success else G.inkMuted,
+                                    bg = if (hasBackup) G.successTint else G.surface,
+                                )
+                                if (wdDmSubmitted) {
+                                    TagPill(text = "含 .dm 优化", fg = G.accent, bg = G.accentContainer)
+                                }
+                                if (diskFreeMb > 0L) {
+                                    val lowSpace = diskFreeMb < 2048L
+                                    val spaceLabel = if (diskFreeMb >= 1024L) {
+                                        "可用 %.1f GB".format(diskFreeMb / 1024.0)
+                                    } else {
+                                        "可用 ${diskFreeMb} MB"
+                                    }
+                                    TagPill(
+                                        text = spaceLabel,
+                                        fg = if (lowSpace) G.warning else G.inkMuted,
+                                        bg = if (lowSpace) G.warningTint else G.surface,
+                                    )
+                                }
+                            }
                             if (wdDetail.isNotBlank()) {
-                                Hairline()
+                                val metaParts = buildList {
+                                    if (wdTs > 0L) add(UiTimeFormat.formatMonthDayTimeSec(wdTs))
+                                    if (wdTargetVer > 0L) add("v$wdTargetVer")
+                                    if (wdTx.isNotBlank()) add(wdTx.take(8))
+                                }
+                                if (metaParts.isNotEmpty()) {
+                                    Text(
+                                        metaParts.joinToString(" · "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = Mono,
+                                        color = G.inkSubtle,
+                                    )
+                                }
                                 Text(
-                                    listOfNotNull("最近看门狗记录", wdPhase.takeIf { it.isNotBlank() }, wdDetail).joinToString(" · "),
+                                    wdDetail,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = when {
                                         wdObj?.optBoolean("rolledBack") == true -> G.warning
                                         wdObj?.optBoolean("ok") == true -> G.success
-                                        wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" -> G.danger
+                                        wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" || wdPhase == "insufficient_space" -> G.danger
                                         else -> G.inkMuted
                                     },
                                 )
+                            }
+                            if (hbVerCode > 0L || hbPid > 0) {
+                                Text(
+                                    buildString {
+                                        append("当前心跳：")
+                                        if (hbVerName.isNotBlank()) append("$hbVerName ")
+                                        if (hbVerCode > 0L) append("(v$hbVerCode)")
+                                        if (hbPid > 0) append(" · PID $hbPid")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = Mono,
+                                    color = G.inkSubtle,
+                                )
+                            }
+                            if (wdLogTail.isNotBlank()) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("看门狗运行日志", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                                    TagPill(
+                                        text = if (showWatchdogLog) "收起日志" else "展开日志",
+                                        fg = G.accent,
+                                        bg = G.accentContainer,
+                                        onClick = { showWatchdogLog = !showWatchdogLog },
+                                    )
+                                }
+                                AnimatedExpandable(expanded = showWatchdogLog) {
+                                    Surface(
+                                        Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        shape = D.shape(8.dp),
+                                        color = G.codeBg,
+                                    ) {
+                                        Text(
+                                            wdLogTail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = Mono,
+                                            color = G.codeInk,
+                                            modifier = Modifier.padding(8.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -506,7 +632,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                             modifier = Modifier.weight(0.85f),
                         )
                     }
-                    if (!lastApkPath.isNullOrBlank() || statusJson?.optBoolean("hasBackup") == true) {
+                    if (!lastApkPath.isNullOrBlank() || statusJson?.optBoolean("hasBackup") == true || settings.effectiveRuntimeMode != com.galiais.agent.engine.RUNTIME_MODE_PROOT) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (!lastApkPath.isNullOrBlank()) {
                                 SecondaryPillButton(
@@ -522,6 +648,33 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                     enabled = canOperate,
                                     danger = true,
                                     onClick = { confirmDialog = "rollback" },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (settings.effectiveRuntimeMode != com.galiais.agent.engine.RUNTIME_MODE_PROOT) {
+                                SecondaryPillButton(
+                                    text = "清理看门狗缓存",
+                                    enabled = canOperate,
+                                    onClick = {
+                                        scope.launch {
+                                            busyLabel = "正在清理看门狗残留事务与孤儿备份…"
+                                            try {
+                                                val res = app.runtime.hubRequest("selfBuild/cleanup", jsonOf(), timeoutMs = 20_000)
+                                                val freeMb = res.optLong("diskFreeMb", 0L)
+                                                app.conversations.notify(
+                                                    if (freeMb > 0L) "已清理看门狗残留目录（可用空间 %.1f GB）".format(freeMb / 1024.0)
+                                                    else "已清理看门狗残留目录",
+                                                )
+                                                refreshStatus(silent = true)
+                                            } catch (cancel: CancellationException) {
+                                                throw cancel
+                                            } catch (e: Exception) {
+                                                app.conversations.notify("清理看门狗缓存失败：${e.message}")
+                                            } finally {
+                                                busyLabel = null
+                                            }
+                                        }
+                                    },
                                     modifier = Modifier.weight(1f),
                                 )
                             }

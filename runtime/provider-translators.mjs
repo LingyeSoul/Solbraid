@@ -46,7 +46,14 @@ export function lookupGeminiThoughtSignature(callId, providerId = "") {
   return entry.sig;
 }
 
-export function recordAnthropicThinking(callId, blocks, providerId = "", fallbackKey = "") {
+function thinkingKeys(providerId, sessionId, callId, fingerprint) {
+  const keys = [];
+  if (callId) keys.push(JSON.stringify([providerId, sessionId, "call", callId]));
+  if (providerId && sessionId && fingerprint) keys.push(JSON.stringify([providerId, sessionId, "tool", fingerprint]));
+  return keys;
+}
+
+export function recordAnthropicThinking(callId, blocks, providerId = "", fallbackKey = "", sessionId = "") {
   if (!Array.isArray(blocks) || !blocks.length) return;
   const cleanBlocks = blocks.filter(b =>
     (b?.type === "thinking" && typeof b.signature === "string" && b.signature.trim().length > 0)
@@ -55,7 +62,7 @@ export function recordAnthropicThinking(callId, blocks, providerId = "", fallbac
   if (!cleanBlocks.length) return;
   const rawSig = cleanBlocks.find(b => b.type === "thinking" && b.signature)?.signature || "";
   const record = {blocks: cleanBlocks, rawSig, providerId: String(providerId || "")};
-  const keys = [callId ? String(callId) : "", fallbackKey ? String(fallbackKey) : ""].filter(Boolean);
+  const keys = thinkingKeys(providerId, sessionId, callId, fallbackKey);
   for (const key of keys) {
     anthropicThinkingRecords.delete(key);
     anthropicThinkingRecords.set(key, record);
@@ -64,16 +71,12 @@ export function recordAnthropicThinking(callId, blocks, providerId = "", fallbac
       if (oldest !== undefined) anthropicThinkingRecords.delete(oldest);
     }
   }
-  if (callId && rawSig) recordGeminiThoughtSignature(callId, rawSig, providerId);
 }
 
-export function lookupAnthropicThinking(callId, providerId = "", fallbackKey = "") {
-  const pid = String(providerId || "");
-  for (const key of [callId ? String(callId) : "", fallbackKey ? String(fallbackKey) : ""]) {
-    if (!key) continue;
+export function lookupAnthropicThinking(callId, providerId = "", fallbackKey = "", sessionId = "") {
+  for (const key of thinkingKeys(providerId, sessionId, callId, fallbackKey)) {
     const entry = anthropicThinkingRecords.get(key);
     if (!entry) continue;
-    if (pid && entry.providerId && entry.providerId !== pid) continue;
     return entry;
   }
   return null;
@@ -1330,7 +1333,7 @@ export function responsesToAnthropicRequest(body, opts = {}) {
       const wireName = nameTable.encode(rawName);
       const cid = item.call_id ?? item.id ?? ("toolu_ra_" + (++syntheticCallSeq));
       const fp = toolCallFingerprint(wireName, parsedInput);
-      const storedThinking = lookupAnthropicThinking(cid, providerId, fp);
+      const storedThinking = lookupAnthropicThinking(cid, providerId, fp, opts.sessionId);
       if (storedThinking?.blocks?.length) {
         prependThinkingBlocksToLastAssistant(storedThinking.blocks);
       } else if (isGeminiBridgeModel) {
@@ -1791,10 +1794,9 @@ export async function* parseSse(stream) {
   let frameSize = 0;
   const frame = () => {
     const data = dataLines.join("\n").trim();
-    if (!data) return null;
     if (data !== "[DONE]") {
       let value = null;
-      try { value = JSON.parse(data); } catch { return {event: eventName, data}; }
+      try { value = JSON.parse(data); } catch { throw new Error("Upstream SSE protocol error: invalid JSON data frame"); }
       if (value && typeof value === "object") {
         if (isStructuredErrorValue(value.error) || value.type === "error" || value.type === "response.failed" || value.response?.status === "failed") {
           const msg = (typeof value.error === "string" ? value.error : value.error?.message)
@@ -2292,8 +2294,7 @@ export async function pipeChatToResponses(upstream, res, model, namespaceMap, cu
   let stopReason = "stop";
   for await (const ev of parseSse(mode.body)) {
     if (ev.data === "[DONE]") { completed = true; break; }
-    let chunk;
-    try { chunk = JSON.parse(ev.data); } catch { continue; }
+    const chunk = JSON.parse(ev.data);
     if (chunk.usage) applyChatUsage(chunk.usage);
     const ch = chunk.choices?.[0];
     if (ch?.finish_reason) { completed = true; stopReason = ch.finish_reason; }
@@ -2346,7 +2347,7 @@ export async function pipeAnthropicToResponses(upstream, res, model, namespaceMa
         const firstSig = directSig || blocksToStore.find(b => b.type === "thinking" && b.signature)?.signature || "";
         writer.toolDelta(index, block.id, block.name, argsJson);
         if (blocksToStore.length) {
-          recordAnthropicThinking(block.id, blocksToStore, providerId, toolCallFingerprint(block.name, block.input ?? {}));
+          recordAnthropicThinking(block.id, blocksToStore, providerId, toolCallFingerprint(block.name, block.input ?? {}), opts.sessionId);
         }
         if (firstSig) writer.setToolSignature?.(index, firstSig);
       }
@@ -2378,7 +2379,7 @@ export async function pipeAnthropicToResponses(upstream, res, model, namespaceMa
     let parsedObj = {};
     try { parsedObj = JSON.parse(meta.argsJson || "{}"); } catch {}
     if (blocksToStore.length) {
-      recordAnthropicThinking(meta.id, blocksToStore, providerId, toolCallFingerprint(meta.name, parsedObj));
+      recordAnthropicThinking(meta.id, blocksToStore, providerId, toolCallFingerprint(meta.name, parsedObj), opts.sessionId);
     }
     if (firstSig) writer.setToolSignature?.(idx, firstSig);
   };
@@ -2391,8 +2392,8 @@ export async function pipeAnthropicToResponses(upstream, res, model, namespaceMa
     writer.setUsage(anthIn + anthCacheRead + anthCacheWrite, anthOut, {cachedTokens: anthCacheRead || null, cacheWriteTokens: anthCacheWrite || null});
   };
   for await (const ev of parseSse(mode.body)) {
-    let chunk;
-    try { chunk = JSON.parse(ev.data); } catch { continue; }
+    if (ev.data === "[DONE]") continue;
+    const chunk = JSON.parse(ev.data);
     const type = chunk.type || ev.event;
     if (type === "message_start" && chunk.message?.usage) applyAnthUsage(chunk.message.usage);
     else if (type === "content_block_start") {
@@ -2519,8 +2520,7 @@ export async function pipeGeminiToResponses(upstream, res, model, namespaceMap, 
   }
   for await (const ev of parseSse(mode.body)) {
     if (ev.data === "[DONE]") continue;
-    let chunk;
-    try { chunk = JSON.parse(ev.data); } catch { continue; }
+    const chunk = JSON.parse(ev.data);
     handle(chunk);
   }
   if (!stopReason) throw new Error("Gemini stream ended before completion");
@@ -2561,8 +2561,7 @@ export async function pipeChatToAnthropic(upstream, res, model, stream = true, o
   let completed = false;
   for await (const ev of parseSse(mode.body)) {
     if (ev.data === "[DONE]") { completed = true; break; }
-    let chunk;
-    try { chunk = JSON.parse(ev.data); } catch { continue; }
+    const chunk = JSON.parse(ev.data);
     if (chunk.usage) applyChatUsage(chunk.usage);
     const choice = chunk.choices?.[0];
     if (!choice) continue;
@@ -2586,6 +2585,105 @@ export async function pipeChatToAnthropic(upstream, res, model, stream = true, o
   }
   if (!completed) throw new Error("Chat stream ended before completion");
   writer.finish(stopReason);
+}
+
+// Some relays emit deltas for one item and only snapshots for another.
+async function consumeResponsesStream(body, writer, reasoningDelta, onCreated) {
+  const aliases = new Map();
+  const anonymous = new Map();
+  let nextSlot = 0;
+  function resolve(chunk, kind) {
+    const item = chunk.item;
+    const itemId = chunk.item_id ?? item?.id;
+    const callId = chunk.call_id ?? item?.call_id;
+    const keys = [];
+    if (itemId != null) keys.push("item:" + itemId);
+    if (callId != null) keys.push("call:" + callId);
+    if (chunk.output_index != null) keys.push("index:" + chunk.output_index);
+    // A partial terminal snapshot can put a new ID at a previously used array index.
+    let state = keys.map(key => aliases.get(key)).find(candidate => candidate?.kind === kind
+      && !(itemId && candidate.itemId && itemId !== candidate.itemId)
+      && !(callId && candidate.callId && callId !== candidate.callId));
+    if (!state) {
+      state = anonymous.get(kind) ?? {kind, slot: nextSlot++, parts: new Map(), args: "", input: ""};
+      if (!keys.length) anonymous.set(kind, state);
+      else anonymous.delete(kind);
+    }
+    state.itemId ??= itemId;
+    state.callId ??= callId;
+    for (const key of keys) aliases.set(key, state);
+    return state;
+  }
+
+  function missingSuffix(prior, full) {
+    if (full.startsWith(prior)) return full.slice(prior.length);
+    if (prior.startsWith(full)) return "";
+    throw new Error("Responses snapshot conflicts with streamed content");
+  }
+
+  function textPart(state, kind, index, value, snapshot) {
+    if (!value) return;
+    const key = kind + ":" + index;
+    const prior = state.parts.get(key) || "";
+    const delta = snapshot ? missingSuffix(prior, value) : value;
+    if (!delta) return;
+    state.parts.set(key, prior + delta);
+    if (kind === "message") writer.textDelta(delta);
+    else reasoningDelta(delta);
+  }
+
+  function finishItem(chunk) {
+    const item = chunk.item;
+    if (!item) return;
+    const state = resolve(chunk, item.type);
+    if (item.type === "reasoning" || item.type === "message") {
+      const parts = (list, kind) => {
+        const values = typeof list === "string" ? [list] : list || [];
+        for (const [i, part] of values.entries()) textPart(state, kind, i, textOfContent([part]), true);
+      };
+      if (item.type === "reasoning") parts(item.summary, "summary");
+      parts(item.content, item.type);
+    } else if (!state.closed && ["function_call", "custom_tool_call"].includes(item.type)) {
+      const fullArgs = item.arguments || state.args || "{}";
+      const args = item.type === "custom_tool_call" ? JSON.stringify({input: item.input ?? state.input})
+        : missingSuffix(state.argsEmitted ? state.args : "", fullArgs);
+      writer.toolDelta(state.slot, item.call_id ?? state.callId, item.name ?? state.name, args);
+      writer.closeTool?.(state.slot);
+      state.closed = true;
+    }
+  }
+
+  for await (const event of parseSse(body)) {
+    if (event.data === "[DONE]") continue;
+    const chunk = JSON.parse(event.data);
+    const type = chunk.type || event.event;
+    if (type === "response.created") onCreated?.();
+    else if (type === "response.output_item.added" && chunk.item) {
+      const state = resolve(chunk, chunk.item.type);
+      state.name = chunk.item.name;
+      if (chunk.item.type === "function_call" && state.name) {
+        writer.toolDelta(state.slot, state.callId, state.name, state.argsEmitted ? "" : state.args);
+        state.argsEmitted = true;
+      }
+    } else if (type === "response.output_item.done") finishItem(chunk);
+    else if (type === "response.completed" || type === "response.incomplete") {
+      for (const [index, item] of (chunk.response?.output || []).entries()) finishItem({output_index: index, item});
+      return {...chunk, type};
+    } else if (type === "response.function_call_arguments.delta") {
+      const state = resolve(chunk, "function_call");
+      state.args += chunk.delta;
+      // Wait for a tool header before allocating a downstream call ID.
+      if (state.argsEmitted) writer.toolDelta(state.slot, null, null, chunk.delta);
+    } else if (type === "response.custom_tool_call_input.delta") {
+      resolve(chunk, "custom_tool_call").input += chunk.delta;
+    } else if (["response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+      "response.output_text.delta", "response.refusal.delta"].includes(type)) {
+      const kind = type.startsWith("response.reasoning") ? "reasoning" : "message";
+      textPart(resolve(chunk, kind), type.includes("summary") ? "summary" : kind,
+        chunk.summary_index ?? chunk.content_index ?? 0, chunk.delta, false);
+    }
+  }
+  throw new Error("Responses stream ended before completion");
 }
 
 export async function pipeResponsesToAnthropic(upstream, res, model, stream = true, opts = {}) {
@@ -2617,67 +2715,13 @@ export async function pipeResponsesToAnthropic(upstream, res, model, stream = tr
     writer.finish(response.status === "incomplete" ? incReason : "end_turn");
     return;
   }
-  let completed = false;
-  let stopReason = "end_turn";
-  let sawAnyContent = false;
-  const customInputs = new Map();
-  for await (const ev of parseSse(mode.body)) {
-    if (ev.data === "[DONE]") continue;
-    let chunk;
-    try { chunk = JSON.parse(ev.data); } catch { continue; }
-    const type = chunk.type || ev.event;
-    if (type === "response.created") writer.start();
-    else if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
-      if (chunk.delta) { sawAnyContent = true; writer.thinkingDelta(chunk.delta); }
-    } else if (type === "response.output_text.delta" || type === "response.refusal.delta") {
-      if (chunk.delta) { sawAnyContent = true; writer.textDelta(chunk.delta); }
-    } else if (type === "response.output_item.added" && chunk.item?.type === "function_call") {
-      sawAnyContent = true;
-      writer.toolDelta(chunk.output_index, chunk.item.call_id, chunk.item.name, "");
-    } else if (type === "response.output_item.added" && chunk.item?.type === "custom_tool_call") {
-      sawAnyContent = true;
-      customInputs.set(chunk.output_index, {callId: chunk.item.call_id, name: chunk.item.name, text: ""});
-    } else if (type === "response.function_call_arguments.delta") {
-      sawAnyContent = true;
-      writer.toolDelta(chunk.output_index, null, null, chunk.delta);
-    } else if (type === "response.custom_tool_call_input.delta") {
-      const ci = customInputs.get(chunk.output_index);
-      if (ci && chunk.delta) ci.text += chunk.delta;
-    } else if (type === "response.output_item.done" && chunk.item?.type === "function_call") {
-      sawAnyContent = true;
-      const existing = writer.toolBlocks.get(chunk.output_index);
-      if (!existing || !existing.json) {
-        writer.toolDelta(chunk.output_index, chunk.item.call_id, chunk.item.name, chunk.item.arguments || "{}");
-      }
-      writer.closeTool(chunk.output_index);
-    } else if (type === "response.output_item.done" && chunk.item?.type === "custom_tool_call") {
-      sawAnyContent = true;
-      const ci = customInputs.get(chunk.output_index);
-      const rawInput = chunk.item.input ?? ci?.text ?? "";
-      writer.toolDelta(chunk.output_index, chunk.item.call_id || ci?.callId, chunk.item.name || ci?.name, JSON.stringify({input: rawInput}));
-      writer.closeTool(chunk.output_index);
-      customInputs.delete(chunk.output_index);
-    } else if (type === "response.output_item.done" && chunk.item?.type === "message" && !sawAnyContent) {
-      const t = textOfContent(chunk.item.content);
-      if (t) { sawAnyContent = true; writer.textDelta(t); }
-    } else if (type === "response.completed" || type === "response.incomplete") {
-      completed = true;
-      if (!sawAnyContent && Array.isArray(chunk.response?.output)) {
-        emitResponseOutput(chunk.response.output);
-      }
-      stopReason = type === "response.incomplete"
-        ? (chunk.response?.incomplete_details?.reason === "content_filter" ? "refusal" : "max_tokens")
-        : "end_turn";
-      const u = chunk.response?.usage;
-      if (u) {
-        writer.setUsage(u.input_tokens ?? writer.totalInputTokens, u.output_tokens ?? writer.outputTokens, {
-          cacheRead: u.input_tokens_details?.cached_tokens ?? 0,
-        });
-      }
-    }
-  }
-  if (!completed) throw new Error("Responses stream ended before completion");
-  writer.finish(stopReason);
+  const {type, response} = await consumeResponsesStream(mode.body, writer,
+    delta => writer.thinkingDelta(delta), () => writer.start());
+  const usage = response?.usage;
+  if (usage) writer.setUsage(usage.input_tokens ?? writer.totalInputTokens, usage.output_tokens ?? writer.outputTokens,
+    {cacheRead: usage.input_tokens_details?.cached_tokens ?? 0});
+  const reason = response?.incomplete_details?.reason === "content_filter" ? "refusal" : "max_tokens";
+  writer.finish(type === "response.incomplete" ? reason : "end_turn");
 }
 
 export async function pipeGeminiToAnthropic(upstream, res, model, stream = true, opts = {}) {
@@ -2743,8 +2787,7 @@ export async function pipeGeminiToAnthropic(upstream, res, model, stream = true,
   }
   for await (const ev of parseSse(mode.body)) {
     if (ev.data === "[DONE]") continue;
-    let chunk;
-    try { chunk = JSON.parse(ev.data); } catch { continue; }
+    const chunk = JSON.parse(ev.data);
     handle(chunk);
   }
   if (!completed) throw new Error("Gemini stream ended before completion");
@@ -3188,53 +3231,8 @@ export async function pipeResponsesToCompatible(upstream, writer) {
     writer.finish(response.status === "incomplete" ? incReason : "stop");
     return;
   }
-  let completed = false;
-  let sawAnyContent = false;
-  const customInputs = new Map();
-  for await (const event of parseSse(mode.body)) {
-    if (event.data === "[DONE]") continue;
-    let chunk;
-    try { chunk = JSON.parse(event.data); } catch { continue; }
-    const type = chunk.type || event.event;
-    if (type === "response.output_text.delta" || type === "response.refusal.delta") {
-      if (chunk.delta) { sawAnyContent = true; writer.textDelta(chunk.delta); }
-    } else if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
-      if (chunk.delta) { sawAnyContent = true; writer.reasoningDelta(chunk.delta); }
-    } else if (type === "response.output_item.added" && chunk.item?.type === "function_call") {
-      sawAnyContent = true;
-      writer.toolDelta(chunk.output_index, chunk.item.call_id, chunk.item.name, "");
-    } else if (type === "response.output_item.added" && chunk.item?.type === "custom_tool_call") {
-      sawAnyContent = true;
-      customInputs.set(chunk.output_index, {callId: chunk.item.call_id, name: chunk.item.name, text: ""});
-    } else if (type === "response.function_call_arguments.delta") {
-      sawAnyContent = true;
-      writer.toolDelta(chunk.output_index, null, null, chunk.delta);
-    } else if (type === "response.custom_tool_call_input.delta") {
-      const ci = customInputs.get(chunk.output_index);
-      if (ci && chunk.delta) ci.text += chunk.delta;
-    } else if (type === "response.output_item.done" && chunk.item?.type === "function_call") {
-      sawAnyContent = true;
-      const existing = writer.calls.get(chunk.output_index);
-      if (!existing?.arguments) writer.toolDelta(chunk.output_index, chunk.item.call_id, chunk.item.name, chunk.item.arguments || "{}");
-    } else if (type === "response.output_item.done" && chunk.item?.type === "custom_tool_call") {
-      sawAnyContent = true;
-      const ci = customInputs.get(chunk.output_index);
-      const rawInput = chunk.item.input ?? ci?.text ?? "";
-      writer.toolDelta(chunk.output_index, chunk.item.call_id || ci?.callId, chunk.item.name || ci?.name, JSON.stringify({input: rawInput}));
-      customInputs.delete(chunk.output_index);
-    } else if (type === "response.output_item.done" && chunk.item?.type === "message" && !sawAnyContent) {
-      const t = textOfContent(chunk.item.content);
-      if (t) { sawAnyContent = true; writer.textDelta(t); }
-    } else if (type === "response.completed" || type === "response.incomplete") {
-      if (!sawAnyContent && Array.isArray(chunk.response?.output)) {
-        emitOutputItems(chunk.response.output);
-      }
-      applyRespUsage(chunk.response?.usage);
-      const incReason = chunk.response?.incomplete_details?.reason === "content_filter" ? "content_filter" : "length";
-      writer.finish(type === "response.incomplete" ? incReason : "stop");
-      completed = true;
-      break;
-    }
-  }
-  if (!completed) throw new Error("Model response stream ended before completion");
+  const {type, response} = await consumeResponsesStream(mode.body, writer, delta => writer.reasoningDelta(delta));
+  applyRespUsage(response?.usage);
+  const reason = response?.incomplete_details?.reason === "content_filter" ? "content_filter" : "length";
+  writer.finish(type === "response.incomplete" ? reason : "stop");
 }

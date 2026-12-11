@@ -34,7 +34,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -58,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.ui.ds.SolLinearProgress
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationState
@@ -196,6 +196,8 @@ fun SessionInfoSheet(
     diffsSubtitle: String? = null,
     onViewArtifacts: (() -> Unit)? = null,
     artifactsSubtitle: String? = null,
+    onOpenQueue: (() -> Unit)? = null,
+    queueCount: Int = 0,
     onSearchMessages: (() -> Unit)? = null,
     onDelegations: (() -> Unit)? = null,
     delegationSubtitle: String? = null,
@@ -277,6 +279,14 @@ fun SessionInfoSheet(
                 onSearchMessages?.let { search ->
                     SheetActionRow(GaliaisIcons.Search, "会话内搜索消息", "查找已加载消息与执行记录", onClick = { onDismiss(); search() })
                 }
+                onOpenQueue?.let { openQueue ->
+                    SheetActionRow(
+                        GaliaisIcons.Terminal,
+                        if (queueCount > 0) "消息队列（$queueCount 条）" else "消息队列",
+                        if (queueCount > 0) "管理、编辑、重排或立即引导排队指令" else "查看或预设下一条排队指令",
+                        onClick = { onDismiss(); openQueue() },
+                    )
+                }
                 onViewDiffs?.let { show ->
                     SheetActionRow(GaliaisIcons.FileDiff, "查看全部改动", diffsSubtitle, onClick = { onDismiss(); show() })
                 }
@@ -303,6 +313,7 @@ fun SessionInfoSheet(
                                 "codex" -> "OpenAI 官方"
                                 "claude" -> "Anthropic 官方"
                                 "antigravity" -> "Google 官方"
+                                "pi" -> "Pi / 多服务商"
                                 else -> "Agent 自带配置"
                             }
                         },
@@ -319,8 +330,9 @@ fun SessionInfoSheet(
                         state?.fastModeDisabledReason?.takeIf { it.isNotBlank() }?.let { MetaRow("快速模式", "不可用：$it") }
                         state?.summary?.tag?.takeIf { it.isNotBlank() }?.let { MetaRow("会话标签", it) }
                         state?.summary?.gitBranch?.takeIf { it.isNotBlank() }?.let { MetaRow("Git 分支", it) }
-                        if (!state?.claudePluginErrors.isNullOrEmpty()) {
-                            MetaRow("插件异常", state!!.claudePluginErrors.take(3).joinToString("；"))
+                        val pluginErrors = state?.claudePluginErrors.orEmpty()
+                        if (pluginErrors.isNotEmpty()) {
+                            MetaRow("插件异常", pluginErrors.take(3).joinToString("；"))
                         }
                     } else if (key.engine.isCodexFamily) {
                         MetaRow("审批策略", codexPermissionModeLabel(state?.approvalPolicy ?: app.settings.state.value.approvalPolicy, state?.approvalsReviewer ?: app.settings.state.value.approvalsReviewer))
@@ -333,7 +345,7 @@ fun SessionInfoSheet(
                     }
                     if (key.engine.isCodexFamily || key.engine.isClaudeFamily) {
                         val summary = state?.reasoningSummary ?: app.settings.state.value.defaultReasoningSummaryFor(key.engine)
-                        MetaRow("推理摘要", if (key.engine.isClaudeFamily) when (summary) { "none" -> "隐藏"; "detailed" -> "显示"; else -> "默认" } else reasoningSummaryLabel(summary))
+                        MetaRow("推理摘要", if (key.engine.isClaudeFamily) when (summary) { "none" -> "隐藏"; "detailed" -> "详细"; "highlights" -> "要点"; else -> "默认" } else reasoningSummaryLabel(summary))
                     }
                     state?.summary?.cwd?.let { MetaRow("工作目录", it) }
                     MetaRow("会话 ID", key.shortId)
@@ -475,7 +487,7 @@ fun reasoningSummaryLabel(summary: String?): String = when (summary) {
 
 fun effortLabel(value: String?): String = when (value) {
     null -> "默认"
-    "none" -> "关闭"
+    "none", "off" -> "关闭"
     "minimal" -> "最低"
     "low" -> "低"
     "medium" -> "中"
@@ -491,7 +503,7 @@ fun serviceTierLabel(value: String?, fallbackName: String? = null): String =
 
 fun reasoningSummaryOptions(engine: EngineKind): List<Pair<String, String>> = when {
     engine.isCodexFamily -> listOf("auto" to "自动", "concise" to "简明", "detailed" to "详细", "none" to "关闭")
-    engine.isClaudeFamily -> listOf("auto" to "默认", "detailed" to "显示", "none" to "隐藏")
+    engine.isClaudeFamily -> listOf("auto" to "默认", "detailed" to "详细", "highlights" to "要点", "none" to "隐藏")
     else -> emptyList()
 }
 
@@ -673,7 +685,7 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
     var expandedOptions by remember(key) { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
         if (efforts.isNotEmpty() || (customProvider != null && state?.effort != null)) {
-            val effortOptions = if (isAgy && customProvider == null) efforts.map { it to effortLabel(it) }
+            val effortOptions = if ((isAgy || key.engine.isPiFamily) && customProvider == null) efforts.map { it to effortLabel(it) }
             else listOf(null to "默认") + efforts.map { it to effortLabel(it) }
             AgentOptionChips(
                 "推理强度",
@@ -683,7 +695,7 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                 compact = compact,
                 onManageCustom = if (allowCustomEffortManage) ({ showCustomEffortDialog = true }) else null,
             ) { effort ->
-                if (!isAgy || effort != null || customProvider != null) {
+                if ((!isAgy && !key.engine.isPiFamily) || effort != null || customProvider != null) {
                     repo.setEffort(key, effort)
                 }
             }
@@ -908,11 +920,13 @@ private fun TokenUsageCard(usage: TokenUsage) {
                 )
             }
             if (win != null && ratio != null) {
-                LinearProgressIndicator(
-                    progress = { ratio },
-                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                SolLinearProgress(
+                    progress = ratio,
+                    modifier = Modifier.fillMaxWidth(),
                     color = if (ratio >= 0.85f) G.danger else if (ratio >= 0.65f) G.warning else G.accent,
                     trackColor = G.surfaceSubtle,
+                    height = 5.dp,
+                    shape = CircleShape,
                 )
                 val remaining = (win - usage.totalTokens).coerceAtLeast(0L)
                 Text(
@@ -1071,47 +1085,22 @@ fun FileMentionSheet(files: WorkspaceFiles, cwd: String, onSelect: (String) -> U
 
 fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     val caps = AgentCatalog.capabilitiesOf(engine)
+    // 通用会话能力（所有 Agent 体验一致）
     add(SlashCommand("usage", "查看实时配额与会话费用", localAction = "usage"))
     add(SlashCommand("context", "查看上下文窗口拆解与占比", localAction = "context"))
     add(SlashCommand("compact", "压缩上下文，释放窗口空间", localAction = "compact"))
+    add(SlashCommand("queue", "管理消息队列与后续指令", localAction = "queue"))
     if (caps.fork) add(SlashCommand("fork", "从当前上下文创建分支会话", localAction = "fork"))
-    if (engine.isCodexFamily) {
-        add(SlashCommand("queue", "管理消息队列与后续指令", localAction = "queue"))
-        add(SlashCommand("tasks", "管理后台终端进程", localAction = "tasks"))
-        add(SlashCommand("agents", "查看子代理线程", localAction = "agents"))
-        add(SlashCommand("memory", "管理长期记忆与任务目标", localAction = "memory"))
-        add(SlashCommand("fast", "切换快速推理服务档位", localAction = "fast"))
-        add(SlashCommand("goal", "管理长期目标与里程碑", localAction = "memory"))
-    }
-    if (engine.isClaudeFamily) {
-        add(SlashCommand("tasks", "管理后台任务与转入后台", localAction = "tasks"))
-        add(SlashCommand("agents", "查看子代理执行记录", localAction = "agents"))
-        add(SlashCommand("reload", "热重载插件与技能、切换输出风格", localAction = "reload"))
-        add(SlashCommand("fast", "切换快速模式", localAction = "fast"))
-        add(SlashCommand("rewind", "回退会话或恢复文件检查点", localAction = "rewind"))
-        add(SlashCommand("btw", "发起独立旁路提问，不污染主上下文"))
-        add(SlashCommand("clear", "清空并开启新对话", localAction = "clear"))
-        add(SlashCommand("cost", "查看当前会话 Token 与费用", localAction = "usage"))
-        add(SlashCommand("status", "查看会话状态与环境诊断", localAction = "doctor"))
-    }
-    if (engine.isAntigravityFamily) {
-        add(SlashCommand("tasks", "查看子代理与任务进展", localAction = "agents"))
-        add(SlashCommand("agents", "查看子代理会话与日志", localAction = "agents"))
-        add(SlashCommand("credits", "查看配额与 G1 Credits 余额", localAction = "usage"))
-        add(SlashCommand("rewind", "回退到指定用户消息之前", localAction = "rewind"))
-        add(SlashCommand("artifact", "查看当前会话产物文档", localAction = "artifact"))
-        add(SlashCommand("btw", "发起临时旁路提问"))
-        add(SlashCommand("goal", "启动持续推进直到目标完成的模式"))
-        add(SlashCommand("boost", "深度分析、多视角推演与严格验证"))
-        add(SlashCommand("teamwork", "启用多代理协同分工"))
-        add(SlashCommand("grill-me", "通过问答对齐方案与关键决策"))
-        add(SlashCommand("learn", "将本次经验持久化为规则或技能"))
-        add(SlashCommand("swarm", "启用共享看板的多代理集群"))
-    }
-    if (engine.isClaudeFamily || engine.isAntigravityFamily || engine.isCodexFamily) {
+    add(SlashCommand("rewind", "回退到指定用户消息之前", localAction = "rewind"))
+    add(SlashCommand("clear", "清空并开启新对话", localAction = "clear"))
+    add(SlashCommand("artifact", "查看当前会话产物文档", localAction = "artifact"))
+    add(SlashCommand("agents", "查看子代理与任务进展", localAction = "agents"))
+    add(SlashCommand("add-dir", "附加额外工作区目录", localAction = "add-dir"))
+    add(SlashCommand("doctor", "运行环境与协议诊断", localAction = "doctor"))
+    if (caps.modes || engine.isCodexFamily || engine.isClaudeFamily || engine.isAntigravityFamily) {
         add(SlashCommand("plan", "切换计划与协作模式", localAction = "plan"))
-        add(SlashCommand("add-dir", "附加额外工作区目录", localAction = "add-dir"))
-        add(SlashCommand("doctor", "运行环境与协议诊断", localAction = "doctor"))
+    }
+    if (engine.isCodexFamily || engine.isClaudeFamily || engine.isAntigravityFamily || engine.isPiFamily) {
         add(SlashCommand("tui", "在原生 CLI 中打开会话", localAction = "tui"))
     }
     if (caps.archive) {
@@ -1121,6 +1110,33 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     add(SlashCommand("diff", "查看本轮文件改动总览", localAction = "diff"))
     add(SlashCommand("preview", "预览本地 Web 服务", localAction = "preview"))
     add(SlashCommand("export", "复制会话 Markdown", localAction = "export"))
+
+    // 仅保留各 Agent 真正独占的原生能力
+    if (engine.isCodexFamily) {
+        add(SlashCommand("tasks", "管理后台终端进程", localAction = "tasks"))
+        add(SlashCommand("memory", "管理长期记忆与任务目标", localAction = "memory"))
+        add(SlashCommand("fast", "切换快速推理服务档位", localAction = "fast"))
+        add(SlashCommand("goal", "管理长期目标与里程碑", localAction = "memory"))
+    }
+    if (engine.isClaudeFamily) {
+        add(SlashCommand("tasks", "管理后台任务与转入后台", localAction = "tasks"))
+        add(SlashCommand("reload", "热重载插件与技能、切换输出风格", localAction = "reload"))
+        add(SlashCommand("fast", "切换快速模式", localAction = "fast"))
+        add(SlashCommand("btw", "发起独立旁路提问，不污染主上下文"))
+        add(SlashCommand("cost", "查看当前会话 Token 与费用", localAction = "usage"))
+        add(SlashCommand("status", "查看会话状态与环境诊断", localAction = "doctor"))
+    }
+    if (engine.isAntigravityFamily) {
+        add(SlashCommand("tasks", "查看子代理与任务进展", localAction = "agents"))
+        add(SlashCommand("credits", "查看配额与 G1 Credits 余额", localAction = "usage"))
+        add(SlashCommand("btw", "发起临时旁路提问"))
+        add(SlashCommand("goal", "启动持续推进直到目标完成的模式"))
+        add(SlashCommand("boost", "深度分析、多视角推演与严格验证"))
+        add(SlashCommand("teamwork", "启用多代理协同分工"))
+        add(SlashCommand("grill-me", "通过问答对齐方案与关键决策"))
+        add(SlashCommand("learn", "将本次经验持久化为规则或技能"))
+        add(SlashCommand("swarm", "启用共享看板的多代理集群"))
+    }
 }
 
 fun slashCommandIcon(cmd: SlashCommand): ImageVector = when {

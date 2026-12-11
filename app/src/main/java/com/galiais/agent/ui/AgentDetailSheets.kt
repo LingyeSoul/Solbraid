@@ -29,7 +29,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -79,6 +78,7 @@ fun UniversalAgentDetailScreen(
     snackbar: SnackbarHostState,
     onBack: () -> Unit,
     onOpenProviders: () -> Unit,
+    onOpenExtensions: () -> Unit = {},
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val settings by app.settings.state.collectAsState()
@@ -111,11 +111,13 @@ fun UniversalAgentDetailScreen(
     val accent = agentAccent(manifest.engineKind)
     val tint = agentTint(manifest.engineKind)
     val isAgy = manifest.engineKind.isAntigravityFamily
+    val isPi = manifest.engineKind.isPiFamily
     val selectedProviderId = settings.agentProviders[agentId]
     val selectedProvider = settings.provider(selectedProviderId)
     val selectedModel = settings.agentModels[agentId] ?: ""
 
     var showAcceleration by remember { mutableStateOf(false) }
+    var confirmUninstall by remember { mutableStateOf(false) }
     var providerMenu by remember { mutableStateOf(false) }
     var modelMenu by remember { mutableStateOf(false) }
     var modelDraft by remember(selectedModel) { mutableStateOf(selectedModel) }
@@ -232,6 +234,23 @@ fun UniversalAgentDetailScreen(
                             app.conversations.launchOperation("取消安装失败") { app.conversations.hub.cancelInstall(agentId) }
                         })
                     } else {
+                        if (!manifest.preinstalled && !installed) {
+                            PrimaryPillButton("安装 ${manifest.name}", enabled = runtime.ready, onClick = {
+                                app.conversations.launchOperation("安装 ${manifest.name} 失败") {
+                                    app.conversations.hub.install(manifest)
+                                    refreshTick++
+                                }
+                            })
+                        }
+                        if (!manifest.preinstalled && installed) {
+                            SecondaryPillButton("更新", enabled = runtime.ready, onClick = {
+                                app.conversations.launchOperation("更新 ${manifest.name} 失败") {
+                                    app.conversations.hub.install(manifest)
+                                    refreshTick++
+                                }
+                            })
+                            SecondaryPillButton("卸载", enabled = runtime.ready, danger = true, onClick = { confirmUninstall = true })
+                        }
                         SecondaryPillButton("下载与网络", onClick = { showAcceleration = true })
                     }
                     val downloadable = agentId in setOf("opencode2", "pi", "omp")
@@ -283,6 +302,19 @@ fun UniversalAgentDetailScreen(
 
             if (agentId in setOf("codex", "claude", "antigravity")) CrispCard { CliUpdateControls(app, agentId) }
 
+            if (isPi) {
+                CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Pi 多服务商与协议特性", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                        Text(
+                            "Pi 通过结构化 JSONL RPC 协议运行：自动复用 Solbraid 自定义服务商与本地网关，原生支持实时引导（steer）、队列续接（follow-up）、上下文压缩、多级推理强度切换及扩展目录（~/.pi/agent）。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = G.inkMuted,
+                        )
+                    }
+                }
+            }
+
             // OAuth / 交互式账号登录与 API Key 凭据
             if (!manifest.launch.authLoginCommand.isNullOrBlank()) {
                 SectionLabel("账号登录与认证")
@@ -298,6 +330,8 @@ fun UniversalAgentDetailScreen(
                                 "oauth-business", "enterprise", "business" -> "已登录 · Gemini Enterprise" + (cleanAuthEmail?.let { " · $it" } ?: "")
                                 "gemini-api-key" -> "已认证 · Gemini API Key"
                                 "agent-platform" -> "已认证 · Agent Platform"
+                                "pi-auth" -> "已认证 · Pi auth.json" + (cleanAuthEmail?.let { " · $it" } ?: "")
+                                "env" -> "已认证 · 环境变量凭据" + (cleanAuthEmail?.let { " · $it" } ?: "")
                                 null, "none" -> "已登录" + (cleanAuthEmail?.let { " · $it" } ?: "")
                                 else -> "已认证 · $cleanAuthMethod" + (cleanAuthEmail?.let { " · $it" } ?: "")
                             }
@@ -580,6 +614,23 @@ fun UniversalAgentDetailScreen(
                                 },
                             )
                             SecondaryPillButton(
+                                text = "恢复压缩备份",
+                                enabled = !dbBusy,
+                                onClick = {
+                                    dbBusy = true
+                                    scope.launch {
+                                        runCatching { app.conversations.hub.compactAgyDb(agentId = agentId, undo = true) }
+                                            .onSuccess { out ->
+                                                dbOutput = out
+                                                app.conversations.refresh()
+                                                app.conversations.notify("已尝试从压缩前备份恢复会话")
+                                            }
+                                            .onFailure { app.conversations.notify("恢复备份失败：${it.message}") }
+                                        dbBusy = false
+                                    }
+                                },
+                            )
+                            SecondaryPillButton(
                                 text = "检查旧会话",
                                 enabled = !dbBusy,
                                 onClick = {
@@ -741,6 +792,7 @@ fun UniversalAgentDetailScreen(
                                 }
                             }) else null)
                             CompactActionButton(text = "刷新", tonal = true, onClick = { refreshTick++ })
+                            CompactActionButton(text = "资源库", onClick = onOpenExtensions)
                         }
                         if (agyPlugins.isEmpty()) {
                             Text("暂无已安装插件，资源库的 MCP 与技能会自动同步。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
@@ -815,43 +867,55 @@ fun UniversalAgentDetailScreen(
                 }
             }
 
+            UniversalAgentEcosystemSection(
+                app = app,
+                agentId = agentId,
+                cwd = settings.defaultCwd,
+                accent = accent,
+                tint = tint,
+                isPi = isPi,
+                runtimeReady = runtime.ready,
+                installed = installed,
+                onOpenExtensions = onOpenExtensions,
+            )
+
             // 服务商透传与默认模型
             if (manifest.providerBridge != null) {
                 SectionLabel("服务商与默认模型")
                 CrispCard {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Column(Modifier.weight(1f)) {
-                            Text("默认服务商", style = MaterialTheme.typography.titleSmall, color = G.ink)
-                            Text(
-                                selectedProvider?.let { "${it.name}（${it.displayTypeBadge()}）" } ?: if (isAgy) "Google 官方账号 / API Key" else "使用 Agent 自带配置",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = G.inkMuted,
-                            )
-                        }
-                        Box {
+                    Box(Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text("默认服务商", style = MaterialTheme.typography.titleSmall, color = G.ink)
+                                Text(
+                                    selectedProvider?.let { "${it.name}（${it.displayTypeBadge()}）" } ?: if (isAgy) "Google 官方账号 / API Key" else "使用 Agent 自带配置",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = G.inkMuted,
+                                )
+                            }
                             SecondaryPillButton("选择", onClick = { providerMenu = true })
-                            GaliaisDropdownMenu(expanded = providerMenu, onDismissRequest = { providerMenu = false }) {
-                                Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        }
+                        GaliaisDropdownMenu(expanded = providerMenu, onDismissRequest = { providerMenu = false }, matchAnchorWidth = true) {
+                            Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                GaliaisMenuRow(
+                                    title = if (isAgy) "Google 官方账号 / API Key" else "使用 Agent 自带配置",
+                                    selected = settings.agentProviders[agentId] == null,
+                                    onClick = { app.settings.setAgentProvider(agentId, null); providerMenu = false },
+                                )
+                                settings.allSelectableProviders().forEach { p ->
                                     GaliaisMenuRow(
-                                        title = if (isAgy) "Google 官方账号 / API Key" else "使用 Agent 自带配置",
-                                        selected = settings.agentProviders[agentId] == null,
-                                        onClick = { app.settings.setAgentProvider(agentId, null); providerMenu = false },
-                                    )
-                                    settings.allSelectableProviders().forEach { p ->
-                                        GaliaisMenuRow(
-                                            title = p.name,
-                                            subtitle = p.displayTypeBadge(),
-                                            selected = settings.agentProviders[agentId] == p.id,
-                                            onClick = { app.settings.setAgentProvider(agentId, p.id); providerMenu = false },
-                                        )
-                                    }
-                                    Hairline(Modifier.padding(vertical = 2.dp))
-                                    GaliaisMenuRow(
-                                        title = "管理自定义服务商…",
-                                        tintOverride = G.accent,
-                                        onClick = { providerMenu = false; onOpenProviders() },
+                                        title = p.name,
+                                        subtitle = p.displayTypeBadge(),
+                                        selected = settings.agentProviders[agentId] == p.id,
+                                        onClick = { app.settings.setAgentProvider(agentId, p.id); providerMenu = false },
                                     )
                                 }
+                                MenuDivider()
+                                GaliaisMenuRow(
+                                    title = "管理自定义服务商…",
+                                    tintOverride = G.accent,
+                                    onClick = { providerMenu = false; onOpenProviders() },
+                                )
                             }
                         }
                     }
@@ -860,6 +924,7 @@ fun UniversalAgentDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("可用模型（${agyModels.size}）", style = MaterialTheme.typography.labelMedium, color = G.success, modifier = Modifier.weight(1f))
                             CompactActionButton(text = "刷新", tonal = true, onClick = { refreshTick++ })
+                            CompactActionButton(text = "资源库", onClick = onOpenExtensions)
                         }
                         Spacer(Modifier.height(6.dp))
                         Box {
@@ -868,8 +933,8 @@ fun UniversalAgentDetailScreen(
                                 value = agyModels.firstOrNull { it.id == modelDraft }?.label ?: modelDraft.ifBlank { "引擎默认" },
                                 onClick = { modelMenu = true },
                             )
-                            GaliaisDropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
-                                Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            GaliaisDropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }, matchAnchorWidth = true, maxHeight = 320.dp) {
+                                Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     GaliaisMenuRow(title = "引擎默认", selected = modelDraft.isBlank(), onClick = {
                                         modelDraft = ""; app.settings.setAgentModel(agentId, null); modelMenu = false
                                     })
@@ -1008,6 +1073,23 @@ fun UniversalAgentDetailScreen(
                 }
             }
         }
+    }
+    if (confirmUninstall) {
+        GaliaisConfirmDialog(
+            title = "卸载 ${manifest.name}？",
+            message = "将卸载 ${manifest.name} 的本地 CLI 程序，已保存的会话历史与配置目录不会删除。",
+            confirmText = "确认卸载",
+            danger = true,
+            onConfirm = {
+                confirmUninstall = false
+                app.conversations.launchOperation("卸载 ${manifest.name} 失败") {
+                    app.conversations.hub.uninstall(manifest)
+                    refreshTick++
+                    app.conversations.notify("已卸载 ${manifest.name}")
+                }
+            },
+            onDismiss = { confirmUninstall = false },
+        )
     }
     if (showAcceleration) {
         DownloadAccelerationSheet(app = app, onDismiss = { showAcceleration = false })

@@ -9,7 +9,6 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -44,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -94,6 +94,8 @@ fun LivePreviewSheet(
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val recovery = remember(activeLocalUrl) { PreviewRecovery() }
+    val latestRecovery by rememberUpdatedState(recovery)
     var keepTunnelForExternalBrowser by remember { mutableStateOf(false) }
 
     fun connectPort(targetPort: Int) {
@@ -138,21 +140,14 @@ fun LivePreviewSheet(
         val observer = LifecycleEventObserver { _, event ->
             val wv = webViewRef ?: return@LifecycleEventObserver
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> runCatching { wv.onPause() }
-                Lifecycle.Event.ON_RESUME -> runCatching { wv.onResume() }
+                Lifecycle.Event.ON_PAUSE -> ArtifactWebViewPool.onWebViewHidden(wv)
+                Lifecycle.Event.ON_RESUME -> ArtifactWebViewPool.onWebViewVisible(wv)
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            webViewRef?.let { wv ->
-                runCatching { wv.onPause() }
-                runCatching { wv.stopLoading() }
-                runCatching { wv.loadUrl("about:blank") }
-                runCatching { wv.destroy() }
-            }
-            webViewRef = null
             if (!keepTunnelForExternalBrowser) {
                 activeVmPort?.let { hub.portForwarder.closeTunnel(it) }
             }
@@ -316,6 +311,11 @@ fun LivePreviewSheet(
                             onAction = { scope.launch { hub.refreshListeningPorts() } },
                             modifier = Modifier.align(Alignment.Center).padding(horizontal = 16.dp),
                         )
+                    } else if (recovery.failed) {
+                        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+                            PreviewRecoveryCard(recovery)
+                            if (recovery.sourceOnly) LivePreviewSource(targetUrl)
+                        }
                     } else {
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
@@ -341,7 +341,15 @@ fun LivePreviewSheet(
                                             return true
                                         }
                                     }
-                                    webViewClient = object : WebViewClient() {
+                                    webViewClient = object : ArtifactWebViewClient({ dead ->
+                                        if (webViewRef === dead) {
+                                            webViewRef = null
+                                            loading = false
+                                            canGoBack = false
+                                            canGoForward = false
+                                            latestRecovery.crashed()
+                                        }
+                                    }) {
                                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                                             val host = request.url?.host?.lowercase()
                                             val scheme = request.url?.scheme?.lowercase()
@@ -349,25 +357,35 @@ fun LivePreviewSheet(
                                         }
 
                                         override fun onPageFinished(view: WebView?, url: String?) {
+                                            if (view == null || view !== webViewRef) return
                                             loading = false
-                                            canGoBack = view?.canGoBack() == true
-                                            canGoForward = view?.canGoForward() == true
+                                            canGoBack = view.canGoBack()
+                                            canGoForward = view.canGoForward()
                                         }
 
                                         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, err: WebResourceError?) {
-                                            if (request?.isForMainFrame == true) {
+                                            if (view === webViewRef && request?.isForMainFrame == true) {
                                                 loading = false
                                                 pageError = "页面加载失败：${err?.description ?: "无法连接本地开发服务器"}"
                                             }
                                         }
                                     }
                                     webViewRef = this
+                                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                        ArtifactWebViewPool.onWebViewVisible(this)
+                                    }
                                     tag = targetUrl
                                     pageError = null
                                     loadUrl(targetUrl)
                                 }
                             },
+                            onReset = null,
+                            onRelease = { view ->
+                                if (webViewRef === view) webViewRef = null
+                                ArtifactWebViewPool.destroy(view)
+                            },
                             update = { view ->
+                                if (webViewRef !== view) return@AndroidView
                                 view.setBackgroundColor(webBgArgb)
                                 if (view.tag != targetUrl) {
                                     view.tag = targetUrl
@@ -470,4 +488,35 @@ fun LivePreviewSheet(
             }
         }
     }
+}
+
+@Composable
+private fun LivePreviewSource(targetUrl: String) {
+    val source by rememberBackgroundValue("正在读取页面源码…", targetUrl) {
+        // Read the local tunnel directly. Rendering this text does not start Chromium.
+        val url = java.net.URL(targetUrl)
+        require(url.protocol == "http" && url.host == "127.0.0.1")
+        val connection = url.openConnection() as java.net.HttpURLConnection
+        try {
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 3000
+            connection.readTimeout = 3000
+            connection.inputStream.bufferedReader().use { reader ->
+                val preview = CharArray(16384)
+                var used = 0
+                while (used < preview.size) {
+                    val n = reader.read(preview, used, preview.size - used)
+                    if (n <= 0) break
+                    used += n
+                }
+                val snippet = String(preview, 0, used)
+                if (used == preview.size && reader.read() >= 0) "$snippet\n（仅显示前 16384 个字符）" else snippet
+            }
+        } catch (error: java.io.IOException) {
+            "无法读取 $targetUrl 的源码：${error.localizedMessage}"
+        } finally {
+            connection.disconnect()
+        }
+    }
+    Text(source, fontFamily = Mono, fontSize = 12.sp)
 }

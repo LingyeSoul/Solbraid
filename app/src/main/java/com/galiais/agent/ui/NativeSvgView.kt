@@ -2,16 +2,17 @@ package com.galiais.agent.ui
 
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.RectF
+import android.graphics.Picture
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -20,11 +21,7 @@ import androidx.compose.ui.unit.dp
 import com.caverock.androidsvg.PreserveAspectRatio
 import com.caverock.androidsvg.SVG
 
-/**
- * 原生零 WebView SVG 渲染器（基于 AndroidSVG，对标 ChatGPT 与 Claude 的双端方案）：
- * - 对静态 SVG 图形直接绘制至 Compose Canvas，耗时 <2ms，彻底告别为单张 SVG 启动 Chromium 实例的内存与掉帧开销；
- * - 若检测到 `<script>`、`<foreignObject>`、事件处理器或解析异常，自动安全回退至池化 WebView 沙箱。
- */
+/** 在后台解析静态 SVG 并录制为 Picture，缩放和平移时直接回放。 */
 internal object NativeSvgSupport {
     private val UNSAFE_OR_DYNAMIC_RE = Regex(
         """<\s*(?:script|foreignObject|animate|animateTransform|animateMotion|set)\b|\bon[a-z]{3,16}\s*=""",
@@ -40,17 +37,29 @@ internal object NativeSvgSupport {
         return SVG_TAG_RE.containsMatchIn(trimmed)
     }
 
-    /** 解析 SVG 并归一化 `documentViewBox` 与宽高，失败返回 null 以无缝降级至 WebView。 */
-    fun parseSvg(raw: String): ParsedNativeSvg? {
+    private val cache = LinkedHashMap<String, ParsedNativeSvg?>(16, 0.75f, true)
+
+    suspend fun load(raw: String): ParsedNativeSvg? = withContext(Dispatchers.Default) {
+        if (raw.length > 256_000) return@withContext null
+        synchronized(cache) {
+            if (cache.containsKey(raw)) return@synchronized cache[raw]
+            parseSvg(raw).also {
+                cache[raw] = it
+                if (cache.size > 16) cache.remove(cache.keys.first())
+            }
+        }
+    }
+
+    private fun parseSvg(raw: String): ParsedNativeSvg? {
         if (!canRenderNatively(raw)) return null
         val snippet = SVG_TAG_RE.find(raw)?.value ?: return null
         return runCatching {
             val svg = SVG.getFromString(snippet)
             val vb = svg.documentViewBox
-            var w = vb?.width()?.takeIf { it.isFinite() && it > 1f }
+            val w = vb?.width()?.takeIf { it.isFinite() && it > 1f }
                 ?: svg.documentWidth.takeIf { it.isFinite() && it > 1f }
                 ?: 320f
-            var h = vb?.height()?.takeIf { it.isFinite() && it > 1f }
+            val h = vb?.height()?.takeIf { it.isFinite() && it > 1f }
                 ?: svg.documentHeight.takeIf { it.isFinite() && it > 1f }
                 ?: 180f
             if (vb == null) {
@@ -61,14 +70,15 @@ internal object NativeSvgSupport {
             svg.documentPreserveAspectRatio = PreserveAspectRatio.LETTERBOX
             val aspect = (w / h).coerceIn(0.45f, 3.6f)
             val suggestedHeightDp = (320f / aspect).toInt().coerceIn(120, 300)
-            ParsedNativeSvg(svg = svg, aspectRatio = aspect, suggestedHeightDp = suggestedHeightDp)
+            val scale = 1024.0 / maxOf(w, h)
+            val picture = svg.renderToPicture((w * scale).roundToInt().coerceAtLeast(1), (h * scale).roundToInt().coerceAtLeast(1))
+            ParsedNativeSvg(picture, suggestedHeightDp)
         }.getOrNull()
     }
 }
 
 internal data class ParsedNativeSvg(
-    val svg: SVG,
-    val aspectRatio: Float,
+    val picture: Picture,
     val suggestedHeightDp: Int,
 )
 
@@ -91,7 +101,11 @@ internal fun NativeSvgCanvasCard(
                 native.save()
                 try {
                     native.clipRect(0f, 0f, size.width, size.height)
-                    parsed.svg.renderToCanvas(native, RectF(0f, 0f, size.width, size.height))
+                    val picture = parsed.picture
+                    val scale = minOf(size.width / picture.width, size.height / picture.height)
+                    val left = (size.width - picture.width * scale) / 2f
+                    val top = (size.height - picture.height * scale) / 2f
+                    native.drawPicture(picture, RectF(left, top, size.width - left, size.height - top))
                 } finally {
                     native.restore()
                 }

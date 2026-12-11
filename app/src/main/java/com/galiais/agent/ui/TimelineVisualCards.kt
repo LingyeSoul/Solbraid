@@ -447,7 +447,7 @@ internal fun InlineJsonTreeCard(
                     } else {
                         Spacer(Modifier.width(12.dp))
                     }
-                    Text(row.keyLabel, fontFamily = Mono, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = G.accent)
+                    Text(row.keyLabel, fontFamily = Mono, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = G.codeAccent)
                     Text(":", fontFamily = Mono, fontSize = 11.sp, color = G.codeMuted)
                     Text(row.valuePreview, fontFamily = Mono, fontSize = 11.sp, color = G.codeInk, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 }

@@ -2,7 +2,6 @@ package com.galiais.agent.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -24,11 +23,14 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
@@ -45,9 +47,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -57,32 +56,19 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.BottomSheetDefaults
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -93,6 +79,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -106,19 +93,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.VisualTransformation
@@ -129,6 +118,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -156,9 +146,25 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import kotlin.math.roundToInt
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.ui.ds.SolAnimatedSingleLineText
+import com.galiais.agent.ui.ds.SolCheckboxVisual
+import com.galiais.agent.ui.ds.SolControlSpec
+import com.galiais.agent.ui.ds.SolLinearProgress
+import com.galiais.agent.ui.ds.SolRadioVisual
+import com.galiais.agent.ui.ds.SolSlider
+import com.galiais.agent.ui.ds.SolSwitchVisual
+import com.galiais.agent.ui.ds.computeSlidingIndicatorBoundsPx
+import com.galiais.agent.ui.ds.computeVariableSlidingIndicatorBoundsPx
+import com.galiais.agent.ui.ds.resolveSolPopoverSurfaceTokens
+import com.galiais.agent.ui.ds.resolveSolSegmentedTokens
+import com.galiais.agent.ui.ds.solAnimatedSurface
+import com.galiais.agent.ui.ds.SolMotionTokens
+import com.galiais.agent.ui.ds.solPressScale
+import com.galiais.agent.ui.ds.solVerticalScrollFade
 
 /** 标记当前处于浮层容器（底部抽屉、对话框、悬浮气泡或父卡片内部），子卡片自动降级为轻填充细框以保持清晰扁平层级。 */
 val LocalFlatCardContext = compositionLocalOf { false }
@@ -441,28 +447,47 @@ fun PulsingDot(color: Color, size: Dp = 7.dp) {
     )
 }
 
-@Composable
-fun agentAccent(engine: EngineKind): Color = when (engine.id) {
-    "codex" -> G.codex
-    "claude" -> G.claude
-    else -> AgentCatalog.find(engine.id)?.let { readableBrandAccent(it.accentHex, G.dark, G.surface) } ?: G.accent
+/**
+ * 解析引擎语义强调色与不透明柔底色（`alpha == 1f`）：
+ * 保证 Codex / Claude / Antigravity / Pi 及任意自定义插件引擎在全部浅/深色主题下
+ * 文字与柔底色均满足 WCAG AA（≥4.5:1）对比度，且二次 `.copy(alpha=...)` 不会反相爆蓝/泛灰。
+ */
+internal fun resolveAgentAccentAndTint(
+    engineId: String,
+    rawAccentHex: Long?,
+    colors: GaliaisColors,
+): Pair<Color, Color> = when (engineId) {
+    "codex" -> colors.codex to colors.codexTint
+    "claude" -> colors.claude to colors.claudeTint
+    else -> {
+        val seed = rawAccentHex?.let { Color(it.toInt()) } ?: colors.accent
+        val lch = ColorEngine.toOklch(seed.toArgb().toLong())
+        val baseAccent = if (colors.dark) {
+            if (ColorEngine.relativeLuminance(seed) >= 0.20) seed
+            else ColorEngine.tone(lch.h, lch.c.coerceAtMost(0.20), 72.0)
+        } else {
+            if (ColorEngine.relativeLuminance(seed) <= 0.24) seed
+            else ColorEngine.tone(lch.h, lch.c, 45.0)
+        }
+        val tint = lerp(colors.surface, baseAccent, if (colors.dark) 0.18f else 0.11f).copy(alpha = 1f)
+        val onSurface = ColorEngine.ensureTextContrast(baseAccent, colors.surface, minRatio = 4.5, preferDarker = !colors.dark)
+        val accent = ColorEngine.ensureTextContrast(onSurface, tint, minRatio = 4.5, preferDarker = !colors.dark)
+        accent to tint
+    }
 }
 
-// Near-black brand colors (OpenCode) disappear on dark surfaces; lift the tone
-// while keeping the brand hue, and calibrate against the tinted label background.
-internal fun readableBrandAccent(accentHex: Long, dark: Boolean, surface: Color): Color {
-    val raw = Color(accentHex)
-    if (!dark || ColorEngine.relativeLuminance(raw) >= 0.16) return raw
-    var fg = ColorEngine.ensureTextContrast(raw, surface, minRatio = 4.6, preferDarker = false)
-    repeat(2) { fg = ColorEngine.ensureTextContrast(fg, lerp(surface, fg, 0.22f), minRatio = 4.6, preferDarker = false) }
-    return fg
+@Composable
+fun agentAccent(engine: EngineKind): Color {
+    val colors = G
+    val hex = remember(engine.id) { AgentCatalog.find(engine.id)?.accentHex }
+    return remember(engine.id, hex, colors) { resolveAgentAccentAndTint(engine.id, hex, colors).first }
 }
 
 @Composable
-fun agentTint(engine: EngineKind): Color = when (engine.id) {
-    "codex" -> G.codexTint
-    "claude" -> G.claudeTint
-    else -> agentAccent(engine).copy(alpha = if (G.dark) 0.22f else 0.12f)
+fun agentTint(engine: EngineKind): Color {
+    val colors = G
+    val hex = remember(engine.id) { AgentCatalog.find(engine.id)?.accentHex }
+    return remember(engine.id, hex, colors) { resolveAgentAccentAndTint(engine.id, hex, colors).second }
 }
 
 @Composable
@@ -470,9 +495,9 @@ fun EngineLabel(engine: EngineKind, modifier: Modifier = Modifier) {
     val fg = agentAccent(engine)
     val bg = agentTint(engine)
     Row(
-        modifier = modifier.clip(D.shape(7.dp)).background(bg).padding(start = 4.dp, end = 7.5.dp, top = 2.5.dp, bottom = 2.5.dp),
+        modifier = modifier.clip(D.microShape).background(bg).padding(start = 4.dp, end = 7.dp, top = 2.5.dp, bottom = 2.5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.5.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         AgentAppIcon(engine = engine, size = 15.dp)
         Text(
@@ -497,43 +522,69 @@ fun TagPill(
     onClick: (() -> Unit)? = null,
 ) {
     val g = G
-    val shape = D.chipShape
-    val material = D.material
-    val interactive = onClick != null
+    val d = D
+    if (onClick == null) {
+        // 静态元数据徽标零协程快路径：0 InteractionSource、0 动画器、0 LaunchedEffect，大幅降低 LazyColumn 滚动分配
+        val shape = d.microShape
+        val staticBorder = border ?: when {
+            bg == g.surface -> g.border.copy(alpha = 0.78f)
+            else -> Color.Transparent
+        }
+        Box(
+            modifier = modifier
+                .clip(shape)
+                .background(bg)
+                .let { if (staticBorder.alpha > 0f) it.border(d.hairline, staticBorder, shape) else it }
+                .padding(horizontal = 7.dp, vertical = 2.5.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Medium,
+                color = fg,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        return
+    }
+    // 可点击交互微钮：R1 controlShape + 按压缩放 + 触觉反馈
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberSolbraidHaptics()
+    val shape = d.controlShape
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (interactive && pressed) 0.94f else 1f,
-        animationSpec = GaliaisMotion.BouncyPressSpring,
-        label = "tagScale",
-    )
-    val resolvedBg by animateColorAsState(
-        targetValue = if (interactive && pressed) lerp(bg, if (g.dark) Color.White else g.ink, 0.08f) else bg,
-        animationSpec = tween(100),
+    val dur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
+    val resolvedBgState = animateColorAsState(
+        targetValue = if (pressed) lerp(bg, if (g.dark) Color.White else g.ink, 0.08f) else bg,
+        animationSpec = tween(dur),
         label = "tagBg",
     )
-    val resolvedBorder = border ?: when {
-        !interactive && bg != g.surface -> null
-        bg == g.accent -> null
-        bg == g.surfaceSubtle -> g.border.copy(alpha = if (interactive) 0.72f else 0.45f)
+    val targetBorder = border ?: when {
+        bg == g.accent -> g.border.copy(alpha = 0f)
+        bg == g.surfaceSubtle -> g.border.copy(alpha = 0.72f)
         bg == g.surface -> g.border.copy(alpha = 0.78f)
-        else -> null
+        else -> g.border.copy(alpha = 0f)
     }
-    val base = modifier
-        .let { if (interactive) it.graphicsLayer { scaleX = scale; scaleY = scale }.defaultMinSize(minHeight = 34.dp) else it }
-        .clip(shape)
-        .background(resolvedBg)
-        .let { if (resolvedBorder != null) it.border(D.hairline, resolvedBorder, shape) else it }
-        .let { if (onClick != null) it.clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick) else it }
-        .padding(
-            horizontal = if (interactive) (if (material) 11.dp else 10.dp) else 8.dp,
-            vertical = if (interactive) 6.dp else 3.dp,
-        )
-    Box(base, contentAlignment = Alignment.Center) {
+    val resolvedBorderState = animateColorAsState(targetBorder, tween(dur), label = "tagBorder")
+    Box(
+        modifier = modifier
+            .solPressScale(interaction, enabled = true, pressedScale = 0.96f)
+            .defaultMinSize(minHeight = 30.dp)
+            .solAnimatedSurface(shape = shape, backgroundColor = resolvedBgState, borderColor = resolvedBorderState, borderWidth = d.hairline)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
+                haptics.clockTick()
+                onClick()
+            }
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
         Text(
             text,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = if (interactive) FontWeight.SemiBold else FontWeight.Medium,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.SemiBold,
             color = fg,
             maxLines = 1,
             softWrap = false,
@@ -566,58 +617,56 @@ fun SelectableChip(
         (d.material || tonal) && selected -> g.accentContainer
         selected -> g.accent
         warningAccent -> g.warningTint
-        d.material -> Color.Transparent
+        d.material -> g.accentContainer.copy(alpha = 0f)
         else -> lerp(g.surface, g.surfaceSubtle, if (g.dark) 0.55f else 0.50f)
     }
     val targetBorder = when {
         warningAccent && !selected -> g.warning.copy(alpha = 0.50f)
         selected && (d.material || tonal) -> g.accent.copy(alpha = if (g.dark) 0.36f else 0.24f)
-        selected -> Color.Transparent
+        selected -> g.border.copy(alpha = 0f)
         else -> g.border.copy(alpha = if (g.dark) 0.78f else 0.86f)
     }
-    val fg by animateColorAsState(targetFg, tween(150), label = "chipFg")
-    val bg by animateColorAsState(targetBg, tween(150), label = "chipBg")
-    val borderColor by animateColorAsState(targetBorder, tween(150), label = "chipBorder")
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberSolbraidHaptics()
+    val dur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
+    val fgState = animateColorAsState(targetFg, tween(dur), label = "chipFg")
+    val bgState = animateColorAsState(targetBg, tween(dur), label = "chipBg")
+    val borderState = animateColorAsState(targetBorder, tween(dur), label = "chipBorder")
     val shape = d.chipShape
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (enabled && pressed) 0.965f else 1f,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 900f),
-        label = "chipScale",
-    )
+    val onChipActivate = {
+        haptics.segmentTick()
+        onClick()
+    }
     val selectionMod = if (role == Role.Checkbox || role == Role.Switch) {
         Modifier
             .semantics { if (!enabled) disabled() }
-            .toggleable(value = selected, enabled = enabled, interactionSource = interaction, indication = null, role = role, onValueChange = { onClick() })
+            .toggleable(value = selected, enabled = enabled, interactionSource = interaction, indication = null, role = role, onValueChange = { onChipActivate() })
     } else {
         Modifier
             .semantics {
                 this.selected = selected
                 if (!enabled) disabled()
             }
-            .selectable(selected = selected, enabled = enabled, interactionSource = interaction, indication = null, role = role, onClick = onClick)
+            .selectable(selected = selected, enabled = enabled, interactionSource = interaction, indication = null, role = role, onClick = onChipActivate)
     }
     Box(
         modifier = modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .defaultMinSize(minWidth = 44.dp, minHeight = 31.dp)
+            .solPressScale(interaction, enabled = enabled, pressedScale = 0.965f)
+            .defaultMinSize(minWidth = 44.dp, minHeight = 32.dp)
             .alpha(if (enabled) 1f else 0.52f)
-            .clip(shape)
-            .background(bg)
-            .let { if (borderColor != Color.Transparent) it.border(0.75.dp, borderColor, shape) else it }
+            .solAnimatedSurface(shape = shape, backgroundColor = bgState, borderColor = borderState, borderWidth = 0.75.dp)
             .then(selectionMod)
             .padding(horizontal = 11.5.dp, vertical = 5.5.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
+        // 保持固定字重（FontWeight.Medium）、等宽数字（tnum）与 Draw 期动态着色（0 重组）
+        SolAnimatedSingleLineText(
             text = text,
+            colorState = fgState,
             style = if (d.material) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelSmall,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = fg,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
+            fontWeight = FontWeight.Medium,
+            tabularNumbers = true,
         )
     }
 }
@@ -638,48 +687,47 @@ private fun GaliaisButtonSurface(
     content: @Composable RowScope.() -> Unit,
 ) {
     val g = G
+    val reducedMotion = LocalReducedMotion.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (enabled && pressed) 0.98f else 1f,
-        animationSpec = spring(dampingRatio = 0.88f, stiffness = 980f),
-        label = "btnScale",
-    )
-    val bg by animateColorAsState(
+    val dur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
+    val bgState = animateColorAsState(
         targetValue = when {
             !enabled -> g.surfaceSubtle.copy(alpha = if (g.dark) 0.45f else 0.62f)
             pressed -> lerp(containerColor, if (g.dark) Color.White else g.ink, 0.08f)
             else -> containerColor
         },
-        animationSpec = tween(100),
+        animationSpec = tween(dur),
         label = "btnBg",
     )
     val fg by animateColorAsState(
         targetValue = if (enabled) contentColor else g.inkSubtle,
-        animationSpec = tween(100),
+        animationSpec = tween(dur),
         label = "btnFg",
     )
-    val resolvedBorder = when {
-        !enabled -> g.border.copy(alpha = 0.42f)
-        else -> borderColor
-    }
+    val borderState = animateColorAsState(
+        targetValue = when {
+            !enabled -> g.border.copy(alpha = 0.42f)
+            else -> borderColor ?: g.border.copy(alpha = 0f)
+        },
+        animationSpec = tween(dur),
+        label = "btnBorder",
+    )
 
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .heightIn(min = minHeight),
-        shape = shape,
-        color = bg,
-        contentColor = fg,
-        border = resolvedBorder?.let { BorderStroke(borderWidth, it) },
-        shadowElevation = 0.dp,
-        tonalElevation = 0.dp,
-        interactionSource = interaction,
-    ) {
+    CompositionLocalProvider(LocalContentColor provides fg) {
         Row(
-            modifier = Modifier.padding(contentPadding),
+            modifier = modifier
+                .solPressScale(interaction, enabled = enabled, pressedScale = 0.975f)
+                .heightIn(min = minHeight)
+                .solAnimatedSurface(shape = shape, backgroundColor = bgState, borderColor = borderState, borderWidth = borderWidth)
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = interaction,
+                    indication = null,
+                    role = Role.Button,
+                    onClick = onClick,
+                )
+                .padding(contentPadding),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
             content = content,
@@ -715,8 +763,8 @@ fun PrimaryPillButton(
         contentColor = content,
         borderColor = border,
         borderWidth = if (tactile) 1.dp else 0.75.dp,
-        minHeight = d.space(42.dp).coerceIn(38.dp, 44.dp),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
+        minHeight = d.space(40.dp).coerceIn(38.dp, 42.dp),
+        contentPadding = PaddingValues(horizontal = 15.dp, vertical = 8.dp),
     ) {
         if (icon != null) {
             Icon(icon, contentDescription = null, modifier = Modifier.size(15.5.dp))
@@ -769,8 +817,8 @@ fun SecondaryPillButton(
         contentColor = content,
         borderColor = border,
         borderWidth = if (tactile) 1.dp else 0.65.dp,
-        minHeight = d.space(42.dp).coerceIn(38.dp, 44.dp),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
+        minHeight = d.space(40.dp).coerceIn(38.dp, 42.dp),
+        contentPadding = PaddingValues(horizontal = 15.dp, vertical = 8.dp),
     ) {
         if (icon != null) {
             Icon(icon, contentDescription = null, modifier = Modifier.size(15.5.dp))
@@ -888,8 +936,10 @@ fun GaliaisTextField(
 }
 
 /**
- * 统一分段标签栏：采用单一滑动高亮滑块（fillWidth=true）+ 无涟漪误闪，彻底消除切换时新旧两项同时闪烁/动画的残影，
- * 同时兼容 Material 3 色彩系统与编辑风视觉，并支持 compact / wrap-content 模式嵌入顶栏。
+ * 统一分段标签栏：
+ * - `fillWidth = true`：零 `BoxWithConstraints` 子组合，采用归一化浮点索引 + GPU `drawBehind` 滑动指示器 + 文本色彩同步过渡，
+ *   宽度变化不触发指示器飞入、不抖动、无双项闪烁；
+ * - `fillWidth = false`：采用零重组绘制层 `solAnimatedSurface` 平滑渐变，固定字重避免相邻项横移。
  */
 @Composable
 fun <T> SegmentedPillBar(
@@ -903,15 +953,19 @@ fun <T> SegmentedPillBar(
 ) {
     if (options.isEmpty()) return
     val material = D.material
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberSolbraidHaptics()
     val outer = D.segmentedShape
     val inner = D.segmentedInnerShape
-    val trackBg = if (material) G.surfaceFilled else G.surfaceSubtle
-    val trackBorder = if (material) G.border.copy(alpha = 0.55f) else G.border.copy(alpha = 0.62f)
-    val activeBg = if (material) G.accentContainer else if (G.dark) G.surfaceElevated else G.surface
-    val activeFg = if (material) G.onAccentContainer else G.ink
-    val activeBorder = if (material) Color.Transparent else G.borderStrong.copy(alpha = if (G.dark) 0.52f else 0.36f)
-    val itemHeight = if (compact) 30.dp else 35.dp
-    val gap = 3.dp
+    val innerRadius = D.segmentedInnerRadius
+    val segTokens = resolveSolSegmentedTokens(G, D)
+    val trackBg = segTokens.trackBg
+    val trackBorder = segTokens.trackBorder
+    val activeBg = segTokens.activeBg
+    val activeFg = segTokens.activeFg
+    val activeBorder = segTokens.activeBorder
+    val itemHeight = if (compact) SolControlSpec.SegmentedCompactHeight else SolControlSpec.SegmentedItemHeight
+    val gap = SolControlSpec.SegmentedItemGap
     val hasLongFourTabLabel = fillWidth && options.size >= 4 && options.any { it.second.length >= 7 }
     val hPad = when {
         !fillWidth -> if (compact) 11.dp else 14.dp
@@ -926,112 +980,206 @@ fun <T> SegmentedPillBar(
         else -> 12.5.sp
     }
     val labelFontFamily = MaterialTheme.typography.labelMedium.fontFamily
+    val colorDur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
 
     if (fillWidth) {
         val selectedIndex = options.indexOfFirst { it.first == selected }
-        BoxWithConstraints(
+        val animatedIndexState = animateFloatAsState(
+            targetValue = selectedIndex.coerceAtLeast(0).toFloat(),
+            animationSpec = if (reducedMotion) tween(0) else spring(dampingRatio = 0.92f, stiffness = 780f),
+            label = "segSliderIdx",
+        )
+        val count = options.size
+        Row(
             modifier = modifier
                 .fillMaxWidth()
                 .alpha(if (enabled) 1f else 0.5f)
                 .clip(outer)
                 .background(trackBg)
                 .border(if (material) 0.85.dp else 0.75.dp, trackBorder, outer)
-                .padding(3.dp),
+                .padding(3.dp)
+                .drawBehind {
+                    if (selectedIndex >= 0 && size.width > 0f && size.height > 0f) {
+                        val (leftPx, slotW) = computeSlidingIndicatorBoundsPx(
+                            containerWidthPx = size.width,
+                            slotCount = count,
+                            gapPx = gap.toPx(),
+                            animatedIndex = animatedIndexState.value,
+                        )
+                        if (slotW > 0f) {
+                            val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
+                            val cr = CornerRadius(rPx, rPx)
+                            val tl = Offset(leftPx, 0f)
+                            val sz = androidx.compose.ui.geometry.Size(slotW, size.height)
+                            drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
+                            if (activeBorder.alpha > 0f) {
+                                drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
+                            }
+                        }
+                    }
+                },
+            horizontalArrangement = Arrangement.spacedBy(gap),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            val count = options.size
-            val slotWidth = ((maxWidth - gap * (count - 1)) / count).coerceAtLeast(0.dp)
-            if (selectedIndex >= 0) {
-                val indicatorOffsetState = animateDpAsState(
-                    targetValue = (slotWidth + gap) * selectedIndex,
-                    animationSpec = spring(dampingRatio = 0.9f, stiffness = 700f),
-                    label = "segSlider",
+            val itemTextStyle = remember(labelFontFamily, textSize) {
+                TextStyle(
+                    fontFamily = labelFontFamily,
+                    fontSize = textSize,
+                    lineHeight = (textSize.value + 3f).sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            options.forEach { (value, label) ->
+                val active = value == selected
+                val interaction = remember { MutableInteractionSource() }
+                val fgState = animateColorAsState(
+                    targetValue = if (active) activeFg else G.inkMuted,
+                    animationSpec = tween(colorDur),
+                    label = "segFg",
                 )
                 Box(
                     modifier = Modifier
-                        .graphicsLayer { translationX = indicatorOffsetState.value.toPx() }
-                        .width(slotWidth)
-                        .height(itemHeight)
+                        .weight(1f)
+                        .defaultMinSize(minHeight = itemHeight)
                         .clip(inner)
-                        .background(activeBg)
-                        .let { if (activeBorder != Color.Transparent) it.border(0.75.dp, activeBorder, inner) else it },
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(gap),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                options.forEach { (value, label) ->
-                    val active = value == selected
-                    val interaction = remember { MutableInteractionSource() }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(itemHeight)
-                            .clip(inner)
-                            .selectable(selected = active, enabled = enabled, interactionSource = interaction, indication = null, role = Role.Tab) { onSelect(value) }
-                            .padding(horizontal = hPad),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            fontFamily = labelFontFamily,
-                            fontSize = textSize,
-                            lineHeight = (textSize.value + 3f).sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (active) activeFg else G.inkMuted,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
+                        .selectable(
+                            selected = active,
+                            enabled = enabled,
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Tab,
+                        ) {
+                            if (!active) {
+                                haptics.segmentTick()
+                                onSelect(value)
+                            }
+                        }
+                        .padding(horizontal = hPad, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SolAnimatedSingleLineText(
+                        text = label,
+                        colorState = fgState,
+                        style = itemTextStyle,
+                    )
                 }
             }
         }
         return
     }
 
-    Row(
+    val wrapSelectedIndex = options.indexOfFirst { it.first == selected }
+    val wrapAnimatedIndex = animateFloatAsState(
+        targetValue = wrapSelectedIndex.coerceAtLeast(0).toFloat(),
+        animationSpec = if (reducedMotion) tween(0) else spring(dampingRatio = 0.92f, stiffness = 780f),
+        label = "segWrapSliderIdx",
+    )
+    val wrapLefts = remember { VariableTabGeometry() }
+
+    Layout(
         modifier = modifier
             .alpha(if (enabled) 1f else 0.5f)
             .clip(outer)
             .background(trackBg)
             .border(if (material) 0.85.dp else 0.75.dp, trackBorder, outer)
-            .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(gap),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        options.forEach { (value, label) ->
-            val active = value == selected
-            val interaction = remember { MutableInteractionSource() }
-            Box(
-                modifier = Modifier
-                    .height(itemHeight)
-                    .clip(inner)
-                    .background(if (active) activeBg else Color.Transparent)
-                    .border(0.75.dp, if (active) activeBorder else Color.Transparent, inner)
-                    .selectable(selected = active, enabled = enabled, interactionSource = interaction, indication = null, role = Role.Tab) { onSelect(value) }
-                    .padding(horizontal = hPad),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = label,
+            .padding(3.dp)
+            .drawBehind {
+                if (wrapSelectedIndex >= 0 && size.width > 0f && size.height > 0f) {
+                    val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
+                        itemLeftsPx = wrapLefts.lefts,
+                        itemWidthsPx = wrapLefts.widths,
+                        animatedIndex = wrapAnimatedIndex.value,
+                    )
+                    if (slotW > 0f) {
+                        val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
+                        val cr = CornerRadius(rPx, rPx)
+                        val tl = Offset(leftPx, 0f)
+                        val sz = androidx.compose.ui.geometry.Size(slotW, size.height)
+                        drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
+                        if (activeBorder.alpha > 0f) {
+                            drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
+                        }
+                    }
+                }
+            },
+        content = {
+            val wrapTextStyle = remember(labelFontFamily, textSize) {
+                TextStyle(
+                    fontFamily = labelFontFamily,
                     fontSize = textSize,
                     lineHeight = (textSize.value + 3f).sp,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (active) activeFg else G.inkMuted,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
+                    fontWeight = FontWeight.Medium,
                     textAlign = TextAlign.Center,
                 )
+            }
+            options.forEach { (value, label) ->
+                val active = value == selected
+                val interaction = remember { MutableInteractionSource() }
+                val fgState = animateColorAsState(if (active) activeFg else G.inkMuted, tween(colorDur), label = "segWrapFg")
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = itemHeight)
+                        .clip(inner)
+                        .selectable(
+                            selected = active,
+                            enabled = enabled,
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Tab,
+                        ) {
+                            if (!active) {
+                                haptics.segmentTick()
+                                onSelect(value)
+                            }
+                        }
+                        .padding(horizontal = hPad, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SolAnimatedSingleLineText(
+                        text = label,
+                        colorState = fgState,
+                        style = wrapTextStyle,
+                    )
+                }
+            }
+        },
+    ) { measurables, constraints ->
+        val gapPx = gap.roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val placeables = measurables.map { it.measure(loose) }
+        val count = placeables.size
+        val rowH = placeables.maxOfOrNull { it.height } ?: 0
+        val lefts = if (wrapLefts.lefts.size == count) wrapLefts.lefts else FloatArray(count).also { wrapLefts.lefts = it }
+        val widths = if (wrapLefts.widths.size == count) wrapLefts.widths else FloatArray(count).also { wrapLefts.widths = it }
+        var x = 0
+        for (i in 0 until count) {
+            lefts[i] = x.toFloat()
+            widths[i] = placeables[i].width.toFloat()
+            x += placeables[i].width
+            if (i < count - 1) x += gapPx
+        }
+        val totalW = x.coerceIn(constraints.minWidth, constraints.maxWidth)
+        layout(totalW, rowH) {
+            for (i in 0 until count) {
+                val p = placeables[i]
+                p.placeRelative(lefts[i].roundToInt(), (rowH - p.height) / 2)
             }
         }
     }
 }
 
-/** 统一横向可滚动标签栏：适用于 5 个及以上分类/子页（如资源库、主题分类、多产物切换），自动滚动居中选中项，切换干脆无双项闪烁。 */
+private class VariableTabGeometry {
+    var lefts = FloatArray(0)
+    var widths = FloatArray(0)
+}
+
+/**
+ * 统一横向可滚动分段标签栏（适用于 5 个及以上分类/子页，如资源库、主题分类、多产物切换）：
+ * - 与 [SegmentedPillBar] 完全同源的视觉令牌与单一弹簧滑动指示器（`computeVariableSlidingIndicatorBoundsPx` + GPU `drawBehind`），
+ *   彻底杜绝旧版 `LazyRow` + 独立渐隐导致的双胶囊/灰底残影；
+ * - 宽屏下自动均分填满轨道无右侧留白，窄屏溢出时平滑居中滚动并在可滚侧叠加柔和边缘溶出。
+ */
 @Composable
 fun <T> GaliaisScrollableTabBar(
     options: List<Pair<T, String>>,
@@ -1041,207 +1189,419 @@ fun <T> GaliaisScrollableTabBar(
     enabled: Boolean = true,
 ) {
     if (options.isEmpty()) return
-    val listState = rememberLazyListState()
+    val scrollState = rememberScrollState()
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberSolbraidHaptics()
     val selectedIndex = remember(options, selected) { options.indexOfFirst { it.first == selected } }
-    LaunchedEffect(selectedIndex) {
-        if (selectedIndex >= 0) {
-            listState.animateScrollToItem((selectedIndex - 1).coerceAtLeast(0))
+    val animatedIndexState = animateFloatAsState(
+        targetValue = selectedIndex.coerceAtLeast(0).toFloat(),
+        animationSpec = if (reducedMotion) tween(0) else spring(dampingRatio = 0.92f, stiffness = 780f),
+        label = "scrTabSliderIdx",
+    )
+    val geometry = remember { VariableTabGeometry() }
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(selectedIndex, options.size, viewportWidthPx, scrollState.maxValue) {
+        if (selectedIndex in geometry.lefts.indices && selectedIndex in geometry.widths.indices && viewportWidthPx > 0 && scrollState.maxValue > 0 && scrollState.maxValue < Int.MAX_VALUE) {
+            val center = geometry.lefts[selectedIndex] + geometry.widths[selectedIndex] / 2f
+            val target = (center - viewportWidthPx / 2f).roundToInt().coerceIn(0, scrollState.maxValue)
+            if (kotlin.math.abs(scrollState.value - target) > 2) {
+                if (reducedMotion) scrollState.scrollTo(target) else scrollState.animateScrollTo(target)
+            }
         }
     }
+
     val material = D.material
     val outer = D.segmentedShape
     val inner = D.segmentedInnerShape
-    val trackBg = if (material) G.surfaceFilled else lerp(G.canvas, G.surfaceSubtle, if (G.dark) 0.72f else 0.76f)
-    val trackBorder = if (material) G.borderStrong.copy(alpha = 0.55f) else G.border.copy(alpha = 0.82f)
-    val activeBg = if (material) G.accentContainer else G.surfaceElevated
-    val activeFg = if (material) G.onAccentContainer else G.ink
-    val activeBorder = if (material) G.accent.copy(alpha = 0.30f) else G.border.copy(alpha = if (G.dark) 0.85f else 0.90f)
+    val innerRadius = D.segmentedInnerRadius
+    val segTokens = resolveSolSegmentedTokens(G, D)
+    val trackBg = segTokens.trackBg
+    val trackBorder = segTokens.trackBorder
+    val activeBg = segTokens.activeBg
+    val activeFg = segTokens.activeFg
+    val activeBorder = segTokens.activeBorder
+    val gap = SolControlSpec.SegmentedItemGap
+    val labelFontFamily = MaterialTheme.typography.labelMedium.fontFamily
+    val colorDur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
+    val tabTextStyle = remember(labelFontFamily) {
+        TextStyle(
+            fontFamily = labelFontFamily,
+            fontSize = 12.sp,
+            lineHeight = 15.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+        )
+    }
 
-    LazyRow(
-        state = listState,
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.5f)
             .clip(outer)
             .background(trackBg)
-            .border(0.75.dp, trackBorder, outer)
-            .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .border(if (material) 0.85.dp else 0.75.dp, trackBorder, outer)
+            .padding(3.dp)
+            .onSizeChanged { viewportWidthPx = it.width }
+            .drawWithCache {
+                // 不透明轨道底色直接用缓存渐变覆盖替代 CompositingStrategy.Offscreen，免去离屏 GPU FBO 分配
+                val fadePx = 14.dp.toPx().coerceAtMost(size.width * 0.16f)
+                val transparentTrack = trackBg.copy(alpha = 0f)
+                val startBrush = if (fadePx > 1f) {
+                    Brush.horizontalGradient(
+                        0f to trackBg,
+                        1f to transparentTrack,
+                        startX = 0f,
+                        endX = fadePx,
+                    )
+                } else null
+                val endStartX = (size.width - fadePx).coerceAtLeast(0f)
+                val endBrush = if (fadePx > 1f) {
+                    Brush.horizontalGradient(
+                        0f to transparentTrack,
+                        1f to trackBg,
+                        startX = endStartX,
+                        endX = size.width,
+                    )
+                } else null
+                onDrawWithContent {
+                    drawContent()
+                    val maxV = scrollState.maxValue
+                    if (maxV > 0 && maxV < Int.MAX_VALUE && fadePx > 1f) {
+                        if (scrollState.value > 0 && startBrush != null) {
+                            val s = (scrollState.value.toFloat() / fadePx).coerceIn(0f, 1f)
+                            drawRect(
+                                brush = startBrush,
+                                topLeft = Offset.Zero,
+                                size = androidx.compose.ui.geometry.Size(fadePx, size.height),
+                                alpha = 0.88f * s,
+                            )
+                        }
+                        val remaining = maxV - scrollState.value
+                        if (remaining > 0 && endBrush != null) {
+                            val s = (remaining.toFloat() / fadePx).coerceIn(0f, 1f)
+                            drawRect(
+                                brush = endBrush,
+                                topLeft = Offset(endStartX, 0f),
+                                size = androidx.compose.ui.geometry.Size(fadePx, size.height),
+                                alpha = 0.88f * s,
+                            )
+                        }
+                    }
+                }
+            },
     ) {
-        itemsIndexed(options, key = { idx, item -> "${item.first}-$idx" }, contentType = { _, _ -> "tab" }) { _, (value, label) ->
-            val active = value == selected
-            val interaction = remember { MutableInteractionSource() }
-            Box(
-                modifier = Modifier
-                    .height(32.dp)
-                    .clip(inner)
-                    .background(if (active) activeBg else Color.Transparent)
-                    .border(0.65.dp, if (active) activeBorder else Color.Transparent, inner)
-                    .selectable(selected = active, enabled = enabled, interactionSource = interaction, indication = null, role = Role.Tab) { onSelect(value) }
-                    .padding(horizontal = 11.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = label,
-                    fontSize = 12.sp,
-                    lineHeight = 15.sp,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (active) activeFg else G.inkMuted,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        Layout(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(scrollState)
+                .drawBehind {
+                    if (selectedIndex >= 0 && size.width > 0f && size.height > 0f) {
+                        val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
+                            itemLeftsPx = geometry.lefts,
+                            itemWidthsPx = geometry.widths,
+                            animatedIndex = animatedIndexState.value,
+                        )
+                        if (slotW > 0f) {
+                            val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
+                            val cr = CornerRadius(rPx, rPx)
+                            val tl = Offset(leftPx, 0f)
+                            val sz = androidx.compose.ui.geometry.Size(slotW, size.height)
+                            drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
+                            if (activeBorder.alpha > 0f) {
+                                drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
+                            }
+                        }
+                    }
+                },
+            content = {
+                options.forEach { (value, label) ->
+                    val active = value == selected
+                    val interaction = remember { MutableInteractionSource() }
+                    val fgState = animateColorAsState(if (active) activeFg else G.inkMuted, tween(colorDur), label = "scrTabFg")
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = SolControlSpec.SegmentedItemHeight)
+                            .clip(inner)
+                            .selectable(
+                                selected = active,
+                                enabled = enabled,
+                                interactionSource = interaction,
+                                indication = null,
+                                role = Role.Tab,
+                            ) {
+                                if (!active) {
+                                    haptics.segmentTick()
+                                    onSelect(value)
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        SolAnimatedSingleLineText(
+                            text = label,
+                            colorState = fgState,
+                            style = tabTextStyle,
+                        )
+                    }
+                }
+            },
+        ) { measurables, constraints ->
+            val gapPx = gap.roundToPx()
+            val loose = constraints.copy(minWidth = 0, maxWidth = androidx.compose.ui.unit.Constraints.Infinity, minHeight = 0)
+            val count = measurables.size
+            val naturalWidths = measurables.map { it.maxIntrinsicWidth(androidx.compose.ui.unit.Constraints.Infinity) }
+            val totalGap = if (count > 1) gapPx * (count - 1) else 0
+            val naturalSum = naturalWidths.sum() + totalGap
+            val targetFillW = viewportWidthPx.coerceAtLeast(constraints.minWidth)
+            val placeables = if (count > 0 && targetFillW > naturalSum) {
+                val extra = targetFillW - naturalSum
+                val baseExtra = extra / count
+                val rem = extra % count
+                measurables.mapIndexed { idx, m ->
+                    val w = naturalWidths[idx] + baseExtra + if (idx < rem) 1 else 0
+                    m.measure(loose.copy(minWidth = w, maxWidth = w))
+                }
+            } else {
+                measurables.map { it.measure(loose) }
+            }
+            val rowH = placeables.maxOfOrNull { it.height } ?: 0
+            val lefts = if (geometry.lefts.size == count) geometry.lefts else FloatArray(count).also { geometry.lefts = it }
+            val widths = if (geometry.widths.size == count) geometry.widths else FloatArray(count).also { geometry.widths = it }
+            var x = 0
+            for (i in 0 until count) {
+                lefts[i] = x.toFloat()
+                widths[i] = placeables[i].width.toFloat()
+                x += placeables[i].width
+                if (i < count - 1) x += gapPx
+            }
+            val totalW = x.coerceAtLeast(constraints.minWidth)
+            layout(totalW, rowH) {
+                for (i in 0 until count) {
+                    val p = placeables[i]
+                    p.placeRelative(lefts[i].roundToInt(), (rowH - p.height) / 2)
+                }
             }
         }
     }
 }
 
+/**
+ * 全站统一自绘设计系统开关（单一真源代理至 [SolSwitchVisual]，遵循 `SolControlSpec` 42×24dp 轨道 + 18dp 滑块 + 3dp 呼吸边距）。
+ */
 @Composable
-fun GaliaisSwitch(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)?, enabled: Boolean = true) {
-    if (D.material) {
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
-        return
-    }
-    val g = G
-    val trackColor by animateColorAsState(
-        targetValue = if (checked) g.accent else lerp(g.surfaceSubtle, g.borderStrong, if (g.dark) 0.38f else 0.32f),
-        animationSpec = tween(150),
-        label = "switchTrack",
-    )
-    val thumbColor by animateColorAsState(
-        targetValue = if (checked) g.onAccent else if (g.dark) g.ink.copy(alpha = 0.90f) else Color.White,
-        animationSpec = tween(150),
-        label = "switchThumb",
-    )
-    val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 20.dp else 0.dp,
-        animationSpec = spring(dampingRatio = 0.84f, stiffness = 820f),
-        label = "switchOffset",
-    )
-    val thumbBorder = if (!checked && !g.dark) Color.Black.copy(alpha = 0.08f) else Color.Transparent
-    val trackContent: @Composable () -> Unit = {
-        Box(
-            modifier = Modifier
-                .width(46.dp)
-                .height(26.dp)
-                .alpha(if (enabled) 1f else 0.44f)
-                .clip(CircleShape)
-                .background(trackColor)
-                .padding(3.dp),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Box(
-                modifier = Modifier
-                    .graphicsLayer { translationX = thumbOffset.toPx() }
-                    .size(20.dp)
-                    .clip(CircleShape)
-                    .background(thumbColor)
-                    .let { if (thumbBorder != Color.Transparent) it.border(0.5.dp, thumbBorder, CircleShape) else it },
-            )
-        }
-    }
+fun GaliaisSwitch(
+    checked: Boolean,
+    onCheckedChange: ((Boolean) -> Unit)?,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val d = D
+    val haptics = rememberSolbraidHaptics()
+    val trackShape = if (d.cardStyle == "hardware_tactile") d.shape(5.dp) else CircleShape
     if (onCheckedChange != null) {
         val interaction = remember { MutableInteractionSource() }
+        val pressed by interaction.collectIsPressedAsState()
         Box(
-            modifier = Modifier
-                .defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
-                .clip(CircleShape)
+            modifier = modifier
+                .defaultMinSize(minWidth = SolControlSpec.SwitchWidth, minHeight = SolControlSpec.SwitchTouchHeight)
+                .clip(trackShape)
+                .semantics { if (!enabled) disabled() }
                 .toggleable(
                     value = checked,
                     enabled = enabled,
                     interactionSource = interaction,
                     indication = null,
                     role = Role.Switch,
-                    onValueChange = onCheckedChange,
+                    onValueChange = { next ->
+                        haptics.segmentTick()
+                        onCheckedChange(next)
+                    },
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            trackContent()
+            SolSwitchVisual(checked = checked, enabled = enabled, pressed = pressed)
         }
     } else {
-        trackContent()
+        SolSwitchVisual(checked = checked, enabled = enabled, modifier = modifier)
     }
 }
 
+/**
+ * 全站统一自绘设计系统复选框（单一真源代理至 [SolCheckboxVisual]，遵循 `SolControlSpec` 18dp 精细框 / 36dp 触控热区）。
+ */
 @Composable
-fun GaliaisCheckbox(checked: Boolean, onCheckedChange: ((Boolean) -> Unit)? = null, enabled: Boolean = true) {
-    Checkbox(
-        checked = checked,
-        onCheckedChange = onCheckedChange,
-        enabled = enabled,
-        colors = CheckboxDefaults.colors(checkedColor = G.accent, checkmarkColor = G.onAccent, uncheckedColor = G.borderStrong),
-    )
-}
-
-@Composable
-fun GaliaisRadio(selected: Boolean, onClick: (() -> Unit)? = null, enabled: Boolean = true) {
-    RadioButton(
-        selected = selected,
-        onClick = onClick,
-        enabled = enabled,
-        colors = RadioButtonDefaults.colors(selectedColor = G.accent, unselectedColor = G.borderStrong),
-    )
-}
-
-@Composable
-fun GaliaisProgressBar(modifier: Modifier = Modifier, thin: Boolean = true, progress: Float? = null) {
-    val barModifier = modifier.fillMaxWidth().height(if (thin) 2.dp else 6.dp).let { if (thin) it else it.clip(RoundedCornerShape(99.dp)) }
-    val track = if (D.material) G.accentContainer else G.surfaceSubtle
-    if (progress != null) {
-        val animated by animateFloatAsState(
-            targetValue = progress.coerceIn(0f, 1f),
-            animationSpec = tween(durationMillis = 320),
-            label = "setupProgress",
-        )
-        LinearProgressIndicator(
-            progress = { animated },
-            modifier = barModifier,
-            color = G.accent,
-            trackColor = track,
-        )
+fun GaliaisCheckbox(
+    checked: Boolean,
+    onCheckedChange: ((Boolean) -> Unit)? = null,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val d = D
+    val haptics = rememberSolbraidHaptics()
+    if (onCheckedChange != null) {
+        val interaction = remember { MutableInteractionSource() }
+        Box(
+            modifier = modifier
+                .size(SolControlSpec.ChoiceTouchSize)
+                .solPressScale(interaction, enabled = enabled, pressedScale = 0.90f)
+                .clip(d.controlShape)
+                .semantics { if (!enabled) disabled() }
+                .toggleable(
+                    value = checked,
+                    enabled = enabled,
+                    interactionSource = interaction,
+                    indication = null,
+                    role = Role.Checkbox,
+                    onValueChange = { next ->
+                        haptics.clockTick()
+                        onCheckedChange(next)
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            SolCheckboxVisual(checked = checked, enabled = enabled)
+        }
     } else {
-        LinearProgressIndicator(
-            modifier = barModifier,
-            color = G.accent,
-            trackColor = track,
-        )
+        SolCheckboxVisual(checked = checked, enabled = enabled, modifier = modifier)
     }
 }
 
-/** 主操作悬浮按钮：扁平无阴影，靠高对比主色与清晰边界与滚动内容分离。 */
+/**
+ * 全站统一自绘设计系统单选框（单一真源代理至 [SolRadioVisual]，遵循 `SolControlSpec` 18dp 实心填充环 + 7dp 反白芯 / 36dp 触控热区）。
+ */
+@Composable
+fun GaliaisRadio(
+    selected: Boolean,
+    onClick: (() -> Unit)? = null,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val d = D
+    val haptics = rememberSolbraidHaptics()
+    if (onClick != null) {
+        val interaction = remember { MutableInteractionSource() }
+        Box(
+            modifier = modifier
+                .size(SolControlSpec.ChoiceTouchSize)
+                .solPressScale(interaction, enabled = enabled, pressedScale = 0.90f)
+                .clip(d.controlShape)
+                .semantics {
+                    this.selected = selected
+                    if (!enabled) disabled()
+                }
+                .selectable(
+                    selected = selected,
+                    enabled = enabled,
+                    interactionSource = interaction,
+                    indication = null,
+                    role = Role.RadioButton,
+                    onClick = {
+                        haptics.segmentTick()
+                        onClick()
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            SolRadioVisual(selected = selected, enabled = enabled)
+        }
+    } else {
+        SolRadioVisual(selected = selected, enabled = enabled, modifier = modifier)
+    }
+}
+
+/** 全站统一自绘滑块（代理至 [SolSlider]，替代裸 Material 3 带断层/停止圆点的 `Slider`）。 */
+@Composable
+fun GaliaisSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    onValueChangeFinished: (() -> Unit)? = null,
+    activeColor: Color = G.accent,
+    inactiveTrackColor: Color = G.surfaceSubtle,
+) {
+    SolSlider(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier,
+        enabled = enabled,
+        valueRange = valueRange,
+        steps = steps,
+        onValueChangeFinished = onValueChangeFinished,
+        activeColor = activeColor,
+        inactiveTrackColor = inactiveTrackColor,
+    )
+}
+
+@Composable
+fun GaliaisProgressBar(
+    modifier: Modifier = Modifier,
+    thin: Boolean = true,
+    progress: Float? = null,
+    color: Color = G.accent,
+    trackColor: Color = if (D.material) G.accentContainer else G.surfaceSubtle,
+    shape: Shape = if (thin) RectangleShape else CircleShape,
+) {
+    SolLinearProgress(
+        progress = progress,
+        modifier = modifier,
+        color = color,
+        trackColor = trackColor,
+        height = if (thin) 2.dp else 6.dp,
+        shape = shape,
+    )
+}
+
+/** 主操作悬浮按钮：统一自绘表面（含按压微缩放、触觉反馈、高对比主色与清晰边界，全主题零裸 M3 FAB 割裂）。 */
 @Composable
 fun PrimaryFab(text: String, icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    if (D.material) {
-        ExtendedFloatingActionButton(
-            onClick = onClick,
-            modifier = modifier.semantics { contentDescription = text },
-            shape = D.fabShape,
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            elevation = androidx.compose.material3.FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp),
-            icon = { Icon(icon, contentDescription = null, modifier = Modifier.size(19.dp)) },
-            text = { Text(text, style = MaterialTheme.typography.labelLarge) },
-        )
+    val g = G
+    val d = D
+    val haptics = rememberSolbraidHaptics()
+    val interaction = remember { MutableInteractionSource() }
+    val useContainer = d.material || d.buttonStyle == "tonal_soft"
+    val container = if (useContainer) g.accentContainer else g.accent
+    val contentColor = if (useContainer) g.onAccentContainer else g.onAccent
+    val borderColor = if (useContainer) {
+        g.accent.copy(alpha = if (g.dark) 0.36f else 0.22f)
     } else {
-        Surface(
-            onClick = onClick,
-            modifier = modifier,
-            shape = D.fabShape,
-            color = G.accent,
-            contentColor = G.onAccent,
-            border = BorderStroke(0.75.dp, G.borderStrong.copy(alpha = if (G.dark) 0.32f else 0.14f)),
-            shadowElevation = 0.dp,
-            tonalElevation = 0.dp,
+        g.borderStrong.copy(alpha = if (g.dark) 0.32f else 0.14f)
+    }
+    Surface(
+        onClick = {
+            haptics.confirm()
+            onClick()
+        },
+        interactionSource = interaction,
+        modifier = modifier
+            .solPressScale(interaction, enabled = true, pressedScale = 0.95f)
+            .semantics { contentDescription = text },
+        shape = d.fabShape,
+        color = container,
+        contentColor = contentColor,
+        border = BorderStroke(if (d.cardStyle == "hardware_tactile") 1.1.dp else 0.75.dp, borderColor),
+        shadowElevation = 0.dp,
+        tonalElevation = 0.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .defaultMinSize(minHeight = 44.dp)
+                .padding(horizontal = 16.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text(text, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-            }
+            Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -1258,11 +1618,12 @@ private val BottomSheetUpwardOverscrollGuard = object : NestedScrollConnection {
         if (available.y < 0f) Velocity(0f, available.y) else Velocity.Zero
 }
 
-/** 底部抽屉：统一形状、底色与拖动手柄。 */
+/** 底部抽屉：统一形状、底色与拖动手柄，并关闭系统默认 DialogWindow 切窗动画/双重 dim 以保持 120Hz 丝滑。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GaliaisSheet(onDismissRequest: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    KeepHighRefreshWhile(state.isVisible && state.targetValue != state.currentValue)
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         modifier = Modifier.statusBarsPadding(),
@@ -1291,6 +1652,7 @@ fun GaliaisSheet(onDismissRequest: () -> Unit, content: @Composable ColumnScope.
             }
         },
     ) {
+        SyncTransparentModalDialogWindow()
         CompositionLocalProvider(LocalFlatCardContext provides true) {
             Column(
                 modifier = Modifier
@@ -1459,34 +1821,66 @@ fun SubPageScaffold(
     floatingActionButton: @Composable () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val scrollState = rememberScrollState()
+    val showTopDivider by remember(scrollable) { derivedStateOf { scrollable && scrollState.value > 0 } }
     Scaffold(
         containerColor = Color.Transparent,
         modifier = Modifier.fillMaxSize().galiaisCanvasBackground(),
         snackbarHost = { snackbar?.let { GaliaisSnackbarHost(it) } },
         floatingActionButton = floatingActionButton,
         topBar = {
-            GaliaisTopBar(
-                title = title,
-                onBack = onBack,
-                loading = loading,
-                applyStatusBarPadding = true,
-                actions = actions,
-            )
+            Column(Modifier.fillMaxWidth()) {
+                GaliaisTopBar(
+                    title = title,
+                    onBack = onBack,
+                    loading = loading,
+                    applyStatusBarPadding = true,
+                    actions = actions,
+                )
+                if (showTopDivider) Hairline()
+            }
         },
     ) { padding ->
-        val bodyMod = Modifier
+        val layoutDirection = LocalLayoutDirection.current
+        val padStart = padding.calculateStartPadding(layoutDirection)
+        val padTop = padding.calculateTopPadding()
+        val padEnd = padding.calculateEndPadding(layoutDirection)
+        val navBottom = padding.calculateBottomPadding()
+        val consumedOuterInsets = PaddingValues(
+            start = padStart,
+            top = padTop,
+            end = padEnd,
+            bottom = if (scrollable) 0.dp else navBottom,
+        )
+        val baseMod = Modifier
             .fillMaxSize()
-            .padding(padding)
-            .consumeWindowInsets(padding)
+            .padding(start = padStart, top = padTop, end = padEnd, bottom = if (scrollable) 0.dp else navBottom)
+            .consumeWindowInsets(consumedOuterInsets)
             .imePadding()
-            .let { if (scrollable) it.verticalScroll(rememberScrollState()) else it }
-            .padding(contentPadding)
-        Column(
-            modifier = bodyMod,
-            verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
-        ) {
-            content()
-            if (scrollable) Spacer(Modifier.height(24.dp))
+        if (scrollable) {
+            Column(
+                modifier = baseMod
+                    .solVerticalScrollFade(
+                        state = scrollState,
+                        topFadeHeight = 0.dp,
+                        bottomFadeHeight = if (navBottom > 0.dp) 12.dp else 0.dp,
+                    )
+                    .verticalScroll(scrollState)
+                    .padding(
+                        start = contentPadding.calculateStartPadding(layoutDirection),
+                        top = contentPadding.calculateTopPadding(),
+                        end = contentPadding.calculateEndPadding(layoutDirection),
+                        bottom = contentPadding.calculateBottomPadding() + navBottom + 12.dp,
+                    ),
+                verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
+                content = content,
+            )
+        } else {
+            Column(
+                modifier = baseMod.padding(contentPadding),
+                verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
+                content = content,
+            )
         }
     }
 }
@@ -1546,7 +1940,7 @@ fun SettingsNavRow(
     }
 }
 
-/** 整行可点的设置开关行，支持可选左侧图标。 */
+/** 整行可点的设置开关行，支持可选左侧图标；内置宽裕图文间距、省略防挤压与触觉反馈。 */
 @Composable
 fun SettingsToggleRow(
     title: String,
@@ -1556,14 +1950,27 @@ fun SettingsToggleRow(
     enabled: Boolean = true,
     icon: ImageVector? = null,
 ) {
+    val haptics = rememberSolbraidHaptics()
+    val interaction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .defaultMinSize(minHeight = 44.dp)
             .clip(D.shape(10.dp))
-            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
-            .padding(vertical = 2.dp),
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Switch,
+                onValueChange = { next ->
+                    haptics.segmentTick()
+                    onCheckedChange(next)
+                },
+            )
+            .padding(horizontal = 2.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         if (icon != null) {
             val iconShape = D.shape(if (D.material) 11.dp else 9.dp)
@@ -1578,10 +1985,22 @@ fun SettingsToggleRow(
                 Icon(icon, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(17.dp))
             }
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.titleSmall, color = if (enabled) G.ink else G.inkSubtle)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (enabled) G.ink else G.inkSubtle,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (subtitle.isNotBlank()) {
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = G.inkMuted,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         GaliaisSwitch(checked = checked, onCheckedChange = null, enabled = enabled)
@@ -1598,34 +2017,36 @@ fun SearchBar(
 ) {
     var focused by remember { mutableStateOf(false) }
     val shape = D.shape(if (D.material) 28.dp else 11.dp)
+    val reducedMotion = LocalReducedMotion.current
+    val searchDur = SolMotionTokens.resolveDuration(SolMotionTokens.MICRO_MS, reducedMotion)
     val bg by animateColorAsState(
         targetValue = when {
             D.material -> MaterialTheme.colorScheme.surfaceContainerHigh
             focused -> G.surface
             else -> lerp(G.surface, G.surfaceSubtle, if (G.dark) 0.46f else 0.44f)
         },
-        animationSpec = tween(140),
+        animationSpec = tween(searchDur),
         label = "searchBg",
     )
     val borderColor by animateColorAsState(
         targetValue = when {
             focused -> G.accent
-            D.material -> Color.Transparent
+            D.material -> G.border.copy(alpha = 0f)
             else -> G.border.copy(alpha = if (G.dark) 0.85f else 0.88f)
         },
-        animationSpec = tween(140),
+        animationSpec = tween(searchDur),
         label = "searchBorder",
     )
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = shape,
         color = bg,
-        border = if (borderColor == Color.Transparent) null else BorderStroke(if (focused) D.borderFocused else D.borderWidth, borderColor),
+        border = if (borderColor.alpha <= 0.005f) null else BorderStroke(if (focused) D.borderFocused else D.borderWidth, borderColor),
         shadowElevation = 0.dp,
         tonalElevation = 0.dp,
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().height(42.dp).padding(start = 12.dp, end = 6.dp),
+            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 42.dp).padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1670,19 +2091,17 @@ fun SearchBar(
 /** Scroll to the latest message; running turns show animated dots and idle turns show a down arrow with tactile press feedback. */
 @Composable
 fun ScrollToBottomFab(onClick: () -> Unit, modifier: Modifier = Modifier, running: Boolean = false) {
+    val haptics = rememberSolbraidHaptics()
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.92f else 1f,
-        animationSpec = GaliaisMotion.BouncyPressSpring,
-        label = "scrollBottomFabScale",
-    )
     Surface(
-        onClick = onClick,
+        onClick = {
+            haptics.threshold()
+            onClick()
+        },
         interactionSource = interaction,
         modifier = modifier
             .size(40.dp)
-            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .solPressScale(interaction, enabled = true, pressedScale = 0.92f)
             .testTag("scroll-to-latest")
             .semantics {
                 contentDescription = "回到底部"
@@ -1707,8 +2126,10 @@ fun ScrollToBottomFab(onClick: () -> Unit, modifier: Modifier = Modifier, runnin
 
 
 /**
- * 统一主题适配的下拉/长按悬浮菜单：完整匹配 7 维主题的圆角（`D.popupShape`）、边框材质、
- * 硬件硬边与顶部微光边，替换全局裸 M3 `DropdownMenu`。
+ * 统一主题适配的下拉/上下文悬浮菜单（遵循 Solbraid Design System v2.0 Popover 规范）：
+ * - 普通上下文菜单（`matchAnchorWidth = false`）按内容自然宽度紧凑包裹（`164..248dp` + `IntrinsicSize.Max`），
+ *   零全屏灰罩、自动右缘对齐触发按钮、严格同心圆角（`popupRadius` / `menuRowRadius`）与克制物理影；
+ * - 表单下拉选择器（`matchAnchorWidth = true`）严格对齐触发框宽度。
  */
 @Composable
 fun GaliaisDropdownMenu(
@@ -1716,27 +2137,33 @@ fun GaliaisDropdownMenu(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
     offset: DpOffset = DpOffset(0.dp, 4.dp),
+    matchAnchorWidth: Boolean = false,
+    preferAbove: Boolean = false,
+    alignEnd: Boolean = false,
+    minWidth: Dp = SolControlSpec.MenuMinWidth,
+    maxWidth: Dp = SolControlSpec.MenuMaxWidth,
+    maxHeight: Dp? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val g = G
-    val d = D
-    val isHardware = d.cardStyle == "hardware_tactile"
-    val popupBg = when (d.cardStyle) {
-        "elevated", "filled", "grouped_expressive" -> g.surfaceElevated
-        else -> g.surface
-    }
-    DropdownMenu(
+    GaliaisAnchoredPopover(
         expanded = expanded,
         onDismissRequest = onDismissRequest,
-        modifier = modifier.widthIn(min = 168.dp),
-        offset = offset,
-        shape = d.popupShape,
-        containerColor = popupBg,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        border = BorderStroke(if (isHardware) 1.25.dp else 0.85.dp, g.borderStrong.copy(alpha = if (g.dark) 0.78f else 0.62f)),
+        preferAbove = preferAbove,
+        alignEnd = alignEnd,
+        matchAnchorWidth = matchAnchorWidth,
+        shrinkWrapWidth = !matchAnchorWidth,
+        minWidth = minWidth,
+        maxWidth = maxWidth,
+        contentPadding = PaddingValues(vertical = 3.dp),
+        maxHeight = maxHeight,
         content = content,
     )
+}
+
+/** 悬浮菜单内缩分割线（左右内缩 10dp，避免分割线顶穿菜单外框）。 */
+@Composable
+fun MenuDivider(modifier: Modifier = Modifier) {
+    Hairline(modifier = modifier.padding(horizontal = 10.dp, vertical = 3.dp))
 }
 
 internal data class PopoverVerticalPlacement(val y: Int, val maxHeight: Int)
@@ -1807,6 +2234,8 @@ private class InWindowPopoverEntry(
     val anchorHolder: PopoverAnchorHolder,
     preferAbove: Boolean,
     alignEnd: Boolean,
+    matchAnchorWidth: Boolean,
+    shrinkWrapWidth: Boolean,
     minWidth: Dp,
     maxWidth: Dp,
     contentPadding: PaddingValues,
@@ -1816,6 +2245,8 @@ private class InWindowPopoverEntry(
 ) {
     var preferAbove by mutableStateOf(preferAbove)
     var alignEnd by mutableStateOf(alignEnd)
+    var matchAnchorWidth by mutableStateOf(matchAnchorWidth)
+    var shrinkWrapWidth by mutableStateOf(shrinkWrapWidth)
     var minWidth by mutableStateOf(minWidth)
     var maxWidth by mutableStateOf(maxWidth)
     var contentPadding by mutableStateOf(contentPadding)
@@ -1854,7 +2285,11 @@ fun InWindowPopoverHost(
 ) {
     val view = LocalView.current
     val host = remember(view) { InWindowPopoverHostState(view) }
-    CompositionLocalProvider(LocalInWindowPopoverHost provides host) {
+    val modalHost = remember(view) { InWindowModalHostState(view) }
+    CompositionLocalProvider(
+        LocalInWindowPopoverHost provides host,
+        LocalInWindowModalHost provides modalHost,
+    ) {
         Box(
             modifier = modifier.onGloballyPositioned { coords ->
                 host.hostCoords = coords
@@ -1868,7 +2303,7 @@ fun InWindowPopoverHost(
             if (host.entries.isNotEmpty()) {
                 val topEntry = host.entries.last()
                 val topIndex = host.entries.lastIndex
-                BackHandler(enabled = true) { topEntry.onDismissRequest() }
+                BackHandler(enabled = modalHost.entries.isEmpty()) { topEntry.onDismissRequest() }
                 host.entries.forEachIndexed { idx, entry ->
                     key(entry.id) {
                         InWindowAnchoredPopoverLayer(
@@ -1879,6 +2314,7 @@ fun InWindowPopoverHost(
                     }
                 }
             }
+            InWindowModalOverlay(modalHost)
         }
     }
 }
@@ -1890,31 +2326,36 @@ private fun InWindowAnchoredPopoverLayer(
     stackDepth: Int = 0,
 ) {
     val density = LocalDensity.current
-    val gapPx = with(density) { 8.dp.roundToPx() }
+    val gapPx = with(density) { 6.dp.roundToPx() }
     val marginPx = with(density) { 12.dp.roundToPx() }
     val rightSnapThresholdPx = with(density) { 76.dp.roundToPx() }
-    val scrimColor = Color.Black.copy(alpha = if (G.dark) 0.28f else 0.06f)
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
     val requestedMaxHeight = (entry.maxHeight ?: (screenHeight * 0.62f).coerceIn(180.dp, 460.dp)).coerceAtLeast(0.dp)
     val requestedMaxHeightPx = with(density) { requestedMaxHeight.roundToPx() }
     val topInsetPx = WindowInsets.safeDrawing.getTop(density)
     val bottomInsetPx = maxOf(WindowInsets.safeDrawing.getBottom(density), WindowInsets.ime.getBottom(density))
-    val popProgress = remember(entry.id) { androidx.compose.animation.core.Animatable(0f) }
-    LaunchedEffect(entry.id) {
-        popProgress.animateTo(1f, tween(durationMillis = 150, easing = GaliaisMotion.SnappyEaseOut))
+    val reducedMotion = LocalReducedMotion.current
+    val popProgress = remember(entry.id) { androidx.compose.animation.core.Animatable(if (reducedMotion) 1f else 0f) }
+    LaunchedEffect(entry.id, reducedMotion) {
+        if (reducedMotion) popProgress.snapTo(1f)
+        else popProgress.animateTo(1f, tween(durationMillis = SolMotionTokens.MICRO_MS, easing = GaliaisMotion.SnappyEaseOut))
     }
-    val liftPx = with(density) { (if (entry.preferAbove) 8.dp else -8.dp).toPx() }
-    val origin = androidx.compose.ui.graphics.TransformOrigin(
-        pivotFractionX = if (entry.alignEnd) 0.86f else 0.14f,
-        pivotFractionY = if (entry.preferAbove) 1f else 0f,
-    )
+    val liftPx = with(density) { (if (entry.preferAbove) 6.dp else -6.dp).toPx() }
+    var resolvedPivotX by remember(entry.id) {
+        mutableStateOf(
+            when {
+                entry.matchAnchorWidth -> 0.5f
+                entry.alignEnd -> 0.88f
+                else -> 0.12f
+            },
+        )
+    }
 
     Box(Modifier.fillMaxSize()) {
-        // 轻透点击屏障：微弱压暗底层增强浮层景深分离感，同时拦截外部点击且不夺走输入框焦点（软键盘保持不关）。
+        // 透明点击屏障（规范：锚定轻浮层绝不施加全屏灰罩，仅拦截外部点击且不夺走输入框焦点）。
         Box(
             Modifier
                 .fillMaxSize()
-                .background(scrimColor.copy(alpha = scrimColor.alpha * popProgress.value))
                 .pointerInput(entry.id) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -1932,11 +2373,14 @@ private fun InWindowAnchoredPopoverLayer(
                         .graphicsLayer {
                             val p = popProgress.value
                             alpha = p
-                            val s = 0.93f + 0.07f * p
+                            val s = 0.94f + 0.06f * p
                             scaleX = s
                             scaleY = s
                             translationY = liftPx * (1f - p)
-                            transformOrigin = origin
+                            transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
+                                pivotFractionX = resolvedPivotX,
+                                pivotFractionY = if (entry.preferAbove) 1f else 0f,
+                            )
                         }
                         .pointerInput(entry.id) {
                             // 阻断浮层内部空白区域向后方透明屏障冒泡，同时不消费事件，内部点击与滚动完全正常。
@@ -1948,6 +2392,8 @@ private fun InWindowAnchoredPopoverLayer(
                     GaliaisAnchoredPopoverSurface(
                         minWidth = entry.minWidth,
                         maxWidth = entry.maxWidth,
+                        matchAnchorWidth = entry.matchAnchorWidth,
+                        shrinkWrapWidth = entry.shrinkWrapWidth,
                         contentPadding = entry.contentPadding,
                         maxScrollHeight = null,
                         inPopupWindow = false,
@@ -1986,15 +2432,31 @@ private fun InWindowAnchoredPopoverLayer(
                 topInsetPx = topInsetPx,
             ).coerceAtLeast(1)
             val maxW = (windowWidth - 2 * marginPx).coerceAtLeast(1)
-            val placeable = measurables.first().measure(
-                constraints.copy(minWidth = 0, maxWidth = maxW, minHeight = 0, maxHeight = sideBudget),
-            )
-            val snapToRightEdge = entry.alignEnd &&
+            val minW = with(density) { entry.minWidth.roundToPx() }.coerceIn(0, maxW)
+            val matchedW = anchorBounds.width.coerceIn(minW, maxW)
+            val measureConstraints = if (entry.matchAnchorWidth && anchorBounds.width > 0) {
+                constraints.copy(minWidth = matchedW, maxWidth = matchedW, minHeight = 0, maxHeight = sideBudget)
+            } else {
+                constraints.copy(minWidth = 0, maxWidth = maxW, minHeight = 0, maxHeight = sideBudget)
+            }
+            val placeable = measurables.first().measure(measureConstraints)
+            val autoAlignEnd = !entry.matchAnchorWidth && !entry.alignEnd &&
+                anchorBounds.width < (windowWidth * 0.45f).roundToInt() &&
+                ((anchorBounds.left + anchorBounds.right) / 2) > (windowWidth / 2)
+            val effectiveAlignEnd = entry.alignEnd || autoAlignEnd
+            val targetPivot = when {
+                entry.matchAnchorWidth -> 0.5f
+                effectiveAlignEnd -> 0.88f
+                else -> 0.12f
+            }
+            if (resolvedPivotX != targetPivot) resolvedPivotX = targetPivot
+            val snapToRightEdge = effectiveAlignEnd &&
                 placeable.width >= (windowWidth * 0.65f).roundToInt() &&
                 (windowWidth - anchorBounds.right) <= rightSnapThresholdPx
             val desiredX = when {
+                entry.matchAnchorWidth -> anchorBounds.left
                 snapToRightEdge -> windowWidth - placeable.width - marginPx
-                entry.alignEnd -> anchorBounds.right - placeable.width
+                effectiveAlignEnd -> anchorBounds.right - placeable.width
                 else -> anchorBounds.left
             }
             val maxX = (windowWidth - placeable.width - marginPx).coerceAtLeast(marginPx)
@@ -2020,6 +2482,8 @@ private fun InWindowAnchoredPopoverLayer(
 private fun GaliaisAnchoredPopoverSurface(
     minWidth: Dp,
     maxWidth: Dp,
+    matchAnchorWidth: Boolean = false,
+    shrinkWrapWidth: Boolean = false,
     contentPadding: PaddingValues,
     maxScrollHeight: Dp?,
     inPopupWindow: Boolean,
@@ -2028,38 +2492,55 @@ private fun GaliaisAnchoredPopoverSurface(
     val g = G
     val d = D
     val isHardware = d.cardStyle == "hardware_tactile"
-    val popupBg = g.surfaceElevated
+    val tokens = resolveSolPopoverSurfaceTokens(g)
 
+    val widthMod = if (matchAnchorWidth && !inPopupWindow) {
+        Modifier.fillMaxWidth()
+    } else {
+        Modifier.widthIn(min = minWidth, max = maxWidth)
+    }
     val outerMod = Modifier
         .then(if (inPopupWindow) Modifier.padding(horizontal = 4.dp, vertical = 4.dp) else Modifier)
-        .widthIn(min = minWidth, max = maxWidth)
+        .then(widthMod)
         .analyticalGlassShadow(
-            cornerRadius = d.radius(14.dp),
-            blurRadius = 16.dp,
-            offsetY = 5.dp,
+            cornerRadius = d.popupRadius,
+            blurRadius = 14.dp,
+            offsetY = 4.dp,
+            color = tokens.shadowColor,
             enabled = !inPopupWindow && !isHardware,
         )
 
     Surface(
         modifier = outerMod,
         shape = d.popupShape,
-        color = popupBg,
+        color = tokens.background,
         border = BorderStroke(
-            if (isHardware) 1.25.dp else 0.9.dp,
-            g.borderStrong.copy(alpha = if (g.dark) 0.82f else 0.65f),
+            if (isHardware) 1.15.dp else 0.8.dp,
+            tokens.border,
         ),
-        shadowElevation = 0.dp,
+        shadowElevation = if (inPopupWindow) (if (isHardware) 2.dp else 8.dp) else 0.dp,
         tonalElevation = 0.dp,
     ) {
         CompositionLocalProvider(LocalFlatCardContext provides true) {
-            Column(
+            Box(
                 modifier = Modifier
                     .then(if (maxScrollHeight != null) Modifier.heightIn(max = maxScrollHeight) else Modifier)
-                    .verticalScroll(rememberScrollState())
-                    .padding(contentPadding),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-                content = content,
-            )
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .then(
+                            when {
+                                matchAnchorWidth && !inPopupWindow -> Modifier.fillMaxWidth()
+                                shrinkWrapWidth -> Modifier.width(IntrinsicSize.Max)
+                                else -> Modifier.fillMaxWidth()
+                            },
+                        )
+                        .padding(contentPadding),
+                    verticalArrangement = Arrangement.spacedBy(SolControlSpec.MenuItemGap),
+                    content = content,
+                )
+            }
         }
     }
 }
@@ -2075,9 +2556,11 @@ fun GaliaisAnchoredPopover(
     onDismissRequest: () -> Unit,
     preferAbove: Boolean = true,
     alignEnd: Boolean = false,
-    minWidth: Dp = 200.dp,
-    maxWidth: Dp = 316.dp,
-    contentPadding: PaddingValues = PaddingValues(6.dp),
+    matchAnchorWidth: Boolean = false,
+    shrinkWrapWidth: Boolean = false,
+    minWidth: Dp = SolControlSpec.MenuMinWidth,
+    maxWidth: Dp = 304.dp,
+    contentPadding: PaddingValues = PaddingValues(SolControlSpec.MenuContainerPadding),
     maxHeight: Dp? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -2093,6 +2576,8 @@ fun GaliaisAnchoredPopover(
                 anchorHolder = anchorHolder,
                 preferAbove = preferAbove,
                 alignEnd = alignEnd,
+                matchAnchorWidth = matchAnchorWidth,
+                shrinkWrapWidth = shrinkWrapWidth,
                 minWidth = minWidth,
                 maxWidth = maxWidth,
                 contentPadding = contentPadding,
@@ -2123,6 +2608,8 @@ fun GaliaisAnchoredPopover(
             SideEffect {
                 entry.preferAbove = preferAbove
                 entry.alignEnd = alignEnd
+                entry.matchAnchorWidth = matchAnchorWidth
+                entry.shrinkWrapWidth = shrinkWrapWidth
                 entry.minWidth = minWidth
                 entry.maxWidth = maxWidth
                 entry.contentPadding = contentPadding
@@ -2137,11 +2624,21 @@ fun GaliaisAnchoredPopover(
         }
         return
     }
+    var fallbackAnchorWidthPx by remember { mutableIntStateOf(0) }
+    Spacer(
+        Modifier
+            .size(0.dp)
+            .onGloballyPositioned { coords ->
+                val w = coords.parentLayoutCoordinates?.size?.width ?: 0
+                if (w > 0 && w != fallbackAnchorWidthPx) fallbackAnchorWidthPx = w
+            },
+    )
     if (!expanded) return
     val density = LocalDensity.current
     val gapPx = with(density) { 6.dp.roundToPx() }
     val marginPx = with(density) { 12.dp.roundToPx() }
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+    val screenWidth = LocalConfiguration.current.screenWidthDp.dp
     val requestedMaxHeight = (maxHeight ?: (screenHeight * 0.62f).coerceIn(180.dp, 460.dp)).coerceAtLeast(0.dp)
     val requestedMaxHeightPx = with(density) { requestedMaxHeight.roundToPx() }
     val windowHeightPx = LocalWindowInfo.current.containerSize.height.takeIf { it > 0 }
@@ -2152,7 +2649,7 @@ fun GaliaisAnchoredPopover(
     val heightBudgetPx = remember(preferAbove, requestedMaxHeightPx, visibleBottomPx, topInsetPx, marginPx) {
         mutableIntStateOf(minOf(requestedMaxHeightPx, (visibleBottomPx - topInsetPx - 2 * marginPx).coerceAtLeast(0)))
     }
-    val provider = remember(preferAbove, alignEnd, gapPx, marginPx, requestedMaxHeightPx, visibleBottomPx, topInsetPx, heightBudgetPx) {
+    val provider = remember(preferAbove, alignEnd, matchAnchorWidth, gapPx, marginPx, requestedMaxHeightPx, visibleBottomPx, topInsetPx, heightBudgetPx) {
         object : PopupPositionProvider {
             override fun calculatePosition(
                 anchorBounds: IntRect,
@@ -2160,7 +2657,14 @@ fun GaliaisAnchoredPopover(
                 layoutDirection: LayoutDirection,
                 popupContentSize: IntSize,
             ): IntOffset {
-                val desiredX = if (alignEnd) anchorBounds.right - popupContentSize.width else anchorBounds.left
+                val autoEnd = !matchAnchorWidth && !alignEnd &&
+                    anchorBounds.width < (windowSize.width * 0.45f).roundToInt() &&
+                    ((anchorBounds.left + anchorBounds.right) / 2) > (windowSize.width / 2)
+                val desiredX = when {
+                    matchAnchorWidth -> anchorBounds.left
+                    alignEnd || autoEnd -> anchorBounds.right - popupContentSize.width
+                    else -> anchorBounds.left
+                }
                 val maxX = (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx)
                 val x = desiredX.coerceIn(marginPx, maxX)
                 val placement = popoverVerticalPlacement(
@@ -2187,9 +2691,15 @@ fun GaliaisAnchoredPopover(
         properties = PopupProperties(focusable = true),
     ) {
         val resolvedMaxHeight = with(density) { heightBudgetPx.intValue.toDp() }
+        val maxScreenPopupWidth = (screenWidth - 24.dp).coerceAtLeast(minWidth)
+        val matchedDp = if (matchAnchorWidth && fallbackAnchorWidthPx > 0) {
+            with(density) { fallbackAnchorWidthPx.toDp() }.coerceIn(minWidth, maxScreenPopupWidth)
+        } else null
         GaliaisAnchoredPopoverSurface(
-            minWidth = minWidth,
-            maxWidth = maxWidth,
+            minWidth = matchedDp ?: minWidth,
+            maxWidth = matchedDp ?: maxWidth,
+            matchAnchorWidth = false,
+            shrinkWrapWidth = shrinkWrapWidth && matchedDp == null,
             contentPadding = contentPadding,
             maxScrollHeight = resolvedMaxHeight.coerceAtLeast(120.dp),
             inPopupWindow = true,
@@ -2198,7 +2708,7 @@ fun GaliaisAnchoredPopover(
     }
 }
 
-/** 统一风格的悬浮菜单项：圆角内缩高亮态、可选图标/副标题/选中勾或危险态。 */
+/** 统一规范悬浮菜单项：同心圆角（`D.menuRowShape`）、固定 18dp 图标对齐槽、按压态柔和底色与触觉反馈。 */
 @Composable
 fun GaliaisMenuRow(
     title: String,
@@ -2213,7 +2723,11 @@ fun GaliaisMenuRow(
 ) {
     val g = G
     val d = D
-    val rowShape = d.shape(10.dp)
+    val haptics = rememberSolbraidHaptics()
+    val reducedMotion = LocalReducedMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val rowShape = d.menuRowShape
     val fg = when {
         !enabled -> g.inkSubtle
         tintOverride != Color.Unspecified -> tintOverride
@@ -2222,33 +2736,59 @@ fun GaliaisMenuRow(
         else -> g.ink
     }
     val selectedBg = g.accentContainer.copy(alpha = if (g.dark) 0.48f else 0.68f)
-    val selectedBorder = g.accent.copy(alpha = if (g.dark) 0.34f else 0.24f)
+    val pressedBg = if (danger) g.dangerTint.copy(alpha = if (g.dark) 0.65f else 0.72f) else g.surfaceSubtle.copy(alpha = if (g.dark) 0.80f else 0.88f)
+    val dur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
+    val bgState = animateColorAsState(
+        targetValue = when {
+            enabled && pressed -> pressedBg
+            selected -> selectedBg
+            else -> g.surfaceSubtle.copy(alpha = 0f)
+        },
+        animationSpec = tween(dur),
+        label = "menuRowBg",
+    )
+    val borderState = animateColorAsState(
+        targetValue = if (selected) g.accent.copy(alpha = if (g.dark) 0.34f else 0.24f) else g.accent.copy(alpha = 0f),
+        animationSpec = tween(dur),
+        label = "menuRowBorder",
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(rowShape)
-            .background(if (selected) selectedBg else Color.Transparent)
-            .let { if (selected) it.border(0.75.dp, selectedBorder, rowShape) else it }
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 7.5.dp),
+            .defaultMinSize(minHeight = SolControlSpec.MenuRowMinHeight)
+            .solAnimatedSurface(shape = rowShape, backgroundColor = bgState, borderColor = borderState, borderWidth = 0.75.dp)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    if (danger) haptics.reject() else haptics.clockTick()
+                    onClick()
+                },
+            )
+            .padding(horizontal = SolControlSpec.MenuRowHorizontalPadding, vertical = SolControlSpec.MenuRowVerticalPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         if (icon != null) {
-            Icon(
-                icon,
-                contentDescription = null,
-                tint = if (tintOverride != Color.Unspecified || danger || selected) fg else g.inkMuted,
-                modifier = Modifier.size(16.dp),
-            )
+            Box(Modifier.size(SolControlSpec.MenuIconSlotSize), contentAlignment = Alignment.Center) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = if (tintOverride != Color.Unspecified || danger || selected) fg else g.inkMuted,
+                    modifier = Modifier.size(SolControlSpec.MenuIconSize),
+                )
+            }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 title,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp, lineHeight = 18.sp),
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 color = fg,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis,
             )
             if (!subtitle.isNullOrBlank()) {

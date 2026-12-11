@@ -12,6 +12,8 @@ const agentPath = path.join(__dirname, "solbraid-pc-agent.mjs");
 const action = process.argv[2] || "status";
 const rest = process.argv.slice(3);
 
+if (rest.includes("--print-pairing") || rest.includes("--rotate-secrets")) throw new Error("后台服务不接受配对或密钥轮换参数");
+
 let host = "127.0.0.1", port = 29840, permission = "operate", relay = "", relaySecret = "";
 for (let i = 0; i < rest.length; i++) {
   if (rest[i] === "--host") host = rest[++i] || host;

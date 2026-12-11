@@ -1557,28 +1557,31 @@ fun CodeBlock(
                     fontFamily = Mono,
                     fontSize = 11.5.sp,
                     color = G.codeMuted,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 if (streaming) {
                     Box(Modifier.size(width = 18.dp, height = 14.dp), contentAlignment = Alignment.Center) {
-                        StreamingInlineCursor(style = streamStyle, inkColor = G.codeInk, accentColor = G.accent)
+                        StreamingInlineCursor(style = streamStyle, inkColor = G.codeInk, accentColor = G.codeAccent)
                     }
                 }
                 if (onPreview != null) {
                     Row(
                         modifier = Modifier
                             .clip(D.shape(6.dp))
-                            .background(G.accent.copy(alpha = 0.16f))
+                            .background(G.codeAccent.copy(alpha = 0.16f))
                             .clickable(onClick = onPreview)
                             .padding(horizontal = 7.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(GaliaisIcons.Sparkles, contentDescription = null, tint = G.accent, modifier = Modifier.size(11.5.dp))
-                        Text(previewLabel, fontSize = 11.sp, color = G.accent, fontWeight = FontWeight.SemiBold)
+                        Icon(GaliaisIcons.Sparkles, contentDescription = null, tint = G.codeAccent, modifier = Modifier.size(11.5.dp))
+                        Text(previewLabel, fontSize = 11.sp, color = G.codeAccent, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                     }
                 }
-                val copyTint = if (copied) (if (palette.dark) DarkOverlayTokens.success else DarkOverlayTokens.successOnLightCode) else G.codeMuted
+                val copyTint = if (copied) G.codeSuccess else G.codeMuted
                 Row(
                     modifier = Modifier.clip(D.shape(6.dp)).clickable(role = Role.Button) {
                         scope.launch {
@@ -1595,6 +1598,8 @@ fun CodeBlock(
                         fontSize = 11.5.sp,
                         color = copyTint,
                         fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }

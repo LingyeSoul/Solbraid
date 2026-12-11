@@ -207,7 +207,7 @@ class TerminalRow(cols: Int) {
 
     /** 返回去尾空行文本以及每个 UTF-16 字符对应的终端起/止列映射（彻底解决 CJK/Emoji 列偏移）。 */
     fun toStringWithColMap(): Triple<String, IntArray, IntArray> {
-        val last = lastNonBlankCol()
+        val last = if (softWrapped) cols - 1 else lastNonBlankCol()
         if (last < 0) return Triple("", IntArray(0), IntArray(0))
         val sb = StringBuilder(last + 8)
         val startCols = ArrayList<Int>(last + 8)
@@ -242,7 +242,7 @@ class TerminalRow(cols: Int) {
         return sb.toString()
     }
 
-    fun substringCols(fromCol: Int, toColInclusive: Int): String {
+    fun substringCols(fromCol: Int, toColInclusive: Int, masks: List<TerminalSecretSpan> = emptyList()): String {
         var s = fromCol.coerceIn(0, (cols - 1).coerceAtLeast(0))
         val e = toColInclusive.coerceIn(s, (cols - 1).coerceAtLeast(0))
         if (s > 0 && (flags[s] and TerminalStyle.FLAG_WIDE_CONTINUATION) != 0) s--
@@ -250,7 +250,8 @@ class TerminalRow(cols: Int) {
         for (i in s..e) {
             if ((flags[i] and TerminalStyle.FLAG_WIDE_CONTINUATION) != 0) continue
             val cp = chars[i]
-            if (cp <= 0) sb.append(' ') else sb.append(glyphAt(i))
+            if (masks.any { i in it.startCol..it.endCol }) sb.append('*')
+            else if (cp <= 0) sb.append(' ') else sb.append(glyphAt(i))
         }
         return sb.toString().trimEnd()
     }
@@ -685,7 +686,8 @@ class TerminalBuffer(
 
     fun tab(count: Int = 1) {
         wrapPending = false
-        repeat(count.coerceAtLeast(1)) {
+        for (step in 0 until count.coerceIn(1, maxOf(1, cols))) {
+            if (cursorCol >= cols - 1) break
             var next = cursorCol + 1
             while (next < cols - 1 && !tabStops[next]) next++
             cursorCol = next.coerceAtMost(cols - 1)
@@ -694,7 +696,8 @@ class TerminalBuffer(
 
     fun backTab(count: Int = 1) {
         wrapPending = false
-        repeat(count.coerceAtLeast(1)) {
+        for (step in 0 until count.coerceIn(1, maxOf(1, cols))) {
+            if (cursorCol <= 0) break
             var prev = cursorCol - 1
             while (prev > 0 && !tabStops[prev]) prev--
             cursorCol = prev.coerceAtLeast(0)
@@ -1301,10 +1304,22 @@ class TerminalBuffer(
     }
 
     /** 导出全部历史与当前屏幕纯文本（自动还原软折行，不引入多余换行符）。 */
-    fun exportFullTranscript(): String {
+    fun secretSpans(first: Int, last: Int): Map<Int, List<TerminalSecretSpan>> {
+        val result = mutableMapOf<Int, List<TerminalSecretSpan>>()
+        var start = first.coerceAtLeast(0)
+        while (start <= last && start < totalLines) {
+            val range = logicalLineRange(start)
+            val rows = range.map { requireNotNull(rowAtAbsolute(it)) }
+            result.putAll(TerminalSecretRedactor.findLogicalLine(range.first, rows))
+            start = range.last + 1
+        }
+        return result
+    }
+
+    fun exportFullTranscript(redact: Boolean = false): String {
         val total = totalLines
         if (total == 0) return ""
-        return extractText(0, 0, total - 1, cols - 1)
+        return extractText(0, 0, total - 1, cols - 1, redact)
     }
 
     fun hyperlinkAt(absRow: Int, col: Int): String? {
@@ -1315,7 +1330,7 @@ class TerminalBuffer(
     }
 
     /** 选区文本提取（自动尊重软折行，避免长命令行复制后多出换行符）。 */
-    fun extractText(startAbsRow: Int, startCol: Int, endAbsRow: Int, endCol: Int): String {
+    fun extractText(startAbsRow: Int, startCol: Int, endAbsRow: Int, endCol: Int, redact: Boolean = false): String {
         val total = totalLines
         if (total == 0) return ""
         val (r0, c0, r1, c1) = if (startAbsRow < endAbsRow || (startAbsRow == endAbsRow && startCol <= endCol)) {
@@ -1325,12 +1340,13 @@ class TerminalBuffer(
         }
         val minR = r0.coerceIn(0, total - 1)
         val maxR = r1.coerceIn(minR, total - 1)
+        val masks = if (redact) secretSpans(minR, maxR) else emptyMap()
         return buildString {
             for (r in minR..maxR) {
                 val row = rowAtAbsolute(r) ?: continue
                 val sc = if (r == minR) c0 else 0
                 val ec = if (r == maxR) c1 else cols - 1
-                append(row.substringCols(sc, ec))
+                append(row.substringCols(sc, ec, masks[r].orEmpty()))
                 if (r < maxR && !row.softWrapped) append('\n')
             }
         }.trimEnd()

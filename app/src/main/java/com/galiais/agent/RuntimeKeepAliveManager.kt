@@ -189,26 +189,117 @@ object RuntimeKeepAliveManager {
             "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow && " +
             "cmd appops set $packageName WAKE_LOCK allow\""
 
-    internal fun ensureKeepAliveScript(context: Context): File {
-        val dir = File(context.filesDir, "vm-runtime")
-        if (!dir.isDirectory) dir.mkdirs()
-        val target = File(dir, SCRIPT_NAME)
-        val assetBytes = runCatching { context.assets.open("$RUNTIME_ASSETS/$SCRIPT_NAME").use { it.readBytes() } }.getOrNull()
-        if (assetBytes != null) {
-            val same = target.isFile && target.length() == assetBytes.size.toLong() &&
-                runCatching { target.readBytes().contentEquals(assetBytes) }.getOrDefault(false)
-            if (!same) {
-                val part = File(dir, "$SCRIPT_NAME.part")
-                part.outputStream().use { out -> out.write(assetBytes); out.fd.sync() }
-                part.setExecutable(true, true)
-                check(part.renameTo(target)) { "无法更新保活守护脚本：$SCRIPT_NAME" }
+    private const val HOST_DIR = "/data/local/solbraid-keepalive"
+
+    internal fun trustedHostScriptCommand(
+        context: Context,
+        entry: String,
+        arguments: List<String>,
+        extraEnv: Map<String, String> = emptyMap(),
+    ): String {
+        require(entry in setOf(SCRIPT_NAME, "run-linux.sh", "self-update-watchdog.sh"))
+        val envExports = buildString {
+            for ((k, v) in extraEnv) {
+                require(Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(k)) { "非法环境变量名：$k" }
+                append("export ").append(k).append('=').append(shQuote(v)).append('\n')
             }
         }
-        check(target.isFile) { "缺少保活守护脚本：$SCRIPT_NAME" }
-        return target
+        val entries = if (entry == SCRIPT_NAME) listOf(SCRIPT_NAME, "run-linux.sh") else listOf(entry)
+        val isReadOnlyStatus = entry == SCRIPT_NAME && arguments.firstOrNull() == "--status"
+        val migrate = if (entry == SCRIPT_NAME) {
+            if (isReadOnlyStatus) {
+                "/system/bin/sh $HOST_DIR/$SCRIPT_NAME --migrate-boot-entries >/dev/null 2>&1 || true"
+            } else {
+                "/system/bin/sh $HOST_DIR/$SCRIPT_NAME --migrate-boot-entries"
+            }
+        } else ""
+        val apk = shQuote(context.applicationInfo.sourceDir)
+        val b64Encoder = java.util.Base64.getMimeEncoder(76, byteArrayOf('\n'.code.toByte()))
+        val deploy = buildString {
+            for (name in entries) {
+                val bytes = context.assets.open("$RUNTIME_ASSETS/$name").use { it.readBytes() }
+                val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                appendLine("install_entry '$name' '$digest' <<'__SOLBRAID_ASSET_B64__'")
+                appendLine(b64Encoder.encodeToString(bytes))
+                appendLine("__SOLBRAID_ASSET_B64__")
+            }
+        }
+        return """
+            (
+            set -eu
+            export PATH=/system/bin
+            ${androidHostEnvPrefix()}
+            export SOLBRAID_APP_FILES=${shQuote(context.filesDir.absolutePath)}
+            $envExports
+            dir=$HOST_DIR
+            test ! -L /data/local && test "${'$'}(stat -c %u /data/local)" = 0 || { echo "不可信的 /data/local 目录" >&2; exit 126; }
+            _dl_gid=${'$'}(stat -c %g /data/local 2>/dev/null || echo 0)
+            mode=${'$'}(stat -c %a /data/local)
+            case "${'$'}mode" in ''|*[!0-7]*|*[2367]) echo "不可信的 /data/local 权限(${'$'}mode)" >&2; exit 126 ;; esac
+            if [ "${'$'}_dl_gid" != 0 ]; then
+                case "${'$'}mode" in *[2367]?) echo "不可信的 /data/local 组权限(${'$'}_dl_gid:${'$'}mode)" >&2; exit 126 ;; esac
+            fi
+            if [ ! -d "${'$'}dir" ]; then
+                mkdir -m 700 "${'$'}dir" && chown 0:0 "${'$'}dir" && chmod 700 "${'$'}dir" || test -d "${'$'}dir"
+            elif [ ! -L "${'$'}dir" ] && [ "${'$'}(stat -c %u "${'$'}dir" 2>/dev/null || echo 1)" = 0 ]; then
+                chown 0:0 "${'$'}dir" 2>/dev/null || true
+                chmod 700 "${'$'}dir" 2>/dev/null || true
+            fi
+            test ! -L "${'$'}dir" && case "${'$'}(stat -c %u:%g:%a "${'$'}dir" 2>/dev/null || echo missing)" in 0:0:700|0:0:0700) true ;; *) false ;; esac || {
+                echo "宿主脚本目录权限异常(${'$'}(stat -c %u:%g:%a "${'$'}dir" 2>/dev/null || echo missing))" >&2
+                exit 126
+            }
+            export TMPDIR="${'$'}dir"
+            install_entry() {
+                name=${'$'}1
+                expected=${'$'}2
+                dst="${'$'}dir/${'$'}name"
+                test ! -L "${'$'}dst" && { test ! -e "${'$'}dst" || test -f "${'$'}dst"; } || {
+                    echo "宿主脚本路径异常(${'$'}name)" >&2
+                    exit 126
+                }
+                if [ -f "${'$'}dst" ]; then
+                    case "${'$'}(stat -c %u:%g:%a "${'$'}dst" 2>/dev/null || echo missing)" in
+                        0:0:700|0:0:0700)
+                            actual=${'$'}(sha256sum "${'$'}dst")
+                            [ "${'$'}{actual%% *}" != "${'$'}expected" ] || return 0
+                            ;;
+                    esac
+                fi
+                tmp=${'$'}(mktemp "${'$'}dir/.entry.XXXXXXXX")
+                trap 'rm -f -- "${'$'}tmp"' EXIT
+                if ! unzip -p $apk "assets/$RUNTIME_ASSETS/${'$'}name" > "${'$'}tmp" 2>/dev/null || [ ! -s "${'$'}tmp" ]; then
+                    base64 -d > "${'$'}tmp"
+                fi
+                actual=${'$'}(sha256sum "${'$'}tmp")
+                test "${'$'}{actual%% *}" = "${'$'}expected" || {
+                    echo "宿主脚本校验失败(${'$'}name)" >&2
+                    exit 126
+                }
+                chown 0:0 "${'$'}tmp"
+                chmod 700 "${'$'}tmp"
+                mv -f "${'$'}tmp" "${'$'}dst"
+                trap - EXIT
+            }
+            $deploy
+            $migrate
+            exec /system/bin/sh "$HOST_DIR/$entry" ${arguments.joinToString(" ", transform = ::shQuote)}
+            )
+        """.trimIndent()
     }
 
     private data class ScriptResult(val code: Int, val stdout: String, val stderr: String)
+
+    internal fun formatKeepAliveScriptFailure(
+        actionLabel: String,
+        code: Int,
+        stdout: String,
+        stderr: String,
+    ): String {
+        val detail = stderr.trim().ifBlank { stdout.trim() }.ifBlank { "exit $code" }
+        return "$actionLabel：$detail"
+    }
 
     private fun shQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
 
@@ -227,26 +318,33 @@ object RuntimeKeepAliveManager {
         }
     }
 
+    internal fun <T> tryDaemon(readOnly: Boolean, connect: () -> Boolean, execute: () -> T): T? {
+        if (!readOnly && !runCatching(connect).getOrDefault(false)) return null
+        return try {
+            execute()
+        } catch (error: Exception) {
+            if (!readOnly) throw IllegalStateException("保活命令可能已提交，结果未知，请查询保活状态", error)
+            null
+        }
+    }
+
     private fun runRootScript(context: Context, arguments: List<String>, timeoutSeconds: Long = 20): ScriptResult {
-        val script = ensureKeepAliveScript(context)
         val app = context.applicationContext as? GaliaisApplication
         if (app != null) {
+            val cmdLine = trustedHostScriptCommand(context, SCRIPT_NAME, arguments)
             // 优先复用常驻单连接 RootFsDaemon，避免每次巡检/加固重复 fork su（~200ms 延迟与 Root 日志刷屏）
-            val cmdLine = buildString {
-                append("( ")
-                append(androidHostEnvPrefix())
-                append("/system/bin/sh ").append(shQuote(script.absolutePath))
-                for (arg in arguments) append(' ').append(shQuote(arg))
-                append(" )")
-            }
             val readOnly = arguments.firstOrNull() == "--status"
-            val daemonRes = runCatching {
+            // Probe with a harmless command. Once exec(command) begins, a write may have
+            // reached the shell even if the daemon never returns an exit status.
+            val daemonRes = tryDaemon(readOnly, connect = {
+                app.fileManager.rootDaemon.exec(":", retryOnDisconnect = false, timeoutMs = 5_000L).exitCode == 0
+            }) {
                 app.fileManager.rootDaemon.exec(
                     script = cmdLine,
                     retryOnDisconnect = readOnly,
                     timeoutMs = (timeoutSeconds * 1000L).coerceAtLeast(5_000L),
                 )
-            }.getOrNull()
+            }
             if (daemonRes != null) {
                 return ScriptResult(
                     code = daemonRes.exitCode,
@@ -255,7 +353,7 @@ object RuntimeKeepAliveManager {
                 )
             }
         }
-        val managed = ManagedRootProcess(context, script, arguments)
+        val managed = ManagedRootProcess(context, File(context.filesDir, "vm-runtime/$SCRIPT_NAME"), arguments)
         try {
             val input = managed.process.inputStream.bufferedReader(Charsets.UTF_8)
             managed.acknowledge(input)
@@ -312,7 +410,7 @@ object RuntimeKeepAliveManager {
             if (res != null && res.code == 0) {
                 base = parseChrootKeepAliveStatus(res.stdout, base)
             } else if (res != null) {
-                base = base.copy(error = res.stderr.ifBlank { "Root 状态读取失败（exit ${res.code}）" })
+                base = base.copy(error = formatKeepAliveScriptFailure("Root 状态读取失败", res.code, res.stdout, res.stderr))
             }
         } else if (mode == RUNTIME_MODE_PROOT && shizuku != null && shizukuSt?.ready == true) {
             val probeCmd = "m=\$(settings get global settings_enable_monitor_phantom_procs 2>/dev/null); " +
@@ -342,17 +440,17 @@ object RuntimeKeepAliveManager {
     ): String {
         val phantomArg = if (disablePhantomKiller) "disable" else "restore"
         val pol = runRootScript(context, listOf("--apply-system-policy", phantomArg), timeoutSeconds = 18)
-        check(pol.code == 0) { "应用系统保活策略失败：${pol.stderr.ifBlank { pol.stdout }}" }
+        check(pol.code == 0) { formatKeepAliveScriptFailure("应用系统保活策略失败", pol.code, pol.stdout, pol.stderr) }
         val polJson = runCatching {
             val line = pol.stdout.lineSequence().lastOrNull { it.trim().startsWith("{") } ?: "{}"
             JSONObject(line)
         }.getOrNull()
         if (startPowerGuard) {
             val g = runRootScript(context, listOf("--start-power-guard"), timeoutSeconds = 15)
-            check(g.code == 0) { "启动唤醒锁守卫失败：${g.stderr.ifBlank { g.stdout }}" }
+            check(g.code == 0) { formatKeepAliveScriptFailure("启动唤醒锁守卫失败", g.code, g.stdout, g.stderr) }
         }
         val h = runRootScript(context, listOf("--harden-daemons"), timeoutSeconds = 15)
-        check(h.code == 0) { "进程加固失败：${h.stderr.ifBlank { h.stdout }}" }
+        check(h.code == 0) { formatKeepAliveScriptFailure("进程加固失败", h.code, h.stdout, h.stderr) }
         val hardenedCount = runCatching {
             val line = h.stdout.lineSequence().lastOrNull { it.trim().startsWith("{") } ?: "{}"
             JSONObject(line).optInt("hardenedCount", 0)
@@ -387,7 +485,7 @@ object RuntimeKeepAliveManager {
             )
         }
         val res = runRootScript(context, listOf("--disable-system-hardening"), timeoutSeconds = 15)
-        check(res.code == 0) { "关闭后台守护失败：${res.stderr.ifBlank { res.stdout }}" }
+        check(res.code == 0) { formatKeepAliveScriptFailure("关闭后台守护失败", res.code, res.stdout, res.stderr) }
         return "已停止加固并重置 OOM 优先级（已调整的 Cgroup 不会自动恢复）"
     }
 
@@ -408,14 +506,14 @@ object RuntimeKeepAliveManager {
     fun setRootPowerGuardSync(context: Context, enabled: Boolean): Boolean {
         val flag = if (enabled) "--start-power-guard" else "--stop-power-guard"
         val res = runRootScript(context, listOf(flag), timeoutSeconds = 15)
-        check(res.code == 0) { res.stderr.ifBlank { res.stdout.ifBlank { "切换内核守卫失败" } } }
+        check(res.code == 0) { formatKeepAliveScriptFailure("切换内核守卫失败", res.code, res.stdout, res.stderr) }
         return enabled
     }
 
     fun setPhantomKillerRootSync(context: Context, disableLimit: Boolean): String {
         val modeArg = if (disableLimit) "disable" else "restore"
         val res = runRootScript(context, listOf("--apply-system-policy", modeArg), timeoutSeconds = 15)
-        check(res.code == 0) { res.stderr.ifBlank { res.stdout.ifBlank { "更新幻影进程策略失败" } } }
+        check(res.code == 0) { formatKeepAliveScriptFailure("更新幻影进程策略失败", res.code, res.stdout, res.stderr) }
         val payload = res.stdout.lineSequence().lastOrNull { it.trim().startsWith("{") }
             ?: error("未收到子进程策略处理结果")
         return when (JSONObject(payload).optString("phantom")) {

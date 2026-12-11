@@ -16,6 +16,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 流式压缩解压、双模搜索（文件名 + 全文 Grep）、磁盘空间分析与 Git 状态角标。
  */
 
+private val FileScope.isLinuxDomain: Boolean
+    get() = this == FileScope.LINUX_ROOT || this == FileScope.LINUX_WORKSPACE
+
 internal suspend fun UnifiedFileRepository.copySingleRef(
     src: FileRef,
     dst: FileRef,
@@ -33,7 +36,8 @@ internal suspend fun UnifiedFileRepository.copySingleRef(
         assertTransferDestination(src, dst)
         val children = list(src.scope, src.normalizedPath, includeHidden = true)
         if (!isSafPath(dst.scope, dst.normalizedPath)) mkdir(dst.scope, dst.normalizedPath)
-        if (!isSafPath(src.scope, src.path) && !isSafPath(dst.scope, dst.path) &&
+        if (!src.scope.isLinuxDomain && !dst.scope.isLinuxDomain &&
+            !isSafPath(src.scope, src.path) && !isSafPath(dst.scope, dst.path) &&
             (usesRootBackend(src.scope) || usesRootBackend(dst.scope))) {
             rootDaemon.copyDirectoryContents(physicalPathFor(src.scope, src.path), physicalPathFor(dst.scope, dst.path))
             return
@@ -73,6 +77,7 @@ private fun UnifiedFileRepository.transferIdentity(ref: FileRef): String {
         return "document:${uri.authority}:$docId"
     }
     val physical = File(physicalPathFor(ref.scope, ref.normalizedPath))
+    if (ref.scope.isLinuxDomain) return physical.absolutePath
     if (usesRootBackend(ref.scope) || (!physical.exists() && hasRoot)) {
         val quoted = "'" + physical.absolutePath.replace("'", "'\"'\"'") + "'"
         val resolved = rootDaemon.exec("readlink -f -- $quoted")
@@ -171,7 +176,8 @@ suspend fun UnifiedFileRepository.pasteClipboard(
             val dstRef = prepareTransferTarget(targetScope, targetDir, node.name, node.isDirectory,
                 if (sameTarget) ConflictPolicy.RENAME else conflictPolicy, node.octalMode) ?: continue
             report(node.name, idx, totalBytes)
-            if (clip.mode == ClipboardMode.CUT && !isSafPath(srcRef.scope, srcRef.path) && !isSafPath(dstRef.scope, dstRef.path) &&
+            if (clip.mode == ClipboardMode.CUT && !srcRef.scope.isLinuxDomain && !dstRef.scope.isLinuxDomain &&
+                !isSafPath(srcRef.scope, srcRef.path) && !isSafPath(dstRef.scope, dstRef.path) &&
                 !usesRootBackend(srcRef.scope) && !usesRootBackend(dstRef.scope)) {
                 val source = File(physicalPathFor(srcRef.scope, srcRef.path))
                 val target = File(physicalPathFor(dstRef.scope, dstRef.path))
@@ -480,12 +486,55 @@ suspend fun UnifiedFileRepository.compressInPlace(refs: List<FileRef>, targetSco
         }
     }
 
+// The extraction process has exited before this private tree is removed.
+private fun deleteExtractionTree(file: File) {
+    val path = file.toPath()
+    if (java.nio.file.Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+        file.setReadable(true, true)
+        file.setWritable(true, true)
+        file.setExecutable(true, true)
+        for (child in file.listFiles() ?: error("无法清理解压暂存目录：" + file.path)) deleteExtractionTree(child)
+    }
+    java.nio.file.Files.deleteIfExists(path)
+}
+
+internal object TarQuota {
+    const val single = 512L * 1024 * 1024
+    const val total = 2L * 1024 * 1024 * 1024
+    const val reserve = 64L * 1024 * 1024
+    // GNU/toybox: mode owner/group size. bsdtar: mode links owner group size.
+    private val listing = Regex("""^([-d]\S*)\s+(?:\S+/\S+|\d+\s+\S+\s+\S+)\s+(\d+)\s+.+$""")
+
+    fun add(bytes: Long, size: Long): Long {
+        check(size in 0..single && bytes <= total - size) { "TAR 展开字节超过单文件或总量配额" }
+        return bytes + size
+    }
+
+    fun listedSize(line: String): Long {
+        val match = listing.matchEntire(line) ?: error("不支持的 TAR 条目或列表格式：${line.take(120)}")
+        return match.groupValues[2].toLong()
+    }
+
+    fun checkOutput(dir: File) {
+        check(dir.usableSpace >= reserve) { "TAR 解压卷剩余空间不足" }
+        var bytes = 0L
+        java.nio.file.Files.walkFileTree(dir.toPath(), object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+            override fun visitFile(path: java.nio.file.Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
+                check(attrs.isRegularFile) { "TAR 输出包含非常规文件" }
+                bytes = add(bytes, attrs.size())
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+        })
+    }
+}
+
 /** 解压压缩包到指定目录（支持 `.zip` 原生流式解压及 `.tar.*` 安全预检解压）。 */
 suspend fun UnifiedFileRepository.extractArchive(ref: FileRef, targetScope: FileScope, targetDir: String): Int =
     withContext(Dispatchers.IO) {
         val ext = ref.name.lowercase()
         val staged = stageReadableFile(ref)
-        val tmpOut = File(app.cacheDir, "extract-${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+        val tmpOut = java.nio.file.Files.createTempDirectory(app.cacheDir.toPath(), "extract-").toFile()
+        var tarSnapshot: File? = null
         try {
             runTrackedTransfer(title = "解压 ${ref.name}") { cancelled, report ->
                 val count = if (ext.endsWith(".zip") || ext.endsWith(".jar") || ext.endsWith(".apk") || ext.endsWith(".aar")) {
@@ -496,7 +545,17 @@ suspend fun UnifiedFileRepository.extractArchive(ref: FileRef, targetScope: File
                     }
                 } else {
                     // 安全预检 tar 列表：拦截路径穿越（../、绝对路径）、符号链接/硬链接/设备文件及超量条目，并在异常或取消时强杀子进程
-                    val listProc = ProcessBuilder("tar", "-tf", staged.absolutePath).redirectErrorStream(true).start()
+                    val archive = File.createTempFile("extract-input-", ".tar", app.cacheDir)
+                    tarSnapshot = archive
+                    staged.inputStream().use { input ->
+                        check(staged.length() <= archive.usableSpace - TarQuota.reserve) { "TAR 暂存空间不足" }
+                        archive.outputStream().use { out ->
+                            ExternalStorageBridge.copyStream(input, out, cancelled) {
+                                check(archive.usableSpace >= TarQuota.reserve) { "TAR 暂存空间不足" }
+                            }
+                        }
+                    }
+                    val listProc = ProcessBuilder("tar", "-tf", archive.absolutePath).redirectErrorStream(true).start()
                     try {
                         var entryCount = 0
                         listProc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
@@ -521,18 +580,17 @@ suspend fun UnifiedFileRepository.extractArchive(ref: FileRef, targetScope: File
                         runCatching { listProc.destroyForcibly() }
                     }
 
-                    val verboseProc = ProcessBuilder("tar", "-tvf", staged.absolutePath).redirectErrorStream(true).start()
+                    val verboseProc = ProcessBuilder("tar", "--numeric-owner", "-tvf", archive.absolutePath).redirectErrorStream(true).start()
                     try {
+                        var listedBytes = 0L
                         verboseProc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
                             for (rawLine in lines) {
                                 if (cancelled.get()) {
                                     verboseProc.destroyForcibly()
                                     throw InterruptedException("已取消解压")
                                 }
-                                val typeChar = rawLine.firstOrNull() ?: continue
-                                check(typeChar !in setOf('l', 'h', 'b', 'c', 'p')) {
-                                    "检测到归档包含符号链接/硬链接或设备节点，已安全拦截：${rawLine.take(120)}"
-                                }
+                                listedBytes = TarQuota.add(listedBytes, TarQuota.listedSize(rawLine))
+                                check(listedBytes <= tmpOut.usableSpace - TarQuota.reserve) { "TAR 展开所需空间不足" }
                             }
                         }
                         check(verboseProc.waitFor() == 0) { "归档条目安全预检失败" }
@@ -540,7 +598,7 @@ suspend fun UnifiedFileRepository.extractArchive(ref: FileRef, targetScope: File
                         runCatching { verboseProc.destroyForcibly() }
                     }
 
-                    val pb = ProcessBuilder("tar", "-xf", staged.absolutePath, "-C", tmpOut.absolutePath).redirectErrorStream(true).start()
+                    val pb = ProcessBuilder("tar", "-xf", archive.absolutePath, "-C", tmpOut.absolutePath).redirectErrorStream(true).start()
                     val outputBuf = StringBuilder()
                     val drainThread = Thread({
                         runCatching {
@@ -558,16 +616,19 @@ suspend fun UnifiedFileRepository.extractArchive(ref: FileRef, targetScope: File
                         }
                     }, "solbraid-tar-drain").apply { isDaemon = true; start() }
                     try {
-                        while (!pb.waitFor(150, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        do {
                             if (cancelled.get()) {
                                 pb.destroyForcibly()
                                 throw InterruptedException("已取消解压")
                             }
-                        }
+                            TarQuota.checkOutput(tmpOut)
+                        } while (!pb.waitFor(100, java.util.concurrent.TimeUnit.MILLISECONDS))
+                        TarQuota.checkOutput(tmpOut)
                         drainThread.join(1500)
                         check(pb.exitValue() == 0) { "解压失败：${outputBuf.toString().take(400)}" }
                     } finally {
-                        runCatching { pb.destroyForcibly() }
+                        pb.destroyForcibly()
+                        pb.waitFor()
                     }
                     tmpOut.walkTopDown().count { !LocalFsHelper.lstatIdentity(it).first && it.isFile }
                 }
@@ -579,7 +640,8 @@ suspend fun UnifiedFileRepository.extractArchive(ref: FileRef, targetScope: File
                 count
             }
         } finally {
-            tmpOut.deleteRecursively()
+            tarSnapshot?.delete()
+            deleteExtractionTree(tmpOut)
         }
     }
 
@@ -926,34 +988,20 @@ suspend fun UnifiedFileRepository.pushWorkspaceToSafTree(treeId: String): SafSyn
     val (tree, treeUri, rootDocId) = parseSafRef("saf://$treeId")
     val mirrorPath = tree.workspaceMirrorPath?.takeIf { it.isNotBlank() }
         ?: resolveSafMirrorPath(tree, mountedSafTrees.value, settings.state.value.defaultCwd)
-    val mirrorPhys = File(physicalPathFor(FileScope.LINUX_WORKSPACE, mirrorPath))
-    check(mirrorPhys.isDirectory) { "工作区尚未存在镜像目录，请先执行「同步到工作区」" }
+    val mirrorRef = FileRef(FileScope.LINUX_WORKSPACE, mirrorPath)
+    check(stat(mirrorRef).isDirectory) { "工作区尚未存在镜像目录，请先执行「同步到工作区」" }
 
-    val localFiles = mutableListOf<Pair<String, File>>()
-    val visitedInodes = HashSet<Pair<Long, Long>>()
-    val visitedPaths = HashSet<String>()
-    fun walkLocal(dir: File, relPrefix: String, depth: Int) {
+    val localFiles = mutableListOf<Pair<String, FileNode>>()
+    suspend fun walkLocal(dir: FileRef, relPrefix: String, depth: Int) {
         if (depth > 48) return
-        val (dirLink, dirInode) = LocalFsHelper.lstatIdentity(dir)
-        if (dirLink) return
-        if (dirInode != null && !visitedInodes.add(dirInode)) return
-        if (dirInode == null) {
-            val canon = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
-            if (!visitedPaths.add(canon)) return
-        }
-        for (child in dir.listFiles().orEmpty()) {
-            if (child.name.contains(".solbraid.")) continue
-            val (childLink, _) = LocalFsHelper.lstatIdentity(child)
-            if (childLink) continue
+        for (child in list(dir.scope, dir.path, includeHidden = true)) {
+            if (child.isSymlink || child.isSpecialFile || child.name.contains(".solbraid.")) continue
             val rel = if (relPrefix.isEmpty()) child.name else "$relPrefix/${child.name}"
-            if (child.isDirectory) {
-                walkLocal(child, rel, depth + 1)
-            } else if (child.isFile) {
-                localFiles += rel to child
-            }
+            if (child.isDirectory) walkLocal(child.ref, rel, depth + 1)
+            else localFiles += rel to child
         }
     }
-    walkLocal(mirrorPhys, "", 0)
+    walkLocal(mirrorRef, "", 0)
 
     val dirChildrenCache = HashMap<String, MutableMap<String, FileNode>>()
     fun childrenOf(parentDocId: String): MutableMap<String, FileNode> {
@@ -972,7 +1020,7 @@ suspend fun UnifiedFileRepository.pushWorkspaceToSafTree(treeId: String): SafSyn
     ) { cancelled, report ->
         for ((idx, pair) in localFiles.withIndex()) {
             if (cancelled.get()) throw InterruptedException("已取消写回")
-            val (relPath, srcFile) = pair
+            val (relPath, source) = pair
             val segments = splitValidatedRelativePath(relPath)
             var curDocId = rootDocId
             for (seg in segments.dropLast(1)) {
@@ -1003,8 +1051,8 @@ suspend fun UnifiedFileRepository.pushWorkspaceToSafTree(treeId: String): SafSyn
             if (existingLeaf != null && existingLeaf.isDirectory) {
                 throw IllegalStateException("路径冲突：「$relPath」在外部目录中已是文件夹")
             }
-            val localSize = srcFile.length()
-            val localMtime = srcFile.lastModified()
+            val localSize = source.size
+            val localMtime = source.lastModifiedMs
             if (existingLeaf != null && shouldSkipSyncFile(localSize, localMtime, existingLeaf.size, existingLeaf.lastModifiedMs)) {
                 skipped++
                 report(relPath, idx + 1, totalBytes)
@@ -1017,14 +1065,10 @@ suspend fun UnifiedFileRepository.pushWorkspaceToSafTree(treeId: String): SafSyn
                     app, treeUri, curDocId, TextCodec.guessMimeType(leafName), leafName,
                 )
             }
-            val baseBytes = totalBytes
-            LocalFsHelper.openSafOutput(app, treeUri, targetDocId).use { out ->
-                srcFile.inputStream().use { input ->
-                    ExternalStorageBridge.copyStream(input, out, cancelled) { b ->
-                        report(relPath, idx, baseBytes + b)
-                    }
-                }
-            }
+            val target = FileRef(FileScope.ANDROID_STORAGE, "saf://${tree.id}/${Uri.encode(targetDocId)}")
+            val staged = stageReadableFile(source.ref)
+            if (cancelled.get()) throw InterruptedException("已取消写回")
+            writeLocalFileTo(target, staged)
             val nowMs = System.currentTimeMillis()
             leafMap[leafName] = FileNode(
                 scope = FileScope.ANDROID_STORAGE,

@@ -55,7 +55,7 @@ internal object RootShell {
     }
 
     fun metadataCommand(key: String): String {
-        val format = "{\"galiaisRoot\":1,\"galiaisProcessGroup\":%s,\"launchKey\":\"$key\",\"uid\":%s,\"mountNamespace\":\"%s\",\"capEff\":\"%s\",\"missingTools\":\"%s\"}\\n"
+        val format = "{\"galiaisRoot\":1,\"galiaisProcessGroup\":%s,\"processStartTime\":%s,\"launchKey\":\"$key\",\"uid\":%s,\"mountNamespace\":\"%s\",\"capEff\":\"%s\",\"missingTools\":\"%s\"}\\n"
         return """
             root_uid=${'$'}(/system/bin/id -u 2>/dev/null) || root_uid=-1
             root_mnt=${'$'}(/system/bin/readlink /proc/${'$'}${'$'}/ns/mnt 2>/dev/null) || root_mnt=
@@ -67,7 +67,9 @@ internal object RootShell {
             for root_tool in ${requiredTools.joinToString(" ")}; do
                 command -v "${'$'}root_tool" >/dev/null 2>&1 || root_missing="${'$'}root_missing ${'$'}root_tool"
             done
-            printf ${quote(format)} "${'$'}${'$'}" "${'$'}root_uid" "${'$'}root_mnt" "${'$'}root_caps" "${'$'}root_missing"
+            IFS= read -r root_stat < /proc/${'$'}${'$'}/stat || exit 125
+            (set -f; set -- ${'$'}{root_stat##*) }
+             printf ${quote(format)} "${'$'}${'$'}" "${'$'}{20:?}" "${'$'}root_uid" "${'$'}root_mnt" "${'$'}root_caps" "${'$'}root_missing")
         """.trimIndent()
     }
 

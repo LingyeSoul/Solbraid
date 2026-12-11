@@ -117,7 +117,7 @@ fun ProjectGroupHeader(
             Box(
                 modifier = Modifier
                     .size(30.dp)
-                    .clip(D.shape(8.dp))
+                    .clip(D.controlShape)
                     .background(if (isDefault) G.accentContainer else G.surfaceSubtle),
                 contentAlignment = Alignment.Center,
             ) {
@@ -159,7 +159,7 @@ fun ProjectGroupHeader(
             if (runtimeReady && isRealDir) {
                 IconButton(
                     onClick = onNewChat,
-                    modifier = Modifier.size(48.dp),
+                    modifier = Modifier.size(36.dp),
                 ) {
                     Icon(GaliaisIcons.Add, contentDescription = "在 ${projectDisplayName(path)} 新建会话", tint = G.accent, modifier = Modifier.size(17.dp))
                 }
@@ -172,7 +172,7 @@ fun ProjectGroupHeader(
                         color = G.inkMuted,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     )
-                    Hairline()
+                    MenuDivider()
                     if (runtimeReady) {
                         GaliaisMenuRow(title = "在此项目新建会话", icon = GaliaisIcons.Add, onClick = { menu = false; onNewChat() })
                         if (onOrchestrate != null) {
@@ -189,7 +189,7 @@ fun ProjectGroupHeader(
                         GaliaisMenuRow(title = "设为默认工作目录", icon = GaliaisIcons.Check, onClick = { menu = false; onSetDefault() })
                     }
                     if (canRemove && onRemove != null) {
-                        Hairline(Modifier.padding(vertical = 2.dp))
+                        MenuDivider()
                         GaliaisMenuRow(title = "从项目列表移除", icon = GaliaisIcons.Close, danger = true, onClick = { menu = false; onRemove() })
                     }
                 }

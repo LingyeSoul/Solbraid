@@ -38,6 +38,7 @@ class TerminalRenderSnapshot(
     /** 亚像素丝滑滚动预取的上方 1 行（位于 `firstAbsRow - 1`），无回滚时为 null。 */
     val preTopRow: TerminalRow? = null,
     val blocks: Map<Int, TerminalCommandBlock>,
+    val secretSpans: Map<Int, List<TerminalSecretSpan>>? = null,
 )
 
 /**
@@ -49,7 +50,7 @@ class TerminalRenderSnapshot(
 class SolbraidTerminalEngine(
     initialCols: Int = 80,
     initialRows: Int = 24,
-    private val onSendInput: (ByteArray) -> Unit,
+    onSendInput: (ByteArray) -> Unit = {},
     private val onSendResponse: (ByteArray) -> Unit = onSendInput,
     private val onResize: (cols: Int, rows: Int) -> Unit = { _, _ -> },
     private val onBell: () -> Unit = {},
@@ -59,6 +60,7 @@ class SolbraidTerminalEngine(
     private val onNotification: (title: String?, body: String) -> Unit = { _, _ -> },
     private val onCwdChanged: (String) -> Unit = {},
     private val onMediaRequest: (TerminalMediaRequest) -> Unit = {},
+    private val submitInput: (ByteArray) -> Boolean = { bytes -> onSendInput(bytes); true },
     private val schemeProvider: () -> TerminalColorScheme = { TerminalThemes.CASCADIA_DARK },
 ) {
     private val lock = Any()
@@ -168,7 +170,7 @@ class SolbraidTerminalEngine(
     }
 
     /** 读取当前视口（支持向上翻看 `scrollOffsetLines` 行历史）的无锁渲染快照。 */
-    fun captureViewport(scrollOffsetLines: Int): TerminalRenderSnapshot = synchronized(lock) {
+    fun captureViewport(scrollOffsetLines: Int, redact: Boolean = false): TerminalRenderSnapshot = synchronized(lock) {
         val sb = buffer.scrollbackSize
         val clampedOffset = scrollOffsetLines.coerceIn(0, sb)
         val firstAbs = (sb - clampedOffset).coerceAtLeast(0)
@@ -206,6 +208,7 @@ class SolbraidTerminalEngine(
             visibleRows = vis,
             preTopRow = preTop,
             blocks = blockMap,
+            secretSpans = if (redact) buffer.secretSpans(firstAbs - 1, firstAbs + rCount - 1) else null,
         )
     }
 
@@ -218,13 +221,13 @@ class SolbraidTerminalEngine(
 
     fun findNextPromptRow(afterAbsRow: Int): Int? = synchronized(lock) { buffer.findNextPromptRow(afterAbsRow) }
 
-    fun extractText(startAbsRow: Int, startCol: Int, endAbsRow: Int, endCol: Int): String =
-        synchronized(lock) { buffer.extractText(startAbsRow, startCol, endAbsRow, endCol) }
+    fun extractText(startAbsRow: Int, startCol: Int, endAbsRow: Int, endCol: Int, redact: Boolean = false): String =
+        synchronized(lock) { buffer.extractText(startAbsRow, startCol, endAbsRow, endCol, redact) }
 
-    fun extractAllVisible(scrollOffsetLines: Int): String = synchronized(lock) {
+    fun extractAllVisible(scrollOffsetLines: Int, redact: Boolean = false): String = synchronized(lock) {
         val sb = buffer.scrollbackSize
         val start = (sb - scrollOffsetLines.coerceIn(0, sb)).coerceAtLeast(0)
-        buffer.extractText(start, 0, start + buffer.rows - 1, buffer.cols - 1)
+        buffer.extractText(start, 0, start + buffer.rows - 1, buffer.cols - 1, redact)
     }
 
     fun extractBlockText(blockId: Int): String = synchronized(lock) { buffer.extractBlockText(blockId) }
@@ -243,25 +246,25 @@ class SolbraidTerminalEngine(
         buffer.hyperlinkAt(absRow, col)
     }
 
-    fun exportFullTranscript(): String = synchronized(lock) {
-        buffer.exportFullTranscript()
+    fun exportFullTranscript(redact: Boolean = false): String = synchronized(lock) {
+        buffer.exportFullTranscript(redact)
     }
 
-    fun sendKey(key: TerminalKey, ctrl: Boolean = false, alt: Boolean = false, shift: Boolean = false) {
+    fun sendKey(key: TerminalKey, ctrl: Boolean = false, alt: Boolean = false, shift: Boolean = false): Boolean {
         val seq = encodeKey(key, ctrl, alt, shift)
-        if (seq.isNotEmpty()) onSendInput(seq)
+        return seq.isEmpty() || submitInput(seq)
     }
 
-    fun sendChar(codePoint: Int, ctrl: Boolean = false, alt: Boolean = false) {
+    fun sendChar(codePoint: Int, ctrl: Boolean = false, alt: Boolean = false): Boolean {
         val bytes = encodeChar(codePoint, ctrl, alt)
-        if (bytes.isNotEmpty()) onSendInput(bytes)
+        return bytes.isEmpty() || submitInput(bytes)
     }
 
     /** 直接以 UTF-8 原始文本发送（用于输入法提交与 PSReadLine 预测补全，不包裹括号粘贴转义）。 */
-    fun sendText(text: String) {
-        if (text.isEmpty()) return
+    fun sendText(text: String): Boolean {
+        if (text.isEmpty()) return true
         val normalized = text.replace("\r\n", "\r").replace('\n', '\r')
-        onSendInput(normalized.toByteArray(Charsets.UTF_8))
+        return submitInput(normalized.toByteArray(Charsets.UTF_8))
     }
 
     fun sendPaste(text: String) {
@@ -274,14 +277,14 @@ class SolbraidTerminalEngine(
             .replace('\n', '\r')
         val bracketed = synchronized(lock) { buffer.bracketedPasteMode }
         val payload = if (bracketed) "\u001b[200~$safe\u001b[201~" else safe
-        onSendInput(payload.toByteArray(Charsets.UTF_8))
+        submitInput(payload.toByteArray(Charsets.UTF_8))
     }
 
     /** 发送 DECSET 1004 窗格焦点事件（仅在远端程序请求焦点报告时发送）。 */
     fun sendFocus(focused: Boolean) {
         val report = synchronized(lock) { buffer.focusReportingMode }
         if (report) {
-            onSendInput((if (focused) "\u001b[I" else "\u001b[O").toByteArray(Charsets.US_ASCII))
+            submitInput((if (focused) "\u001b[I" else "\u001b[O").toByteArray(Charsets.US_ASCII))
         }
     }
 
@@ -293,10 +296,10 @@ class SolbraidTerminalEngine(
         val r = row1Based.coerceAtLeast(1)
         if (sgr) {
             val suffix = if (pressed) 'M' else 'm'
-            onSendInput("\u001b[<$button;$c;$r$suffix".toByteArray(Charsets.US_ASCII))
+            submitInput("\u001b[<$button;$c;$r$suffix".toByteArray(Charsets.US_ASCII))
         } else if (c <= 223 && r <= 223) {
             val cb = ((if (pressed) button else 3) + 32).toByte()
-            onSendInput(byteArrayOf(0x1B, '['.code.toByte(), 'M'.code.toByte(), cb, (c + 32).toByte(), (r + 32).toByte()))
+            submitInput(byteArrayOf(0x1B, '['.code.toByte(), 'M'.code.toByte(), cb, (c + 32).toByte(), (r + 32).toByte()))
         }
     }
 

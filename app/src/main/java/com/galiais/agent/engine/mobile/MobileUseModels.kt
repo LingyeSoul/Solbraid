@@ -285,9 +285,33 @@ object MobileUseLogic {
         }
     }
 
+    /** WMS window identities for polling on devices without an accessibility connection. */
+    internal fun windowScopeFromDump(dump: String, displayId: Int): Set<Pair<Int, String>> {
+        val header = Regex("""(?m)^\s*Window #\d+ Window\{([0-9a-fA-F]{1,8})\b[^\n]*:""")
+        val headers = header.findAll(dump).toList()
+        val windows = mutableSetOf<Pair<Int, String>>()
+        for ((index, match) in headers.withIndex()) {
+            val block = dump.substring(match.range.last + 1, headers.getOrNull(index + 1)?.range?.first ?: dump.length)
+            val screen = Regex("""\bmDisplayId=(\d+)""").find(block)?.groupValues?.get(1)?.toIntOrNull()
+            check(screen != null) { "无法核验窗口所在屏幕" }
+            if (screen != displayId) continue
+            val surface = Regex("""\bmHasSurface=(true|false)\b""").find(block)?.groupValues?.get(1)
+            check(surface != null) { "无法核验窗口可见范围" }
+            if (surface == "false") continue
+            val pkg = Regex("""\bpackage=([a-zA-Z0-9_.]+)\b""").find(block)?.groupValues?.get(1)
+            check(!pkg.isNullOrEmpty()) { "无法核验窗口包名" }
+            windows += match.groupValues[1].toLong(16).toInt() to pkg
+        }
+        check(windows.isNotEmpty()) { "无法确认屏幕上的窗口集合" }
+        return windows
+    }
+
+    internal fun isUnknownPackage(pkg: String?): Boolean =
+        pkg.isNullOrBlank() || pkg.trim().equals("unknown", true) || pkg.trim().equals("null", true)
+
     fun isSensitivePackage(pkg: String?, customPackages: List<String> = emptyList()): Boolean {
         val clean = pkg?.trim()?.lowercase().orEmpty()
-        if (clean.isEmpty()) return false
+        if (isUnknownPackage(clean)) return true
         if (clean in DEFAULT_SENSITIVE_EXACT) return true
         if (customPackages.any { it.trim().equals(clean, ignoreCase = true) }) return true
         // 避免误伤 Solbraid 自身或普通系统启动器

@@ -6,8 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,6 +49,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.engine.FileDiff
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolButton
+import com.galiais.agent.ui.ds.SolButtonVariant
+import com.galiais.agent.ui.ds.SolSize
+import com.galiais.agent.ui.ds.SolTone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
@@ -127,116 +134,133 @@ fun DiffView(
         border = BorderStroke(D.borderWidth, if (largeOverwrite) G.warning.copy(alpha = 0.55f) else G.border),
     ) {
         Column {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .background(if (G.dark) G.surfaceElevated else G.surfaceSubtle)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                val badge = when (change.kind) { "add" -> "新增"; "delete" -> "删除"; else -> "修改" }
-                val kindFg = when (change.kind) { "add" -> G.success; "delete" -> G.danger; else -> G.accent }
-                val kindBg = when (change.kind) { "add" -> G.successTint; "delete" -> G.dangerTint; else -> G.accentContainer }
-                Icon(fileDiffIcon(change.kind), contentDescription = null, tint = kindFg, modifier = Modifier.size(13.5.dp))
-                TagPill(badge, fg = kindFg, bg = kindBg)
-                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                    if (dir.isNotEmpty()) {
+            val badge = when (change.kind) { "add" -> "新增"; "delete" -> "删除"; else -> "修改" }
+            val kindFg = when (change.kind) { "add" -> G.success; "delete" -> G.danger; else -> G.accent }
+            val kindBg = when (change.kind) { "add" -> G.successTint; "delete" -> G.dangerTint; else -> G.accentContainer }
+            val headerBg = if (G.dark) G.surfaceElevated else G.surfaceSubtle
+            val hasActions = (promptSender != null && parsed.size > 0) ||
+                (isRealFilePath && diffActions?.onOpenInEditor != null && change.kind != "delete") ||
+                (isRealFilePath && diffActions?.onRevertFile != null) ||
+                change.diff.isNotBlank()
+
+            Column(Modifier.fillMaxWidth().background(headerBg)) {
+                // 第一行：文件类型 + 文件路径（始终拥有充足水平空间）+ 增删行数徽章
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(fileDiffIcon(change.kind), contentDescription = null, tint = kindFg, modifier = Modifier.size(13.5.dp))
+                    TagPill(badge, fg = kindFg, bg = kindBg)
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        if (dir.isNotEmpty()) {
+                            Text(
+                                dir,
+                                fontFamily = Mono,
+                                fontSize = 10.5.sp,
+                                color = G.inkSubtle,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
                         Text(
-                            dir,
+                            fileName,
                             fontFamily = Mono,
-                            fontSize = 10.5.sp,
-                            color = G.inkSubtle,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = G.ink,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
                         )
                     }
-                    Text(
-                        fileName,
-                        fontFamily = Mono,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = G.ink,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (added > 0) {
-                    Text(
-                        "+$added",
-                        fontFamily = Mono,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = addedInk,
-                        modifier = Modifier
-                            .clip(D.shape(5.dp))
-                            .background(addedBg)
-                            .padding(horizontal = 5.dp, vertical = 1.dp),
-                    )
-                }
-                if (removed > 0) {
-                    Text(
-                        "-$removed",
-                        fontFamily = Mono,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = removedInk,
-                        modifier = Modifier
-                            .clip(D.shape(5.dp))
-                            .background(removedBg)
-                            .padding(horizontal = 5.dp, vertical = 1.dp),
-                    )
-                }
-                if (promptSender != null && parsed.size > 0) {
-                    TagPill(
-                        text = if (rowComments.isNotEmpty()) "批注 ${rowComments.size}" else if (reviewMode) "批注中" else "批注",
-                        fg = if (reviewMode || rowComments.isNotEmpty()) G.accent else G.inkMuted,
-                        bg = if (reviewMode || rowComments.isNotEmpty()) G.accentContainer else G.surface,
-                        border = if (reviewMode || rowComments.isNotEmpty()) null else G.border,
-                        onClick = { reviewMode = !reviewMode; if (!reviewMode) activeCommentRow = null },
-                    )
-                }
-                if (isRealFilePath && diffActions?.onOpenInEditor != null && change.kind != "delete") {
-                    Row(
-                        modifier = Modifier
-                            .clip(D.shape(5.dp))
-                            .clickable { diffActions.onOpenInEditor.invoke(change.path, firstLine) }
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Icon(GaliaisIcons.Edit, contentDescription = "编辑文件", tint = G.accent, modifier = Modifier.size(11.5.dp))
-                        Text("编辑", fontSize = 10.5.sp, color = G.accent, fontWeight = FontWeight.Medium)
+                    if (added > 0) {
+                        Text(
+                            "+$added",
+                            fontFamily = Mono,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = addedInk,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .clip(D.shape(5.dp))
+                                .background(addedBg)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                    if (removed > 0) {
+                        Text(
+                            "-$removed",
+                            fontFamily = Mono,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = removedInk,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .clip(D.shape(5.dp))
+                                .background(removedBg)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
                     }
                 }
-                if (isRealFilePath && diffActions?.onRevertFile != null) {
+                // 第二行：独立轻量操作条（批注 / 编辑 / 撤回 / 复制），可横向滚动防窄屏挤压，杜绝文字竖排或被挤出屏幕
+                if (hasActions) {
+                    Hairline()
                     Row(
                         modifier = Modifier
-                            .clip(D.shape(5.dp))
-                            .clickable { diffActions.onRevertFile.invoke(change.path) }
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(GaliaisIcons.Undo, contentDescription = "撤回单文件", tint = G.warning, modifier = Modifier.size(11.5.dp))
-                        Text("撤回", fontSize = 10.5.sp, color = G.warning, fontWeight = FontWeight.Medium)
-                    }
-                }
-                if (change.diff.isNotBlank()) {
-                    Row(
-                        modifier = Modifier.clip(D.shape(5.dp)).clickable {
-                            scope.launch {
-                                clipboard.setClipEntry(ClipData.newPlainText("diff", change.diff).toClipEntry())
-                                copied = true
-                            }
-                        }.padding(horizontal = 4.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Icon(if (copied) GaliaisIcons.Check else GaliaisIcons.Copy, contentDescription = null, tint = if (copied) G.success else G.inkMuted, modifier = Modifier.size(11.5.dp))
-                        Text(if (copied) "已复制" else "复制", fontSize = 10.5.sp, color = if (copied) G.success else G.inkMuted)
+                        if (promptSender != null && parsed.size > 0) {
+                            DiffHeaderActionChip(
+                                label = if (rowComments.isNotEmpty()) "批注 ${rowComments.size}" else if (reviewMode) "批注中" else "批注",
+                                icon = GaliaisIcons.Quote,
+                                fg = if (reviewMode || rowComments.isNotEmpty()) G.accent else G.inkMuted,
+                                bg = if (reviewMode || rowComments.isNotEmpty()) G.accentContainer else G.surface,
+                                onClick = { reviewMode = !reviewMode; if (!reviewMode) activeCommentRow = null },
+                            )
+                        }
+                        if (isRealFilePath && diffActions?.onOpenInEditor != null && change.kind != "delete") {
+                            DiffHeaderActionChip(
+                                label = "编辑",
+                                icon = GaliaisIcons.Edit,
+                                fg = G.accent,
+                                bg = G.surface,
+                                onClick = { diffActions.onOpenInEditor.invoke(change.path, firstLine) },
+                            )
+                        }
+                        if (isRealFilePath && diffActions?.onRevertFile != null) {
+                            DiffHeaderActionChip(
+                                label = "撤回",
+                                icon = GaliaisIcons.Undo,
+                                fg = G.warning,
+                                bg = G.surface,
+                                onClick = { diffActions.onRevertFile.invoke(change.path) },
+                            )
+                        }
+                        if (change.diff.isNotBlank()) {
+                            DiffHeaderActionChip(
+                                label = if (copied) "已复制" else "复制",
+                                icon = if (copied) GaliaisIcons.Check else GaliaisIcons.Copy,
+                                fg = if (copied) G.success else G.inkMuted,
+                                bg = if (copied) G.successTint else G.surface,
+                                onClick = {
+                                    scope.launch {
+                                        clipboard.setClipEntry(ClipData.newPlainText("diff", change.diff).toClipEntry())
+                                        copied = true
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -400,18 +424,37 @@ fun DiffView(
                             colors = galiaisTextFieldColors(),
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
+                        SolActionStrip(spacing = 6.dp) {
                             if (existingNote != null) {
-                                SecondaryPillButton("删除", danger = true, onClick = {
-                                    rowComments.remove(row)
-                                    activeCommentRow = null
-                                })
+                                SolButton(
+                                    text = "删除",
+                                    onClick = {
+                                        rowComments.remove(row)
+                                        activeCommentRow = null
+                                    },
+                                    variant = SolButtonVariant.Tonal,
+                                    tone = SolTone.Danger,
+                                    size = SolSize.Sm,
+                                )
                             }
-                            SecondaryPillButton("取消", onClick = { activeCommentRow = null })
-                            PrimaryPillButton("保存批注", enabled = commentDraft.isNotBlank(), onClick = {
-                                rowComments[row] = "$lineLabel (${line.text.trim().take(60)})" to commentDraft.trim()
-                                activeCommentRow = null
-                            })
+                            SolButton(
+                                text = "取消",
+                                onClick = { activeCommentRow = null },
+                                variant = SolButtonVariant.Tonal,
+                                tone = SolTone.Neutral,
+                                size = SolSize.Sm,
+                            )
+                            SolButton(
+                                text = "保存批注",
+                                enabled = commentDraft.isNotBlank(),
+                                onClick = {
+                                    rowComments[row] = "$lineLabel (${line.text.trim().take(60)})" to commentDraft.trim()
+                                    activeCommentRow = null
+                                },
+                                variant = SolButtonVariant.Solid,
+                                tone = SolTone.Accent,
+                                size = SolSize.Sm,
+                            )
                         }
                     }
                 }
@@ -436,8 +479,8 @@ fun DiffView(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("已添加 ${rowComments.size} 条行级批注", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = G.accent, modifier = Modifier.weight(1f))
-                    PrimaryPillButton("发送给 Agent", onClick = {
+                    Text("已添加 ${rowComments.size} 条行级批注", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = G.accent, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    CompactActionButton("发送给 Agent", primary = true, onClick = {
                         val msg = buildString {
                             append("请根据以下针对 `${change.path}` 的行级代码评审意见进行修改：\n")
                             rowComments.toSortedMap().values.forEach { (loc, note) ->
@@ -470,6 +513,38 @@ fun DiffView(
                 }
             }
             if (parsed.size == 0) Text("（没有可显示的改动内容）", fontSize = 12.sp, color = G.inkMuted, modifier = Modifier.padding(10.dp))
+        }
+    }
+}
+
+@Composable
+private fun DiffHeaderActionChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    fg: Color,
+    bg: Color,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = D.shape(6.dp),
+        color = bg,
+        border = BorderStroke(D.hairline, G.border.copy(alpha = 0.7f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(11.5.dp))
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = fg,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }

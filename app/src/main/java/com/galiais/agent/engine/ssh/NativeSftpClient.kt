@@ -1,6 +1,16 @@
 package com.galiais.agent.engine.ssh
 
-import com.galiais.agent.engine.SftpTextDocument
+import java.io.IOException
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import com.galiais.agent.engine.SshHostConfig
 import com.galiais.agent.engine.SshRemoteEntry
 import com.jcraft.jsch.ChannelSftp
@@ -21,6 +31,86 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal class SftpIdleTimer(private val mutex: Mutex) {
+    @Volatile private var timer: Job? = null
+    private var lastUsedNs = 0L
+
+    fun cancel() { timer?.cancel() }
+
+    // Called while holding the request mutex, after the final operation or retry finishes.
+    fun arm(scope: CoroutineScope, timeoutMs: Long, close: () -> Unit) {
+        cancel()
+        lastUsedNs = System.nanoTime()
+        timer = scope.launch {
+            delay(timeoutMs)
+            mutex.withLock {
+                if (System.nanoTime() - lastUsedNs >= timeoutMs * 1_000_000L) close()
+            }
+        }
+    }
+}
+
+internal const val TEXT_LIMIT = 4 * 1024 * 1024
+
+internal class LimitedOutput(private val sink: OutputStream, private val limit: Int = TEXT_LIMIT) : OutputStream() {
+    private var received = 0
+    override fun write(b: Int) {
+        if (received >= limit) throw IOException("远端文本超过读取上限")
+        sink.write(b)
+        received++
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (len > limit - received) throw IOException("远端文本超过读取上限")
+        sink.write(b, off, len)
+        received += len
+    }
+}
+
+internal fun remoteRevision(receive: (OutputStream) -> Unit): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    receive(LimitedOutput(object : OutputStream() {
+        override fun write(b: Int) = digest.update(b.toByte())
+        override fun write(b: ByteArray, off: Int, len: Int) = digest.update(b, off, len)
+    }))
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+internal class SftpRevisionConflict(message: String) : IOException(message)
+
+internal fun verifyRevision(expected: String, actual: String?) {
+    if (actual == null) throw SftpRevisionConflict("修订冲突：目标已被远端删除")
+    if (actual != expected) throw SftpRevisionConflict("修订冲突：远端文件已修改，请重新读取")
+}
+
+data class SftpEncoding(val charset: Charset, val bom: ByteArray = byteArrayOf()) {
+    fun encode(text: String): ByteArray {
+        val data = charset.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).encode(CharBuffer.wrap(text))
+        return bom + ByteArray(data.remaining()).also { data.get(it) }
+    }
+}
+
+data class SftpEditorDocument(val content: String, val revision: String, val encoding: SftpEncoding?,
+                              val undecidedBytes: ByteArray? = null)
+
+internal fun decodeRemoteText(bytes: ByteArray, revision: String, choice: Charset? = null): SftpEditorDocument {
+    val marked = listOf("UTF-32LE" to byteArrayOf(-1,-2,0,0), "UTF-32BE" to byteArrayOf(0,0,-2,-1),
+        "UTF-8" to byteArrayOf(-17,-69,-65), "UTF-16LE" to byteArrayOf(-1,-2), "UTF-16BE" to byteArrayOf(-2,-1))
+        .firstOrNull { (_, mark) -> bytes.size >= mark.size && mark.indices.all { bytes[it] == mark[it] } }
+    val bom = marked?.second ?: byteArrayOf()
+    val charset = choice ?: marked?.first?.let { Charset.forName(it) } ?: Charsets.UTF_8
+    val format = SftpEncoding(charset, bom)
+    try {
+        val decoded = charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes, bom.size, bytes.size - bom.size)).toString()
+        if ((marked != null || choice != null || '\u0000' !in decoded) && format.encode(decoded).contentEquals(bytes))
+            return SftpEditorDocument(decoded, revision, format)
+    } catch (_: java.nio.charset.CharacterCodingException) { /* Offer a reversible preview below. */ }
+    require(choice == null) { "所选编码不能无损往返原文件" }
+    return SftpEditorDocument(bytes.toString(Charsets.ISO_8859_1), revision, null, bytes)
+}
+
 /**
  * 原生连接复用 SFTP 客户端（基于 JSch `ChannelSftp`）：
  * - 每台主机维护 1 条持久化复用连接（5 分钟空闲自动回收、断线自动无感重连、关闭后严防僵尸重连）；
@@ -28,99 +118,63 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class NativeSftpClient(
     private val sshEngine: NativeSshEngine,
+    private val idleTimeoutMs: Long = 300_000,
 ) {
     private class PooledChannel(
         val mutex: Mutex = Mutex(),
         val closed: AtomicBoolean = AtomicBoolean(false),
         @Volatile var handle: NativeSshSessionHandle? = null,
         @Volatile var sftp: ChannelSftp? = null,
-        var lastUsedMs: Long = 0L,
+        val idle: SftpIdleTimer = SftpIdleTimer(mutex),
     )
 
+    private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pool = ConcurrentHashMap<String, PooledChannel>()
     private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
 
     private suspend fun <T> withChannel(
         host: SshHostConfig,
         allHosts: List<SshHostConfig>,
+        retryOnDisconnect: Boolean = true,
         block: (ChannelSftp) -> T,
     ): T = withContext(Dispatchers.IO) {
         val entry = pool.computeIfAbsent(host.id) { PooledChannel() }
         entry.mutex.withLock {
             if (entry.closed.get()) throw CancellationException("SFTP 连接已关闭")
-            val now = System.currentTimeMillis()
-            val alive = entry.handle?.session?.isConnected == true && entry.sftp?.isConnected == true
-            if (!alive || now - entry.lastUsedMs > 5 * 60_000L) {
+            entry.idle.cancel()
+            fun disconnect() {
                 runCatching { entry.sftp?.disconnect() }
                 runCatching { entry.handle?.close() }
+                entry.sftp = null
+                entry.handle = null
+            }
+            suspend fun channel(): ChannelSftp {
+                if (entry.closed.get()) throw CancellationException("SFTP 连接已关闭")
+                entry.sftp?.takeIf { it.isConnected && entry.handle?.session?.isConnected == true }?.let { return it }
+                disconnect()
                 val handle = sshEngine.openSession(host, allHosts, interactive = true, timeoutMs = 15_000)
-                if (entry.closed.get()) {
-                    handle.close()
-                    throw CancellationException("SFTP 连接已关闭")
-                }
-                val ch = handle.session.openChannel("sftp") as ChannelSftp
+                entry.handle = handle
                 try {
+                    val ch = handle.session.openChannel("sftp") as ChannelSftp
+                    entry.sftp = ch
                     ch.connect(12_000)
+                    if (entry.closed.get()) throw CancellationException("SFTP 连接已关闭")
+                    return ch
                 } catch (e: Exception) {
-                    runCatching { ch.disconnect() }
-                    runCatching { handle.close() }
+                    disconnect()
                     throw e
                 }
-                if (entry.closed.get()) {
-                    runCatching { ch.disconnect() }
-                    runCatching { handle.close() }
-                    throw CancellationException("SFTP 连接已关闭")
-                }
-                entry.handle = handle
-                entry.sftp = ch
-                if (entry.closed.get()) {
-                    entry.sftp = null
-                    entry.handle = null
-                    runCatching { ch.disconnect() }
-                    runCatching { handle.close() }
-                    throw CancellationException("SFTP 连接已关闭")
-                }
             }
-            entry.lastUsedMs = System.currentTimeMillis()
             try {
-                block(entry.sftp!!)
-            } catch (e: Exception) {
-                if (entry.closed.get() || e is CancellationException) throw e
-                // 若连接在中途断开，关闭旧通道后自动重连一次
-                if (entry.handle?.session?.isConnected != true || entry.sftp?.isConnected != true) {
-                    runCatching { entry.sftp?.disconnect() }
-                    runCatching { entry.handle?.close() }
-                    if (entry.closed.get()) throw CancellationException("SFTP 连接已关闭")
-                    val handle = sshEngine.openSession(host, allHosts, interactive = true, timeoutMs = 15_000)
-                    if (entry.closed.get()) {
-                        handle.close()
-                        throw CancellationException("SFTP 连接已关闭")
-                    }
-                    val ch = handle.session.openChannel("sftp") as ChannelSftp
-                    try {
-                        ch.connect(12_000)
-                    } catch (e: Exception) {
-                        runCatching { ch.disconnect() }
-                        runCatching { handle.close() }
-                        throw e
-                    }
-                    if (entry.closed.get()) {
-                        runCatching { ch.disconnect() }
-                        runCatching { handle.close() }
-                        throw CancellationException("SFTP 连接已关闭")
-                    }
-                    entry.handle = handle
-                    entry.sftp = ch
-                    if (entry.closed.get()) {
-                        entry.sftp = null
-                        entry.handle = null
-                        runCatching { ch.disconnect() }
-                        runCatching { handle.close() }
-                        throw CancellationException("SFTP 连接已关闭")
-                    }
-                    entry.lastUsedMs = System.currentTimeMillis()
-                    block(ch)
-                } else throw e
+                val current = channel()
+                try { block(current) } catch (e: Exception) {
+                    if (!retryOnDisconnect || e is CancellationException || current.isConnected &&
+                        entry.handle?.session?.isConnected == true) throw e
+                    disconnect()
+                    block(channel())
+                }
+            } finally {
+                if (!entry.closed.get()) entry.idle.arm(idleScope, idleTimeoutMs, ::disconnect)
             }
         }
     }
@@ -128,6 +182,7 @@ class NativeSftpClient(
     fun closeHost(hostId: String) {
         pool.remove(hostId)?.let { entry ->
             entry.closed.set(true)
+            entry.idle.cancel()
             runCatching { entry.sftp?.disconnect() }
             runCatching { entry.handle?.close() }
         }
@@ -174,14 +229,14 @@ class NativeSftpClient(
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
-    suspend fun readText(host: SshHostConfig, allHosts: List<SshHostConfig>, remotePath: String): SftpTextDocument =
+    suspend fun readText(host: SshHostConfig, allHosts: List<SshHostConfig>, remotePath: String): SftpEditorDocument =
         withChannel(host, allHosts) { sftp ->
-            val stat = sftp.stat(remotePath)
-            require(stat.size <= 4L * 1024 * 1024) { "远端文本文件超过 4 MB，请下载后在本地编辑器打开" }
-            val baos = ByteArrayOutputStream(stat.size.toInt().coerceAtLeast(256))
-            sftp.get(remotePath, baos)
-            val bytes = baos.toByteArray()
-            SftpTextDocument(bytes.toString(Charsets.UTF_8), sha256Hex(bytes))
+            val path = literalPath(remotePath)
+            require(sftp.stat(path).size <= TEXT_LIMIT) { "远端文本文件超过 4 MiB" }
+            val output = ByteArrayOutputStream()
+            sftp.get(path, LimitedOutput(output))
+            val bytes = output.toByteArray()
+            decodeRemoteText(bytes, sha256Hex(bytes))
         }
 
     suspend fun writeText(
@@ -190,50 +245,36 @@ class NativeSftpClient(
         remotePath: String,
         content: String,
         expectedRevision: String,
-    ): String = withChannel(host, allHosts) { sftp ->
+        encoding: SftpEncoding,
+    ): String = withChannel(host, allHosts, retryOnDisconnect = false) { sftp ->
+        val path = literalPath(remotePath)
+        val bytes = encoding.encode(content)
+        require(bytes.size <= TEXT_LIMIT) { "远端文本文件超过 4 MiB" }
         var origMode: Int? = null
-        if (expectedRevision.isNotBlank()) {
-            val currentBaos = ByteArrayOutputStream()
-            var exists = true
-            try {
-                val stat = sftp.stat(remotePath)
+        fun checkTarget() {
+            val revision = try {
+                val stat = sftp.stat(path)
                 origMode = stat.permissions and 0xFFF
-                require(stat.size <= 4L * 1024 * 1024) { "远端文本文件超过 4 MB，无法直接覆写保存" }
-                sftp.get(remotePath, currentBaos)
+                if (expectedRevision.isBlank()) return
+                remoteRevision { sftp.get(path, it) }
             } catch (e: com.jcraft.jsch.SftpException) {
-                if (e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) exists = false
-                else throw e
+                if (e.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) throw e
+                null
             }
-            if (exists) {
-                val currentBytes = currentBaos.toByteArray()
-                if (sha256Hex(currentBytes) != expectedRevision) {
-                    error("远端文件已被其他进程修改，请先「重新读取」后再保存")
-                }
-            }
-        } else {
-            origMode = runCatching { sftp.stat(remotePath).permissions and 0xFFF }.getOrNull()
+            if (expectedRevision.isNotBlank()) verifyRevision(expectedRevision, revision)
         }
-        val bytes = content.toByteArray(Charsets.UTF_8)
-        val parent = remotePath.trimEnd('/').substringBeforeLast('/', "")
-        val leaf = remotePath.trimEnd('/').substringAfterLast('/')
-        val tmpPath = "${if (parent.isEmpty()) "" else parent}/.${leaf}.solbraid.${UUID.randomUUID().toString().take(8)}.tmp"
+        val tmpPath = literalPath(remotePath.substringBeforeLast('/', ".") + "/.solbraid-edit-" + UUID.randomUUID() + ".part")
+        checkTarget()
         var stagedOk = false
         try {
             sftp.put(ByteArrayInputStream(bytes), tmpPath, ChannelSftp.OVERWRITE)
             origMode?.let { mode -> runCatching { sftp.chmod(mode, tmpPath) } }
-            // JSch ChannelSftp.rename 会在服务端支持 posix-rename@openssh.com 时自动使用原子重命名；否则回退直接覆盖写
-            val renamed = runCatching {
-                sftp.rename(tmpPath, remotePath)
-                true
-            }.getOrDefault(false)
-            if (renamed) {
-                stagedOk = true
-            } else {
-                sftp.put(ByteArrayInputStream(bytes), remotePath, ChannelSftp.OVERWRITE)
-                origMode?.let { mode -> runCatching { sftp.chmod(mode, remotePath) } }
-                runCatching { sftp.rm(tmpPath) }
-                stagedOk = true
+            check(sftp.stat(tmpPath).size == bytes.size.toLong()) { "上传字节数不完整" }
+            checkTarget()
+            try { sftp.rename(tmpPath, path) } catch (e: com.jcraft.jsch.SftpException) {
+                throw IOException("无法原子替换远端文件（SFTP 状态 ${e.id}）", e)
             }
+            stagedOk = true
         } finally {
             if (!stagedOk) runCatching { sftp.rm(tmpPath) }
         }
@@ -252,9 +293,16 @@ class NativeSftpClient(
             var cur = if (absolute) "" else "."
             for (part in parts) {
                 cur = if (cur.isEmpty()) "/$part" else "$cur/$part"
-                val exists = runCatching { sftp.stat(cur).isDir }.getOrDefault(false)
-                if (!exists) {
-                    runCatching { sftp.mkdir(cur) }
+                val path = literalPath(cur)
+                try {
+                    check(sftp.stat(path).isDir) { "远端路径不是目录：$cur" }
+                } catch (missing: com.jcraft.jsch.SftpException) {
+                    if (missing.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) throw missing
+                    try {
+                        sftp.mkdir(cur)
+                    } catch (failure: com.jcraft.jsch.SftpException) {
+                        if (!runCatching { sftp.stat(path).isDir }.getOrDefault(false)) throw failure
+                    }
                 }
             }
         }
@@ -304,9 +352,10 @@ class NativeSftpClient(
         remoteDir: String,
         cancelled: AtomicBoolean = AtomicBoolean(false),
         onProgress: (percent: Int) -> Unit = {},
-    ): String = withChannel(host, allHosts) { sftp ->
+    ): String = withChannel(host, allHosts, retryOnDisconnect = false) { sftp ->
         require(localFile.isFile && localFile.canRead()) { "本地文件不可读：${localFile.path}" }
-        val total = localFile.length().coerceAtLeast(1L)
+        val expectedSize = localFile.length()
+        val total = expectedSize.coerceAtLeast(1L)
         val dest = "${remoteDir.trimEnd('/')}/${localFile.name}"
         var transferred = 0L
         var lastPct = -1
@@ -321,8 +370,29 @@ class NativeSftpClient(
             }
             override fun end() { if (!cancelled.get()) onProgress(100) }
         }
-        sftp.put(localFile.absolutePath, dest, monitor, ChannelSftp.OVERWRITE)
-        if (cancelled.get()) throw CancellationException("用户已取消上传")
+        val part = literalPath(remoteDir.trimEnd('/') + "/.solbraid-ul-" + UUID.randomUUID() + ".part")
+        val target = literalPath(dest)
+        val mode = try {
+            val attrs = sftp.lstat(target)
+            check(attrs.isReg) { "上传目标必须是普通文件" }
+            attrs.permissions and 0x1FF
+        } catch (e: com.jcraft.jsch.SftpException) {
+            if (e.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) throw e
+            null
+        }
+        try {
+            if (cancelled.get()) throw CancellationException("用户已取消上传")
+            localFile.inputStream().use { sftp.put(it, part, monitor, ChannelSftp.OVERWRITE) }
+            if (cancelled.get()) throw CancellationException("用户已取消上传")
+            check(sftp.stat(part).size == expectedSize && transferred == expectedSize) { "上传字节数不完整" }
+            mode?.let { sftp.chmod(it, part) }
+            if (cancelled.get()) throw CancellationException("用户已取消上传")
+            sftp.rename(part, target)
+        } catch (e: Exception) {
+            runCatching { sftp.rm(part) }
+            if (cancelled.get()) throw CancellationException("用户已取消上传")
+            throw e
+        }
         dest
     }
 
@@ -334,8 +404,9 @@ class NativeSftpClient(
         cancelled: AtomicBoolean = AtomicBoolean(false),
         onProgress: (percent: Int) -> Unit = {},
     ): File = withChannel(host, allHosts) { sftp ->
-        localFile.parentFile?.mkdirs()
-        val total = runCatching { sftp.stat(remotePath).size }.getOrDefault(1L).coerceAtLeast(1L)
+        val source = literalPath(remotePath)
+        val expectedSize = sftp.stat(source).size
+        val total = expectedSize.coerceAtLeast(1L)
         var transferred = 0L
         var lastPct = -1
         val monitor = object : SftpProgressMonitor {
@@ -349,19 +420,38 @@ class NativeSftpClient(
             }
             override fun end() { if (!cancelled.get()) onProgress(100) }
         }
-        try {
-            sftp.get(remotePath, localFile.absolutePath, monitor)
-        } catch (e: Exception) {
-            if (cancelled.get()) {
-                runCatching { localFile.delete() }
-                throw CancellationException("用户已取消下载")
+        commitDownload(localFile, expectedSize, cancelled) { part ->
+            part.outputStream().use { output ->
+                sftp.get(source, output, monitor)
+                output.fd.sync()
             }
-            throw e
         }
-        if (cancelled.get()) {
-            runCatching { localFile.delete() }
-            throw CancellationException("用户已取消下载")
-        }
-        localFile
+    }
+}
+
+internal fun commitDownload(
+    destination: File,
+    expectedSize: Long,
+    cancelled: AtomicBoolean,
+    download: (File) -> Unit,
+): File {
+    val parent = requireNotNull(destination.absoluteFile.parentFile)
+    check(parent.isDirectory || parent.mkdirs()) { "无法创建下载目录" }
+    val part = File.createTempFile(".solbraid-dl-", ".part", parent)
+    try {
+        if (cancelled.get()) throw CancellationException("用户已取消下载")
+        download(part)
+        if (cancelled.get()) throw CancellationException("用户已取消下载")
+        check(part.length() == expectedSize) { "下载字节数不完整" }
+        java.nio.file.Files.move(
+            part.toPath(), destination.toPath(),
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        )
+        return destination
+    } catch (e: Exception) {
+        if (cancelled.get()) throw CancellationException("用户已取消下载")
+        throw e
+    } finally {
+        part.delete()
     }
 }

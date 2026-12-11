@@ -39,7 +39,9 @@ export function parseLastHttpResponseHeaders(rawText) {
       lastBlock = block;
     }
   }
-  const rangeMatch = lastBlock.match(/^content-range:\s*bytes\s+(\d+)-(\d+)\/(\d+|\*)/im);
+  const rangeLines = lastBlock.split(/\r?\n/).filter(line => /^content-range:/i.test(line));
+  const rangeMatch = rangeLines.length === 1 &&
+    /^content-range:[ \t]*bytes[ \t]+(\d+)-(\d+)\/(\d+|\*)[ \t]*$/i.exec(rangeLines[0]);
   const lenMatch = lastBlock.match(/^content-length:\s*(\d+)/im);
   const acceptRanges = /^accept-ranges:\s*bytes\b/im.test(lastBlock);
   return {
@@ -108,10 +110,11 @@ async function appendFileContents(srcPath, destPath) {
   await pipeline(createReadStream(srcPath), createWriteStream(destPath, {flags: "a", mode: 0o600}));
 }
 
-function spawnTracked(cmd, args, options, owned, globalChildren) {
+function spawnTracked(cmd, args, options, owned, globalChildren, rangeChildren) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {stdio: ["ignore", "pipe", "pipe"], ...options});
     globalChildren?.add(child);
+    rangeChildren?.add(child);
     owned?.children?.add(child);
     if (owned && !owned.child) owned.child = child;
     let stdout = "", stderr = "";
@@ -127,6 +130,7 @@ function spawnTracked(cmd, args, options, owned, globalChildren) {
     child.once("error", err => {
       if (timer) clearTimeout(timer);
       globalChildren?.delete(child);
+      rangeChildren?.delete(child);
       owned?.children?.delete(child);
       if (owned?.child === child) owned.child = null;
       reject(err);
@@ -134,6 +138,7 @@ function spawnTracked(cmd, args, options, owned, globalChildren) {
     child.once("close", (code, signalName) => {
       if (timer) clearTimeout(timer);
       globalChildren?.delete(child);
+      rangeChildren?.delete(child);
       owned?.children?.delete(child);
       if (owned?.child === child) owned.child = null;
       resolve({code, signal: signalName, stdout, stderr});
@@ -167,7 +172,7 @@ async function probeRangeSupport({curlBin, url, baseCurlArgs, env, owned, global
     ], {env, timeout: 25_000}, owned, globalChildren);
     if (res.code !== 0) return {supported: false, totalSize: null};
     const hdr = parseLastHttpResponseHeaders(await fs.readFile(hdrFile, "utf8").catch(() => ""));
-    if (hdr.status === 206 && hdr.totalSize && hdr.totalSize > 0) {
+    if (hdr.status === 206 && hdr.rangeStart === 0 && hdr.rangeEnd === 0 && Number.isSafeInteger(hdr.totalSize) && hdr.totalSize > 0) {
       return {supported: true, totalSize: hdr.totalSize};
     }
     return {supported: false, totalSize: hdr.contentLength || null};
@@ -176,9 +181,16 @@ async function probeRangeSupport({curlBin, url, baseCurlArgs, env, owned, global
   }
 }
 
+export async function mergeSegments(segments, destination, signal) {
+  async function* contents() {
+    for (const {segFile} of segments) yield* createReadStream(segFile);
+  }
+  await pipeline(contents(), createWriteStream(destination, {mode: 0o600}), {signal});
+}
+
 async function downloadParallelRanges({
   curlBin, urls, file, totalSize, cacheDir, baseCurlArgs, env,
-  owned, globalChildren, checkCancelled, onProgress, onDetail,
+  owned, globalChildren, checkCancelled, onProgress, onDetail, signal,
 }) {
   const prefix = cachePrefix(file);
   const segCount = Math.min(PARALLEL_STREAMS, Math.max(2, Math.floor(totalSize / (2 * 1024 * 1024))));
@@ -201,10 +213,10 @@ async function downloadParallelRanges({
   // 校验已有分片缓存，越界则清空该分片，合法则直接续传
   const metaPath = path.join(cacheDir, `${prefix}.meta.json`);
   const prevMeta = await fs.readFile(metaPath, "utf8").then(JSON.parse).catch(() => null);
-  const metaMatches = prevMeta?.totalSize === totalSize && prevMeta?.segCount === segments.length && prevMeta?.digest === file.digest;
+  const metaMatches = prevMeta?.rangeVersion === 2 && prevMeta.totalSize === totalSize && prevMeta?.segCount === segments.length && prevMeta?.digest === file.digest;
   if (!metaMatches) {
     for (const seg of segments) await fs.rm(seg.segFile, {force: true}).catch(() => {});
-    await fs.writeFile(metaPath, JSON.stringify({totalSize, segCount: segments.length, digest: file.digest}), {mode: 0o600});
+    await fs.writeFile(metaPath, JSON.stringify({rangeVersion: 2, totalSize, segCount: segments.length, digest: file.digest}), {mode: 0o600});
   }
   for (const seg of segments) {
     const st = await fs.stat(seg.segFile).catch(() => null);
@@ -214,7 +226,8 @@ async function downloadParallelRanges({
 
   let urlIndex = 0;
   let mirrorFailures = 0;
-  let fallbackSingleStream = false;
+  const rangeChildren = new Set();
+  const rangeStop = new AbortController();
   let tracking = false;
   const reportBytes = async () => {
     if (tracking) return;
@@ -242,7 +255,7 @@ async function downloadParallelRanges({
     let consecutiveFailures = 0;
     for (let attempt = 0; attempt < maxTotalAttempts; attempt++) {
       checkCancelled();
-      if (fallbackSingleStream) return;
+      if (rangeStop.signal.aborted) return;
       if (seg.have >= seg.length) return;
       const rangeStart = seg.start + seg.have;
       const remaining = seg.length - seg.have;
@@ -265,7 +278,8 @@ async function downloadParallelRanges({
       ];
       let res;
       try {
-        res = await spawnTracked(curlBin, args, {env, timeout: 1_830_000}, owned, globalChildren);
+        if (rangeStop.signal.aborted) return;
+        res = await spawnTracked(curlBin, args, {env, timeout: 1_830_000}, owned, globalChildren, rangeChildren);
       } finally {
         seg.activeChunk = null;
       }
@@ -274,26 +288,21 @@ async function downloadParallelRanges({
       const chunkStat = await fs.stat(chunkFile).catch(() => null);
       const gotBytes = chunkStat?.isFile() ? chunkStat.size : 0;
 
-      // 只要服务器返回 206 且 Content-Range 起始偏移严格对齐，即使中途断流也立即落盘保留已收字节！
-      const verifiedRange = hdr.status === 206 && (hdr.rangeStart === null || hdr.rangeStart === rangeStart);
-      if (verifiedRange && gotBytes > 0 && gotBytes <= remaining) {
-        await appendFileContents(chunkFile, seg.segFile);
+      const verifiedRange = hdr.status === 206 && hdr.rangeStart === rangeStart &&
+        hdr.rangeEnd === seg.end && hdr.totalSize === totalSize && gotBytes === remaining;
+      if (verifiedRange) {
+        if (seg.have) await appendFileContents(chunkFile, seg.segFile);
+        else await fs.rename(chunkFile, seg.segFile);
         seg.have += gotBytes;
+      } else if (hdr.status === 206 || hdr.status === 200) {
+        rangeStop.abort();
+        for (const child of rangeChildren) child.kill("SIGTERM");
       }
-      await fs.rm(chunkFile, {force: true}).catch(() => {});
+      await fs.rm(chunkFile, {force: true});
       await reportBytes();
       checkCancelled();
-
-      if (seg.have >= seg.length) return;
-      if (hdr.status === 200) {
-        fallbackSingleStream = true;
-        return;
-      }
-      if (verifiedRange && gotBytes > 0) {
-        consecutiveFailures = 0;
-      } else {
-        consecutiveFailures++;
-      }
+      if (verifiedRange || rangeStop.signal.aborted) return;
+      consecutiveFailures++;
       let switchedUrl = false;
       if (urls.length > 1 && urlIndex === 0) {
         mirrorFailures++;
@@ -309,43 +318,36 @@ async function downloadParallelRanges({
       }
       const backoffMs = gotBytes > 0 ? 400 : Math.min(8000, 1200 * consecutiveFailures);
       onDetail?.(`网络波动，正在断点续传（第 ${attempt + 1} 次续传）`);
-      await sleepCancellable(backoffMs, checkCancelled);
+      await sleepCancellable(backoffMs, () => {
+        checkCancelled();
+        rangeStop.signal.throwIfAborted();
+      });
     }
   };
 
   try {
     onDetail?.(`${segments.length} 线程并行下载`);
     await reportBytes();
-    await Promise.all(segments.map(runSegment));
-    if (fallbackSingleStream) return false;
+    const outcomes = await Promise.allSettled(segments.map(runSegment));
+    const failure = outcomes.find(result => result.status === "rejected");
     checkCancelled();
+    if (rangeStop.signal.aborted) return false;
+    if (failure) throw failure.reason;
     const mergedPart = path.join(cacheDir, `${prefix}.merged.tmp`);
     await fs.rm(mergedPart, {force: true}).catch(() => {});
-    const out = createWriteStream(mergedPart, {flags: "w", mode: 0o600});
     try {
-      for (const seg of segments) {
-        await new Promise((resolve, reject) => {
-          const inp = createReadStream(seg.segFile);
-          inp.on("error", reject);
-          inp.on("end", resolve);
-          inp.pipe(out, {end: false});
-        });
+      await mergeSegments(segments, mergedPart, signal);
+      const actualDigest = await hashFile(mergedPart, file.algorithm, file.encoding || "hex");
+      if (actualDigest !== file.digest) {
+        for (const seg of segments) await fs.rm(seg.segFile, {force: true}).catch(() => {});
+        await fs.rm(metaPath, {force: true}).catch(() => {});
+        throw new Error("下载校验失败，未修改现有版本");
       }
-      await new Promise((resolve, reject) => { out.on("error", reject); out.end(resolve); });
-    } catch (err) {
-      out.destroy();
-      await fs.rm(mergedPart, {force: true}).catch(() => {});
-      throw err;
+      checkCancelled();
+      await fs.rename(mergedPart, readyCachePath(cacheDir, file));
+    } finally {
+      await fs.rm(mergedPart, {force: true});
     }
-    const readyPath = readyCachePath(cacheDir, file);
-    const actualDigest = await hashFile(mergedPart, file.algorithm, file.encoding || "hex");
-    if (actualDigest !== file.digest) {
-      await fs.rm(mergedPart, {force: true}).catch(() => {});
-      for (const seg of segments) await fs.rm(seg.segFile, {force: true}).catch(() => {});
-      await fs.rm(metaPath, {force: true}).catch(() => {});
-      throw new Error("下载校验失败，未修改现有版本");
-    }
-    await fs.rename(mergedPart, readyPath);
     for (const seg of segments) await fs.rm(seg.segFile, {force: true}).catch(() => {});
     await fs.rm(metaPath, {force: true}).catch(() => {});
     onProgress(totalSize, totalSize);
@@ -357,7 +359,7 @@ async function downloadParallelRanges({
 
 async function downloadSingleStreamResumable({
   curlBin, urls, file, maxSize, cacheDir, baseCurlArgs, env,
-  owned, globalChildren, checkCancelled, onProgress, onDetail,
+  owned, globalChildren, checkCancelled, onProgress, onDetail, signal,
 }) {
   const prefix = cachePrefix(file);
   const partFile = path.join(cacheDir, `${prefix}.part`);
@@ -432,7 +434,9 @@ async function downloadSingleStreamResumable({
       } else {
         const headers = {"User-Agent": "Solbraid-CLI-Updater/1.0"};
         if (haveBefore > 0) headers.Range = `bytes=${haveBefore}-`;
-        const resp = await fetch(currentUrl, {headers, signal: AbortSignal.timeout(1_800_000)});
+        const timeout = AbortSignal.timeout(1_800_000);
+        const fetchSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        const resp = await fetch(currentUrl, {headers, signal: fetchSignal});
         if (resp.status === 416) {
           await fs.rm(partFile, {force: true}).catch(() => {});
           continue;
@@ -441,11 +445,12 @@ async function downloadSingleStreamResumable({
         const append = resp.status === 206 && haveBefore > 0;
         let received = append ? haveBefore : 0;
         const guard = new Transform({transform(chunk, _enc, done) {
+          if (fetchSignal.aborted) return done(fetchSignal.reason);
           received += chunk.length;
           if (received > maxSize) done(new Error("下载文件超过大小上限"));
           else { onProgress(received, file.size || null); done(null, chunk); }
         }});
-        await pipeline(Readable.fromWeb(resp.body), guard, createWriteStream(partFile, {flags: append ? "a" : "w", mode: 0o600}));
+        await pipeline(Readable.fromWeb(resp.body), guard, createWriteStream(partFile, {flags: append ? "a" : "w", mode: 0o600}), {signal: fetchSignal});
         break;
       }
     }
@@ -474,7 +479,7 @@ async function downloadSingleStreamResumable({
  */
 export async function downloadFileResumable({
   file, urls, cacheDir, curlBin, baseCurlArgs, env,
-  owned, globalChildren, checkCancelled, onProgress, onDetail,
+  owned, globalChildren, checkCancelled, onProgress, onDetail, signal,
 }) {
   await fs.mkdir(cacheDir, {recursive: true, mode: 0o700});
   const readyPath = readyCachePath(cacheDir, file);
@@ -506,7 +511,7 @@ export async function downloadFileResumable({
     if (probe.supported && effectiveTotal && effectiveTotal >= PARALLEL_MIN_BYTES && (!file.size || probe.totalSize === file.size)) {
       usedParallel = await downloadParallelRanges({
         curlBin, urls: orderedUrls, file, totalSize: effectiveTotal, cacheDir, baseCurlArgs, env,
-        owned, globalChildren, checkCancelled, onProgress, onDetail,
+        owned, globalChildren, checkCancelled, onProgress, onDetail, signal,
       });
     }
   }
@@ -514,7 +519,7 @@ export async function downloadFileResumable({
     onDetail?.("单连接断点续传下载");
     await downloadSingleStreamResumable({
       curlBin, urls, file, maxSize, cacheDir, baseCurlArgs, env,
-      owned, globalChildren, checkCancelled, onProgress, onDetail,
+      owned, globalChildren, checkCancelled, onProgress, onDetail, signal,
     });
   }
   const finalStat = await fs.stat(readyPath);

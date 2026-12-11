@@ -44,7 +44,9 @@ internal fun NativeDisplayMathView(
     baseFontSizeSp: Float = 16f,
     modifier: Modifier = Modifier,
 ) {
-    val ast = remember(tex) { MathTexParser.parse(tex) }
+    val ast = remember(tex) {
+        MathTexParser.parse(tex).takeIf(MathTexParser::isSafe) ?: MathNode.TextAtom(tex.take(4096))
+    }
     Box(
         modifier = modifier
             .horizontalScroll(rememberScrollState())

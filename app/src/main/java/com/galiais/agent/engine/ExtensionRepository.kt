@@ -31,6 +31,33 @@ class ExtensionRepository(
     private val hostPluginsMutex = Mutex()
 
     private val registryFlow = MutableStateFlow(ExtensionRegistry.fromJson(settings.extensionRegistryJson()))
+    internal companion object {
+        fun requireRollbackSuccess(result: JSONObject) {
+            check(result.opt("ok") == true) {
+                val reason = result.optString("error").ifBlank { "宿主未确认回滚成功" }
+                val recovery = when (result.opt("rolledBack")) {
+                    true -> "；原版本已恢复"
+                    false -> "；原版本恢复未确认"
+                    else -> ""
+                }
+                val detail = result.optString("rollbackError").takeUnless { it.isBlank() || it == "null" }
+                reason + recovery + (detail?.let { "：" + it } ?: "")
+            }
+        }
+
+        fun syncPayload(
+            registry: ExtensionRegistry,
+            secrets: JSONObject,
+            webSearchEnabled: Boolean,
+            webSearchConfig: JSONObject?,
+        ) = jsonOf(
+            "registry" to registry.toJson(),
+            "secrets" to secrets,
+            "webSearchEnabled" to webSearchEnabled,
+            "webSearchConfig" to webSearchConfig,
+        )
+    }
+
     val registry: StateFlow<ExtensionRegistry> = registryFlow.asStateFlow()
 
     private val workspaceSkillsFlow = MutableStateFlow<List<ManagedSkill>>(emptyList())
@@ -77,11 +104,11 @@ class ExtensionRepository(
         check(runtime.snapshot.value.ready && runtime.hubAvailable) { "运行环境未就绪，请稍后同步" }
         syncingFlow.value = true
         try {
-            val payload = jsonOf(
-                "registry" to registryFlow.value.toJson(),
-                "secrets" to settings.exportExtensionSecretsJson(),
-                "webSearchEnabled" to settings.state.value.webSearchEnabled,
-                "webSearchConfig" to settings.webSearchProxyConfig(),
+            val payload = syncPayload(
+                registryFlow.value,
+                settings.exportExtensionSecretsJson(),
+                settings.state.value.webSearchEnabled,
+                settings.webSearchProxyConfig(),
             )
             val res = runtime.hubRequest("extensions/sync", payload, timeoutMs = 20_000)
             check(res.optBoolean("ok")) { res.str("message") ?: "扩展同步失败" }
@@ -802,6 +829,7 @@ class ExtensionRepository(
         val params = jsonOf("pluginId" to pluginId)
         if (!snapshotId.isNullOrBlank()) params.put("snapshotId", snapshotId)
         val res = runtime.hubRequest("plugins/rollbackSnapshot", params, timeoutMs = 15_000)
+        requireRollbackSuccess(res)
         val snapObj = res.optJSONObject("snapshot")
         val snap = if (snapObj != null) HostPluginSnapshot.fromJson(snapObj) else refreshHostPlugins()
         hostPluginsFlow.value = snap

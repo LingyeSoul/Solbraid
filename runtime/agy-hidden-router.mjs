@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import http from "node:http";
 import https from "node:https";
+import {extractAntigravityTier} from "./account-pool.mjs";
 
 export const AGY_HIDDEN_PLUGIN_ID = "solbraid.plugin.agy-hidden-router";
 
@@ -98,15 +99,24 @@ export function resolveHiddenModelSpec(modelOrSlug) {
 }
 
 export class AgyHiddenModelRouter {
-  constructor({dataDir, home, onRouteRecord} = {}) {
+  constructor({dataDir, home, onRouteRecord, onTierDetected} = {}) {
     this.home = home || process.env.HOME || os.homedir();
     this.dataDir = dataDir || path.join(this.home, ".solbraid");
     this.configPath = path.join(this.dataDir, "agy-hidden-router.json");
     this.onRouteRecord = typeof onRouteRecord === "function" ? onRouteRecord : null;
+    this.onTierDetected = typeof onTierDetected === "function" ? onTierDetected : null;
     this.server = null;
     this.listeningPort = null;
     this.routeLedger = [];
+    this.lastDetectedTier = null;
+    this.lastOfficialModelIds = [];
     this.upstreamAgent = new https.Agent({
+      keepAlive: true,
+      keepAliveMsecs: 30000,
+      maxSockets: 16,
+      timeout: 600000,
+    });
+    this.upstreamHttpAgent = new http.Agent({
       keepAlive: true,
       keepAliveMsecs: 30000,
       maxSockets: 16,
@@ -255,6 +265,7 @@ export class AgyHiddenModelRouter {
           ? parsed.models
           : null;
       if (targetContainer) {
+        this.lastOfficialModelIds = Object.keys(targetContainer).filter(Boolean);
         for (const m of AGY_HIDDEN_OFFICIAL_MODELS) {
           if (!targetContainer[m.id]) {
             targetContainer[m.id] = {
@@ -384,6 +395,8 @@ export class AgyHiddenModelRouter {
   }
 
   clearSavedLsEndpoints() {
+    this.lastDetectedTier = null;
+    this.lastOfficialModelIds = [];
     try {
       const p = this._lsEndpointsPath();
       if (fs.existsSync(p)) fs.unlinkSync(p);
@@ -393,6 +406,7 @@ export class AgyHiddenModelRouter {
   async fetchLiveQuotaFromLs({expectedEmail = ""} = {}) {
     const wantEmail = String(expectedEmail || "").trim().toLowerCase();
     const eps = this._readSavedLsEndpoints();
+    let tierOnlyFallback = null;
     for (const ep of eps) {
       try {
         const res = await this._invokeLsRpc(ep, "GetUserStatus", {}, 3000);
@@ -400,6 +414,7 @@ export class AgyHiddenModelRouter {
         const lsEmail = String(status?.email || status?.user?.email || "").trim().toLowerCase();
         // 切换账号后若残留旧 LanguageServer 实例返回原账号邮箱，必须跳过防止跨账号串额度
         if (wantEmail && lsEmail && lsEmail !== wantEmail) continue;
+        const resolvedTier = extractAntigravityTier(res) || extractAntigravityTier(status);
         const groups = status?.quotaData?.quotaGroups || status?.userTier?.quotaGroups || status?.quotaGroups || [];
         const planStatus = status?.planStatus || status?.plan_status || null;
         const pickNum = (o, ...ks) => {
@@ -442,16 +457,26 @@ export class AgyHiddenModelRouter {
             source: "agy-ls-live",
             updatedAt: new Date().toISOString(),
             email: lsEmail || wantEmail || null,
-            tier: status?.userTier?.name || status?.planStatus?.planInfo?.planName || null,
+            tier: resolvedTier,
             fiveHourUsedPercent: Math.round((1 - minFive) * 100),
             weeklyUsedPercent: minWeek !== null ? Math.round((1 - minWeek) * 100) : null,
             windows,
             g1Credits,
           };
         }
+        if ((resolvedTier || g1Credits) && !tierOnlyFallback) {
+          tierOnlyFallback = {
+            source: "agy-ls-tier",
+            updatedAt: new Date().toISOString(),
+            email: lsEmail || wantEmail || null,
+            tier: resolvedTier,
+            windows: [],
+            g1Credits,
+          };
+        }
       } catch {}
     }
-    return null;
+    return tierOnlyFallback;
   }
 
   _ensureCliHookInstalled(gatewayUrl) {
@@ -551,6 +576,7 @@ export class AgyHiddenModelRouter {
         urlPath.includes(":streamGenerateContent") || urlPath.includes(":generateContent");
       const isStream = urlPath.includes(":streamGenerateContent");
       const isCatalog = urlPath.includes(":fetchAvailableModels");
+      const isLoadCodeAssist = urlPath.includes(":loadCodeAssist");
 
       let outBody = rawBody;
       let routeInfo = {sourceModel: "", targetModel: ""};
@@ -566,8 +592,8 @@ export class AgyHiddenModelRouter {
       headers["content-length"] = String(outBody.length);
       delete headers["connection"];
       delete headers["transfer-encoding"];
-      // For :fetchAvailableModels, request uncompressed JSON so catalog injection never silently skips gzipped payloads.
-      if (isCatalog && cfg.injectCatalog) {
+      // For :fetchAvailableModels and :loadCodeAssist, request uncompressed JSON so catalog/tier inspection never silently skips gzipped payloads.
+      if ((isCatalog && cfg.injectCatalog) || isLoadCodeAssist) {
         delete headers["accept-encoding"];
         headers["accept-encoding"] = "identity";
       }
@@ -575,19 +601,54 @@ export class AgyHiddenModelRouter {
 
       const startedAt = Date.now();
       let activeUpRes = null;
-      const upReq = https.request(
+      const isHttpUpstream = upstreamUrl.protocol === "http:";
+      const transportMod = isHttpUpstream ? http : https;
+      const upReq = transportMod.request(
         {
           protocol: upstreamUrl.protocol,
           hostname: upstreamUrl.hostname,
-          port: upstreamUrl.port || 443,
+          port: upstreamUrl.port || (isHttpUpstream ? 80 : 443),
           method: req.method,
           path: upstreamUrl.pathname + upstreamUrl.search,
           headers,
-          agent: this.upstreamAgent,
+          agent: isHttpUpstream ? this.upstreamHttpAgent : this.upstreamAgent,
           timeout: 600000,
         },
         (upRes) => {
           activeUpRes = upRes;
+          if (isLoadCodeAssist && upRes.statusCode === 200 && !upRes.headers["content-encoding"]) {
+            const resChunks = [];
+            upRes.on("data", (c) => resChunks.push(c));
+            upRes.on("end", () => {
+              const rawRes = Buffer.concat(resChunks);
+              try {
+                const parsed = JSON.parse(rawRes.toString("utf8"));
+                const tier = extractAntigravityTier(parsed);
+                if (tier) {
+                  this.lastDetectedTier = tier;
+                  if (this.onTierDetected) {
+                    try {
+                      this.onTierDetected({
+                        tier,
+                        rawTierId: parsed?.paidTier?.id || parsed?.currentTier?.id || null,
+                        rawTierName: parsed?.paidTier?.name || parsed?.currentTier?.name || null,
+                        isWorkspaceUser: Boolean(parsed?.isWorkspaceUser),
+                      });
+                    } catch {}
+                  }
+                }
+              } catch {}
+              if (res.writableEnded || res.destroyed) return;
+              const resHeaders = {...upRes.headers, "content-length": String(rawRes.length)};
+              delete resHeaders["transfer-encoding"];
+              res.writeHead(upRes.statusCode || 200, resHeaders);
+              res.end(rawRes);
+            });
+            upRes.on("error", () => {
+              if (!res.writableEnded && !res.destroyed) res.end();
+            });
+            return;
+          }
           if (isCatalog && cfg.injectCatalog && upRes.statusCode === 200 && !upRes.headers["content-encoding"]) {
             const resChunks = [];
             upRes.on("data", (c) => resChunks.push(c));

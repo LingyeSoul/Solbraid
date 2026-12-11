@@ -10,6 +10,8 @@ HSPLcom/galiais/agent/VmRuntimeService;->**(**)**
 HSPLcom/galiais/agent/engine/AppSettings;->**(**)**
 HSPLcom/galiais/agent/engine/SettingsState;->**(**)**
 HSPLcom/galiais/agent/engine/ConversationRepository;->**(**)**
+HSPLcom/galiais/agent/engine/ConversationSnapshotCache**;->**(**)**
+HSPLcom/galiais/agent/engine/DraftAttachmentStore**;->**(**)**
 HSPLcom/galiais/agent/engine/ConversationState;->**(**)**
 HSPLcom/galiais/agent/engine/TimelineItem**;->**(**)**
 HSPLcom/galiais/agent/engine/ArtifactModels**;->**(**)**
@@ -23,9 +25,11 @@ HSPLcom/galiais/agent/ui/HapticsKt;->**(**)**
 HSPLcom/galiais/agent/ui/ProgressiveGlassChromeKt;->**(**)**
 HSPLcom/galiais/agent/ui/ComponentsKt;->**(**)**
 HSPLcom/galiais/agent/ui/ChatScreenKt;->**(**)**
+HSPLcom/galiais/agent/ui/ChatTimelinePrepCache**;->**(**)**
 HSPLcom/galiais/agent/ui/ChatComposerBarKt;->**(**)**
 HSPLcom/galiais/agent/ui/ChatComposerStateKt;->**(**)**
 HSPLcom/galiais/agent/ui/CodexTurnTimelineKt;->**(**)**
+HSPLcom/galiais/agent/ui/TurnBlock**;->**(**)**
 HSPLcom/galiais/agent/ui/TimelineItemsKt;->**(**)**
 HSPLcom/galiais/agent/ui/ConversationListScreenKt;->**(**)**
 HSPLcom/galiais/agent/ui/StreamingOutputKt;->**(**)**
@@ -52,8 +56,9 @@ HSPLcom/caverock/androidsvg/**;->**(**)**
 HSPLandroidx/compose/runtime/ComposerImpl;->**(**)**
 HSPLandroidx/compose/runtime/Recomposer;->**(**)**
 HSPLandroidx/compose/runtime/snapshots/**;->**(**)**
-HSPLandroidx/compose/foundation/lazy/LazyListState;->**(**)**
-HSPLandroidx/compose/foundation/lazy/LazyListMeasureKt;->**(**)**
+HSPLandroidx/compose/foundation/lazy/**;->**(**)**
+HSPLandroidx/compose/animation/**;->**(**)**
+HSPLandroidx/navigation/**;->**(**)**
 HSPLandroidx/compose/ui/node/LayoutNode;->**(**)**
 HSPLandroidx/compose/ui/platform/AndroidComposeView;->**(**)**
 HSPLandroidx/compose/ui/text/AndroidParagraph;->**(**)**

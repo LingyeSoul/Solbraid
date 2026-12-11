@@ -54,6 +54,11 @@ import com.galiais.agent.engine.RUNTIME_MODE_ROOT
 import com.galiais.agent.engine.arr
 import com.galiais.agent.engine.jsonOf
 import com.galiais.agent.engine.str
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolButton
+import com.galiais.agent.ui.ds.SolButtonVariant
+import com.galiais.agent.ui.ds.SolSize
+import com.galiais.agent.ui.ds.SolTone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -878,10 +883,36 @@ private fun StorageCard(
                 }
             }
             Hairline()
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SecondaryPillButton(if (env.loading) "统计中…" else "刷新统计", icon = GaliaisIcons.Refresh, onClick = onRefresh, enabled = !env.loading, modifier = Modifier.weight(1f))
-                if (env.appCacheBytes > 0) SecondaryPillButton("清应用缓存", onClick = onCleanAppCache, enabled = canCleanAppCache, modifier = Modifier.weight(1f))
-                if (env.cacheBytes > 0) SecondaryPillButton("清下载缓存", onClick = onClean, enabled = canClean, modifier = Modifier.weight(1f))
+            SolActionStrip(spacing = 8.dp) {
+                SolButton(
+                    text = if (env.loading) "统计中…" else "刷新统计",
+                    leadingIcon = GaliaisIcons.Refresh,
+                    onClick = onRefresh,
+                    enabled = !env.loading,
+                    variant = SolButtonVariant.Tonal,
+                    tone = SolTone.Neutral,
+                    size = SolSize.Sm,
+                )
+                if (env.appCacheBytes > 0) {
+                    SolButton(
+                        text = "清应用缓存",
+                        onClick = onCleanAppCache,
+                        enabled = canCleanAppCache,
+                        variant = SolButtonVariant.Tonal,
+                        tone = SolTone.Neutral,
+                        size = SolSize.Sm,
+                    )
+                }
+                if (env.cacheBytes > 0) {
+                    SolButton(
+                        text = "清下载缓存",
+                        onClick = onClean,
+                        enabled = canClean,
+                        variant = SolButtonVariant.Tonal,
+                        tone = SolTone.Neutral,
+                        size = SolSize.Sm,
+                    )
+                }
             }
         }
     }
@@ -940,14 +971,16 @@ private fun MaintenanceDialog(
                 modifier = Modifier.fillMaxWidth().clip(D.shape(8.dp))
                     .toggleable(value = values[index], role = Role.Checkbox) { checked ->
                         values = values.toMutableList().also { it[index] = checked }
-                    },
+                    }
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 GaliaisCheckbox(values[index])
                 Text(label, style = MaterialTheme.typography.bodyMedium, color = G.ink)
             }
         }
-        androidx.compose.material3.OutlinedTextField(
+        GaliaisTextField(
             value = typed,
             onValueChange = { typed = it.take(20) },
             singleLine = true,
