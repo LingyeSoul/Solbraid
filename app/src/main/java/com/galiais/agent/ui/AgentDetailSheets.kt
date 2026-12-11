@@ -253,31 +253,6 @@ fun UniversalAgentDetailScreen(
                         }
                         SecondaryPillButton("下载与网络", onClick = { showAcceleration = true })
                     }
-                    val downloadable = agentId in setOf("opencode2", "pi", "omp")
-                    if (downloadable && !installed) {
-                        PrimaryPillButton("下载并安装", enabled = runtime.ready, onClick = {
-                            scope.launch {
-                                try {
-                                    app.conversations.hub.install(manifest)
-                                    app.conversations.notify("${manifest.name} 安装完成")
-                                } catch (error: Exception) {
-                                    app.conversations.notify("安装失败：${error.message ?: "请重试"}")
-                                }
-                            }
-                        })
-                    }
-                    if (downloadable && installed) {
-                        SecondaryPillButton("卸载", danger = true, onClick = {
-                            scope.launch {
-                                try {
-                                    app.conversations.hub.uninstall(manifest)
-                                    app.conversations.notify("已卸载 ${manifest.name}")
-                                } catch (error: Exception) {
-                                    app.conversations.notify("卸载失败：${error.message ?: "请重试"}")
-                                }
-                            }
-                        })
-                    }
                     if (installed && status?.running == true) {
                         SecondaryPillButton("停止 Agent", onClick = {
                             scope.launch { app.conversations.hub.stopAgent(agentId); app.conversations.notify("已停止 ${manifest.name}") }

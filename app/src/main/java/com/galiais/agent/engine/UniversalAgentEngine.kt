@@ -51,6 +51,15 @@ internal fun isAcpMetaToolTitle(title: String): Boolean =
 
 internal data class HubTurnOutcome(val turnId: String?, val stopReason: String, val text: String)
 
+/** Custom providers with explicit effort settings are authoritative; drop agent-reported tiers they never enabled. */
+private fun clampEffort(settings: AppSettings, providerId: String?, model: String?, effort: String?): String? {
+    val provider = settings.state.value.provider(providerId) ?: return effort
+    val modelId = model.orEmpty()
+    if (!provider.hasExplicitEfforts(modelId)) return effort
+    val allowed = provider.reasoningEffortsFor(modelId, extraCustomEfforts = settings.state.value.customReasoningEfforts)
+    return effort?.takeIf { it in allowed }
+}
+
 internal class HubTurnTracker {
     private val waiters = ConcurrentHashMap<ConversationKey, CompletableDeferred<HubTurnOutcome>>()
     private val acceptedMessageIds = ConcurrentHashMap<ConversationKey, String>()
@@ -149,6 +158,20 @@ internal fun classifyTurnSubmitFailure(alreadyAccepted: Boolean, error: Throwabl
 
 internal fun resolvePromptHandshakeTimeoutMs(hubSupportsAsyncPrompt: Boolean): Long =
     if (hubSupportsAsyncPrompt) 60_000L else com.galiais.agent.CliRpcConnection.NO_TIMEOUT_MS
+
+/** Parse one agent slash-command payload, keeping native aliases such as `skill:pua`. */
+internal fun parseAgentSlashCommand(command: JSONObject): SlashCommand? {
+    val name = command.str("name")?.removePrefix("/")?.takeIf { it.isNotBlank() } ?: return null
+    val hint = command.str("argumentHint")?.takeIf { it.isNotBlank() }
+        ?: command.optJSONObject("input")?.str("hint")?.takeIf { it.isNotBlank() }
+        ?: ""
+    return SlashCommand(
+        name = name,
+        description = command.optString("description"),
+        argumentHint = hint,
+        aliases = command.optJSONArray("aliases")?.strings().orEmpty(),
+    )
+}
 
 /**
  * 手机版 Agent Harness 核心控制器：对接虚拟机内 `agent-hub.mjs`，统一调度所有外部
@@ -847,14 +870,7 @@ class AgentHubController(val repo: ConversationRepository) {
         val configs = parseConfigOptions(session.optJSONArray("configOptions"))
         if (configs.isNotEmpty()) configOptions[key] = configs
 
-        val cmds = session.optJSONArray("commands")?.objects().orEmpty().mapNotNull { c ->
-            val name = c.str("name")?.removePrefix("/")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            SlashCommand(
-                name = name,
-                description = c.optString("description"),
-                argumentHint = c.optString("argumentHint"),
-            )
-        }
+        val cmds = session.optJSONArray("commands")?.objects().orEmpty().mapNotNull(::parseAgentSlashCommand)
         if (cmds.isNotEmpty()) dynamicCommands[key] = cmds
     }
 
@@ -2674,10 +2690,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 }
             }
             "available_commands_update" -> {
-                dynamicCommands[key] = update.arr("availableCommands").objects().mapNotNull {
-                    val name = it.optString("name").removePrefix("/")
-                    if (name.isBlank()) null else SlashCommand(name, it.optString("description"))
-                }
+                dynamicCommands[key] = update.arr("availableCommands").objects().mapNotNull(::parseAgentSlashCommand)
             }
             "current_mode_update" -> {
                 update.str("currentModeId")?.let { m -> repo.update(key) { it.copy(permissionMode = m) } }
@@ -2685,8 +2698,8 @@ class AgentHubController(val repo: ConversationRepository) {
             "config_option_update" -> {
                 val arr = update.optJSONArray("configOptions")
                 updateConfigOptions(key, arr)
-                parseConfigOptions(arr).firstOrNull { it.id == "thought_level" }?.currentValue?.let { eff ->
-                    repo.update(key) { it.copy(effort = eff) }
+                normalizeEffortValue(parseConfigOptions(arr).firstOrNull { it.id == "thought_level" }?.currentValue)?.let { eff ->
+                    repo.update(key) { st -> st.copy(effort = clampEffort(settings, st.providerId, st.model, eff)) }
                 }
             }
             "usage_update" -> {
@@ -3234,9 +3247,9 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val rawModel = session.str("model")
         val (model, splitEff) = if (kind.isAntigravityFamily && providerId == null) hub.splitAgyModelEffort(rawModel) else rawModel to null
         val mode = session.str("mode") ?: if (kind.isAntigravityFamily) settings.state.value.antigravityPermissionMode else "default"
-        val effort = session.str("effort") ?: splitEff ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue
+        val effort = normalizeEffortValue(session.str("effort") ?: splitEff ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue)
         hub.updateSessionMetadata(key, session)
-        val resolvedEffort = effort ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue
+        val resolvedEffort = normalizeEffortValue(effort ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue)
         val telem = session.optJSONObject("telemetry")
         val restoredContextUsed = session.optLong("lastContextUsed", 0L).takeIf { it > 0L }
             ?: telem?.optLong("contextUsed", 0L)?.takeIf { it > 0L }
@@ -3268,7 +3281,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 running = if (before?.running != state.running) state.running else session.optBoolean("running"),
                 providerId = providerId,
                 model = model,
-                effort = if (providerId != null) session.str("effort") else resolvedEffort,
+                effort = clampEffort(settings, providerId, model, if (providerId != null) normalizeEffortValue(session.str("effort")) else resolvedEffort),
                 permissionMode = mode,
                 bypassPermissions = session.optBoolean("bypassPermissions",
                     session.optJSONObject("launchOpts")?.optBoolean("bypassPermissions") == true || state.bypassPermissions),
@@ -3463,7 +3476,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val id = session.getString("id")
         val key = ConversationKey(kind, id)
         hub.updateSessionMetadata(key, session)
-        val initialEffort = session.str("effort") ?: hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue ?: defaultEffort
+        val initialEffort = clampEffort(settings, resolvedProviderId, resolvedModel, normalizeEffortValue(session.str("effort")) ?: normalizeEffortValue(hub.configOptionsOf(key).firstOrNull { it.id == "thought_level" }?.currentValue) ?: defaultEffort)
         val initialWindow = st.provider(resolvedProviderId)?.capabilityFor(resolvedModel.orEmpty())?.contextWindow
         repo.update(key) {
             ConversationState(

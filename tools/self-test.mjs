@@ -546,12 +546,16 @@ async function testAcpDriver() {
       const m = JSON.parse(l);
       if (m.id && !m.method) { if (permCb) { permCb(m.result); permCb = null; } return; }
       if (m.method === 'initialize') return send({jsonrpc:'2.0', id:m.id, result:{protocolVersion:1, agentCapabilities:{loadSession:true}}});
-      if (m.method === 'session/new') return send({jsonrpc:'2.0', id:m.id, result:{sessionId:'s1'}});
+      if (m.method === 'session/new') {
+        send({jsonrpc:'2.0', id:m.id, result:{sessionId:'s1'}});
+        setTimeout(() => send({jsonrpc:'2.0', method:'session/update', params:{sessionId:'s1', update:{sessionUpdate:'available_commands_update', availableCommands:[{name:'compact', description:'compress'}, {name:'skill:pua', description:'PUA skill'}]}}}), 10);
+        return;
+      }
       if (m.method === 'session/prompt') {
         send({jsonrpc:'2.0', method:'session/update', params:{sessionId:'s1', update:{sessionUpdate:'agent_thought_chunk', content:{type:'text', text:'t1'}}}});
         send({jsonrpc:'2.0', id:7, method:'session/request_permission', params:{sessionId:'s1', toolCall:{title:'bash'}, options:[{optionId:'allow_once',name:'Allow once',kind:'allow_once'}]}});
         permCb = r => {
-          send({jsonrpc:'2.0', method:'session/update', params:{sessionId:'s1', update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'OK:' + r.outcome.optionId}}}});
+          send({jsonrpc:'2.0', method:'session/update', params:{sessionId:'s1', update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'OK:' + r.outcome.optionId + ':' + m.params.prompt[0].text}}}});
           send({jsonrpc:'2.0', id:m.id, result:{stopReason:'end_turn'}});
         };
       }
@@ -567,9 +571,15 @@ async function testAcpDriver() {
     onPermissionRequest: async () => ({outcome: {outcome: "selected", optionId: "allow_once"}}),
   });
   const s = await drv.newSession(rootDir, []);
-  const res = await drv.prompt(s.sessionId, [{type: "text", text: "go"}]);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(
+    events.some(e => e.update?.sessionUpdate === "available_commands_update"
+      && e.update.availableCommands.some(c => c.name === "pua" && c.aliases?.[0] === "skill:pua")),
+    "ACP skill commands must be normalized into friendly aliases",
+  );
+  const res = await drv.prompt(s.sessionId, [{type: "text", text: "/pua go"}]);
   assert.equal(res.stopReason, "end_turn");
-  assert.ok(events.some(e => e.update?.content?.text === "OK:allow_once"));
+  assert.ok(events.some(e => e.update?.content?.text === "OK:allow_once:/skill:pua go"), "ACP prompt must rewrite friendly skill aliases");
   drv.close();
 }
 
@@ -4775,7 +4785,7 @@ async function testThreeAgentProtocolParity() {
 async function testAccountPoolHiddenRouterAndSessionTelemetry() {
   const {AccountPoolStore, isQuotaSnapshotValidForAccount, normalizeRateLimitWindow} = await import(pathToFileURL(path.join(rootDir, "runtime", "account-pool.mjs")).href);
   const {AgyHiddenModelRouter, resolveHiddenModelSpec} = await import(pathToFileURL(path.join(rootDir, "runtime", "agy-hidden-router.mjs")).href);
-  const {readCodexSessionTelemetry, readClaudeSessionTelemetry, reconcileSessionTelemetryToLedger} = await import(pathToFileURL(path.join(rootDir, "runtime", "session-telemetry.mjs")).href);
+  const {readCodexSessionTelemetry, readClaudeSessionTelemetry, readOmpSessionContextUsage, readOpenCodeSessionContextUsage, reconcileSessionTelemetryToLedger} = await import(pathToFileURL(path.join(rootDir, "runtime", "session-telemetry.mjs")).href);
 
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-acct-router-"));
   try {
@@ -4935,6 +4945,68 @@ async function testAccountPoolHiddenRouterAndSessionTelemetry() {
     });
     assert.equal(recorded.length, 1);
     assert.equal(recorded[0].dedupeKey, `claude:${claudeSid}:msg:msg_01ABC`);
+
+    // OMP live context usage: per-step sample from the session transcript while a turn runs
+    const ompSessionsDir = path.join(tmpHome, ".omp", "agent", "sessions", "-tmp-ws");
+    fs.mkdirSync(ompSessionsDir, {recursive: true});
+    const ompSid = "01a00000-0000-7000-8000-0000000c0de1";
+    const ompTranscript = path.join(ompSessionsDir, `2026-12-11T00-00-00-000Z_${ompSid}.jsonl`);
+    const ompAssistant = (usage, text) => JSON.stringify({
+      type: "message",
+      id: `msg-${text}`,
+      timestamp: "2026-12-11T14:50:09.026Z",
+      message: {role: "assistant", content: [{type: "text", text}], usage, stopReason: "toolUse"},
+    });
+    const ompToolResult = JSON.stringify({type: "message", id: "tool-1", message: {role: "toolResult", content: [{type: "text", text: "x".repeat(64)}]}});
+    fs.writeFileSync(ompTranscript, [
+      JSON.stringify({type: "session", version: 3, id: ompSid, cwd: "/tmp/ws"}),
+      ompAssistant({input: 14018, output: 182, cacheRead: 0, cacheWrite: 0, totalTokens: 14200}, "step-1"),
+      ompToolResult,
+    ].join("\n") + "\n", "utf8");
+    const ompFirst = await readOmpSessionContextUsage({sessionsDir: path.dirname(ompSessionsDir), remoteSessionId: ompSid, fallbackContextWindow: 1000000});
+    assert.deepEqual(ompFirst, {used: 14200, size: 1000000});
+    // 同一轮内新写入的响应必须立即可见（OMP 自身只在整轮结束时下发 usage_update）
+    fs.appendFileSync(ompTranscript, [
+      ompAssistant({input: 24641, output: 210, cacheRead: 0, cacheWrite: 0, totalTokens: 24851}, "step-2"),
+      ompToolResult,
+    ].join("\n") + "\n", "utf8");
+    const ompSecond = await readOmpSessionContextUsage({sessionsDir: path.dirname(ompSessionsDir), remoteSessionId: ompSid, fallbackContextWindow: 1000000});
+    assert.deepEqual(ompSecond, {used: 24851, size: 1000000});
+    // 子代理编排 token 不计入主上下文（与 OMP 自身 calculateContextTokens 一致）
+    fs.appendFileSync(ompTranscript, [ompAssistant({
+      input: 30000,
+      output: 400,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 30400,
+      orchestration: {input: 4000, output: 900, cacheRead: 0},
+    }, "step-3"), ompToolResult].join("\n") + "\n", "utf8");
+    const ompThird = await readOmpSessionContextUsage({sessionsDir: path.dirname(ompSessionsDir), remoteSessionId: ompSid, fallbackContextWindow: 1000000});
+    assert.equal(ompThird.used, 25500);
+    assert.equal(await readOmpSessionContextUsage({sessionsDir: path.dirname(ompSessionsDir), remoteSessionId: "", fallbackContextWindow: 0}), null);
+
+    // OpenCode 2 live context usage: newest completed assistant message carries the step usage
+    const openCodeDb = path.join(tmpHome, ".local", "share", "opencode", "opencode.db");
+    fs.mkdirSync(path.dirname(openCodeDb), {recursive: true});
+    const {DatabaseSync} = await import("node:sqlite");
+    const ocSid = "ses_0123456789abcdef";
+    const ocInsert = (db, id, seq, data) => db
+      .prepare("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?,?,?,?,?,?,?)")
+      .run(id, ocSid, "assistant", seq, Date.now(), Date.now(), JSON.stringify(data));
+    const ocDb = new DatabaseSync(openCodeDb);
+    ocDb.exec("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER, time_updated INTEGER, data TEXT NOT NULL)");
+    ocInsert(ocDb, "msg-1", 1, {time: {created: Date.now()}, tokens: {input: 900, output: 40, reasoning: 10, cache: {read: 300, write: 0}}});
+    // 流式中的新响应尚未写入 tokens，应回退到上一条已完成响应
+    ocInsert(ocDb, "msg-2", 2, {time: {created: Date.now()}});
+    ocDb.close();
+    const ocFirst = await readOpenCodeSessionContextUsage({databaseFile: openCodeDb, sessionId: ocSid, fallbackContextWindow: 200000});
+    assert.deepEqual(ocFirst, {used: 1250, size: 200000});
+    const ocDb2 = new DatabaseSync(openCodeDb);
+    ocInsert(ocDb2, "msg-3", 3, {time: {created: Date.now()}, tokens: {input: 2000, output: 100, reasoning: 20, cache: {read: 2400, write: 0}}});
+    ocDb2.close();
+    const ocSecond = await readOpenCodeSessionContextUsage({databaseFile: openCodeDb, sessionId: ocSid, fallbackContextWindow: 200000});
+    assert.deepEqual(ocSecond, {used: 4520, size: 200000});
+    assert.equal(await readOpenCodeSessionContextUsage({databaseFile: openCodeDb, sessionId: "", fallbackContextWindow: 0}), null);
   } finally {
     fs.rmSync(tmpHome, {recursive: true, force: true});
   }

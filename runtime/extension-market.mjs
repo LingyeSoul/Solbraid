@@ -244,6 +244,15 @@ async function readMarketRegistry() {
 
 // ── Skills ────────────────────────────────────────────────────────────────
 
+function decodeSkillFrontmatterScalar(value) {
+  const clean = String(value || "").trim();
+  if (clean.startsWith('"') && clean.endsWith('"')) {
+    try { return String(JSON.parse(clean)); } catch { return clean.slice(1, -1); }
+  }
+  if (clean.startsWith("'") && clean.endsWith("'")) return clean.slice(1, -1).replace(/''/g, "'");
+  return clean;
+}
+
 function parseSkillFrontmatter(rawText, fallbackName) {
   const text = String(rawText || "").replace(/\r\n/g, "\n");
   const match = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(text);
@@ -254,7 +263,7 @@ function parseSkillFrontmatter(rawText, fallbackName) {
       const index = line.indexOf(":");
       if (index <= 0) continue;
       const key = line.slice(0, index).trim().toLowerCase();
-      const value = line.slice(index + 1).trim().replace(/^["']|["']$/g, "");
+      const value = decodeSkillFrontmatterScalar(line.slice(index + 1));
       if (key === "name" && value) name = value;
       if (key === "description" && value) description = value;
     }

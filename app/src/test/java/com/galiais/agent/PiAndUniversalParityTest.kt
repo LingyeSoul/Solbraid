@@ -5,10 +5,14 @@ import com.galiais.agent.engine.AgentProtocol
 import com.galiais.agent.engine.BuiltInAgents
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.parseAgentSlashCommand
 import com.galiais.agent.ui.ComposerPrimaryAction
 import com.galiais.agent.ui.builtInSlashCommands
 import com.galiais.agent.ui.computeComposerState
 import com.galiais.agent.ui.effortLabel
+import com.galiais.agent.ui.matchesSlashQuery
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -102,6 +106,25 @@ class PiAndUniversalParityTest {
         assertTrue("swarm" in byEngine[agy]!!)
         assertFalse("credits" in byEngine[EngineKind.PI]!!)
         assertFalse("swarm" in byEngine[EngineKind.CODEX]!!)
+    }
+
+    @Test
+    fun agentSkillCommandsKeepFriendlyAliasAndNativeHint() {
+        val parsed = parseAgentSlashCommand(
+            JSONObject()
+                .put("name", "pua")
+                .put("description", "高绩效文化技能")
+                .put("aliases", JSONArray().put("skill:pua"))
+                .put("input", JSONObject().put("hint", "[mode]")),
+        )
+        assertNotNull(parsed)
+        assertEquals("pua", parsed!!.name)
+        assertEquals(listOf("skill:pua"), parsed.aliases)
+        assertEquals("[mode]", parsed.argumentHint)
+        assertTrue(parsed.matchesSlashQuery("pua"))
+        assertTrue(parsed.matchesSlashQuery("/skill:pua"))
+        assertTrue(parsed.matchesSlashQuery("技能"))
+        assertFalse(parsed.matchesSlashQuery("unrelated"))
     }
 
     @Test

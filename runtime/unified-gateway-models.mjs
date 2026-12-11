@@ -128,7 +128,13 @@ export function piModelEntry(spec) {
     const mapped = level === "none" ? "off" : level;
     if (PI_LEVEL_SET.has(mapped) && !levels.includes(mapped)) levels.push(mapped);
   }
-  if (levels.length) entry.thinkingLevelMap = Object.fromEntries(levels.map(level => [level, level]));
+  if (levels.length) {
+    entry.thinkingLevelMap = Object.fromEntries(levels.map(level => [level, level]));
+    // Levels the provider never enabled stay unavailable so Pi clamps its default to a configured tier.
+    for (const level of PI_LEVELS) {
+      if (level !== "off" && !levels.includes(level)) entry.thinkingLevelMap[level] = null;
+    }
+  }
   return entry;
 }
 

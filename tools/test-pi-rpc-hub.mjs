@@ -136,6 +136,10 @@ try {
   const usageUpdates = liveEvents.filter(event => event.kind === "acp-update" && event.update?.sessionUpdate === "usage_update");
   const lastUsage = usageUpdates.at(-1)?.update;
   assert.ok(lastUsage && lastUsage.used > 0, "hub forwards Pi context usage");
+  assert.ok(
+    usageUpdates.some(event => event.update?.contextOnly === true && event.update?.used > 0),
+    "hub streams live Pi context usage per model step before the turn settles",
+  );
   assert.equal(lastUsage.size, 128000, "Pi context usage carries the model context window");
   const liveEdit = liveEvents.find(event => event.kind === "acp-update" &&
     event.update?.sessionUpdate === "tool_call_update" && event.update?.toolCallId === "call_hub_edit");

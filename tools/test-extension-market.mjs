@@ -119,6 +119,9 @@ await assert.rejects(
 const parsed = parseSkillFrontmatter("---\nname: demo\ndescription: hello world\n---\n\n# Body\n", "fallback");
 assert.equal(parsed.name, "demo");
 assert.equal(parsed.description, "hello world");
+const parsedQuoted = parseSkillFrontmatter('---\nname: "demo"\ndescription: "Triggers include: retry"\n---\n\n# Body\n', "fallback");
+assert.equal(parsedQuoted.name, "demo");
+assert.equal(parsedQuoted.description, "Triggers include: retry");
 
 // ── OpenCode default permissions ─────────────────────────────────────────
 

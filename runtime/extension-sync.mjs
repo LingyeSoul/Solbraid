@@ -163,6 +163,26 @@ function matchesScope(scope, cwd) {
   return normCwd === normPrefix || normCwd.startsWith(normPrefix + "/");
 }
 
+function decodeYamlScalar(value) {
+  const clean = String(value || "").trim();
+  if (clean.startsWith('"') && clean.endsWith('"')) {
+    try { return String(JSON.parse(clean)); } catch { return clean.slice(1, -1); }
+  }
+  if (clean.startsWith("'") && clean.endsWith("'")) return clean.slice(1, -1).replace(/''/g, "'");
+  return clean;
+}
+
+function encodeYamlScalar(value) {
+  return JSON.stringify(String(value ?? ""));
+}
+
+function needsYamlQuoting(value) {
+  if (/^[|>][+-]?[0-9]?$/.test(value)) return false;
+  if (/^[-?:](?:\s|$)/.test(value)) return true;
+  if (/^[\[\]{}#&*!|>'"%@`]/.test(value)) return true;
+  return /:\s|:\s*$|\s#/.test(value);
+}
+
 export function parseSkillFrontmatter(rawText, fallbackName = "skill") {
   const text = String(rawText || "").replace(/\r\n/g, "\n");
   const m = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(text);
@@ -176,7 +196,7 @@ export function parseSkillFrontmatter(rawText, fallbackName = "skill") {
       const idx = line.indexOf(":");
       if (idx <= 0) continue;
       const k = line.slice(0, idx).trim().toLowerCase();
-      const v = line.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
+      const v = decodeYamlScalar(line.slice(idx + 1));
       if (k === "name" && v) name = v;
       if (k === "description" && v) description = v;
     }
@@ -188,7 +208,42 @@ function buildSkillMarkdown(name, description, body) {
   const cleanName = String(name || "").trim().replace(/[\r\n]/g, " ");
   const cleanDesc = String(description || "").trim().replace(/[\r\n]/g, " ");
   const cleanBody = String(body || "").replace(/\r\n/g, "\n").trim();
-  return `---\nname: ${cleanName}\ndescription: ${cleanDesc}\n---\n\n${cleanBody}\n`;
+  return `---\nname: ${encodeYamlScalar(cleanName)}\ndescription: ${encodeYamlScalar(cleanDesc)}\n---\n\n${cleanBody}\n`;
+}
+
+/**
+ * YAML plain scalars cannot contain ": " (Pi's strict parser rejects the whole
+ * skill). Quote managed name/description lines once so existing installs keep
+ * loading after the writer switches to quoted scalars.
+ */
+export async function normalizeManagedSkillFrontmatter(dirPath, managedRoot) {
+  const rawRoot = String(managedRoot || "").trim();
+  if (!rawRoot) return false;
+  const root = path.resolve(rawRoot);
+  const resolved = path.resolve(String(dirPath || ""));
+  if (!resolved.startsWith(root + path.sep)) return false;
+  const file = path.join(resolved, "SKILL.md");
+  const raw = await fs.readFile(file, "utf8").catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (raw == null) return false;
+  const normalized = String(raw).replace(/\r\n/g, "\n");
+  const match = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(normalized);
+  if (!match) return false;
+  let changed = false;
+  const lines = match[1].split("\n").map(line => {
+    const field = /^(name|description):[ \t]*(.*)$/i.exec(line);
+    if (!field) return line;
+    const value = field[2].trim();
+    if (!value || value.startsWith('"') || value.startsWith("'")) return line;
+    if (!needsYamlQuoting(value)) return line;
+    changed = true;
+    return `${field[1]}: ${encodeYamlScalar(value)}`;
+  });
+  if (!changed) return false;
+  await fs.writeFile(file, `---\n${lines.join("\n")}\n---\n${match[2]}`, "utf8");
+  return true;
 }
 
 async function resolveEffectiveServers(registry, secrets, agentId, cwd) {
@@ -1424,6 +1479,7 @@ async function syncSkillSymlinks(registry) {
   const projectSkillBuckets = new Map();
   for (const sk of skills) {
     if (!sk.dirPath) continue;
+    await normalizeManagedSkillFrontmatter(sk.dirPath, EXT_ROOT).catch(() => {});
     const safeId = sanitizeId(sk.id);
     const isProjectScope = typeof sk.scope === "string" && sk.scope.startsWith("project:");
     if (isProjectScope) {

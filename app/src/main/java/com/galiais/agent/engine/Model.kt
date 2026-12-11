@@ -1312,6 +1312,10 @@ data class ServiceTierOption(val id: String, val name: String, val description: 
 
 val REASONING_EFFORT_VALUES = listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
+/** ACP agents such as OpenCode report "default" for the unset thinking level; the app models that as null. */
+fun normalizeEffortValue(value: String?): String? =
+    value?.trim()?.takeIf { it.isNotEmpty() && !it.equals("default", ignoreCase = true) }
+
 val BUILTIN_SERVICE_TIERS = listOf(
     ServiceTierOption("priority", "Fast", "加速响应档位"),
     ServiceTierOption("ultrafast", "Ultrafast", "极速响应档位"),

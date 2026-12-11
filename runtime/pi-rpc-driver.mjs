@@ -5,6 +5,8 @@ import path from "node:path";
 import {StringDecoder} from "node:string_decoder";
 
 import {AcpStreamStallError} from "./acp-driver.mjs";
+import {piModelEntry, unifiedGatewayModelSpecs} from "./unified-gateway-models.mjs";
+import {normalizeSkillCommands, rewriteSkillCommandInvocation} from "./skill-commands.mjs";
 
 const PI_COMMAND_TIMEOUT_MS = 30_000;
 const PI_PROMPT_ACCEPT_TIMEOUT_MS = 60_000;
@@ -65,6 +67,16 @@ function normalizePiUsage(rawUsage) {
     reasoning: Number(rawUsage.reasoning ?? rawUsage.reasoningTokens ?? 0) || 0,
     totalTokens: Number(rawUsage.totalTokens ?? rawUsage.total ?? 0) || 0,
   };
+}
+
+/** Pi's own footer estimate: the latest assistant response's total context tokens. */
+function piContextTokens(rawUsage) {
+  const usage = normalizePiUsage(rawUsage);
+  if (!usage) return 0;
+  const total = usage.totalTokens > 0
+    ? usage.totalTokens
+    : usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+  return Math.max(0, total);
 }
 
 /** Flatten a Pi tool result/partial payload into display text. */
@@ -130,14 +142,12 @@ function buildPiConfigOptions({currentModel, availableModels, thinkingLevel, ava
       .map(model => ({value: model.modelId, name: model.name, description: model.description}))
       .filter(option => option.value),
   }];
-  const levels = Array.isArray(availableThinkingLevels) && availableThinkingLevels.length
-    ? availableThinkingLevels
-    : ["off", "low", "medium", "high"];
+  const levels = Array.isArray(availableThinkingLevels) ? availableThinkingLevels.map(String).filter(Boolean) : [];
   options.push({
     id: "thought_level",
     name: "推理强度",
     category: "thought_level",
-    currentValue: String(thinkingLevel || "medium"),
+    currentValue: thinkingLevel ? String(thinkingLevel) : "",
     options: levels.map(level => ({value: String(level), name: PI_THINKING_LABELS[level] || String(level)})),
   });
   options.push(
@@ -233,11 +243,10 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
     authHeader = true;
   }
   const baseUrl = `http://127.0.0.1:${gatewayConfig.port}/${route}/${encodeURIComponent(providerInfo.id)}${sidSeg}`;
-  const rawModels = Array.isArray(providerInfo?.models) && providerInfo.models.length
-    ? providerInfo.models
-    : (modelId ? [modelId] : (providerInfo?.model ? [providerInfo.model] : ["default"]));
-  const uniqueIds = [...new Set(rawModels.map(m => String(typeof m === "string" ? m : (m?.id || "")).trim()).filter(Boolean))];
-  if (modelId && !uniqueIds.includes(modelId)) uniqueIds.unshift(modelId);
+  const specs = unifiedGatewayModelSpecs(providerInfo);
+  if (modelId && !specs.some(spec => spec.id === modelId)) {
+    specs.unshift({id: modelId, name: modelId, contextWindow: null, maxOutputTokens: null, inputTypes: [], supportsReasoning: false, efforts: []});
+  }
   const modelsJson = {
     providers: {
       solbraid: {
@@ -246,20 +255,19 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
         apiKey: "$SOLBRAID_GATEWAY_TOKEN",
         api,
         authHeader,
-        models: uniqueIds.map(id => ({
-          id,
-          name: id,
-          reasoning: true,
-          input: ["text", "image"],
-          contextWindow: 200000,
-          maxTokens: 16384,
-          cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
-        })),
+        models: specs.map(spec => {
+          const entry = piModelEntry(spec);
+          if (!entry.contextWindow) entry.contextWindow = 200000;
+          if (!entry.maxTokens) entry.maxTokens = 16384;
+          if (!entry.input) entry.input = ["text", "image"];
+          entry.cost = {input: 0, output: 0, cacheRead: 0, cacheWrite: 0};
+          return entry;
+        }),
       },
     },
   };
   fs.writeFileSync(path.join(overlayDir, "models.json"), JSON.stringify(modelsJson, null, 2) + "\n", {mode: 0o600});
-  return {overlayDir, providerKey: "solbraid", defaultModelId: uniqueIds[0] || modelId || "default"};
+  return {overlayDir, providerKey: "solbraid", defaultModelId: specs[0]?.id || modelId || "default"};
 }
 
 /**
@@ -319,6 +327,7 @@ export class PiRpcDriver {
     this._thinkingLevels = [];
     this.availableThinkingLevels = [];
     this.availableCommands = [];
+    this.commandAliases = new Map();
     this._commandsEmittedFor = "";
     this.agentCapabilities = {
       loadSession: true,
@@ -354,6 +363,9 @@ export class PiRpcDriver {
     if (!cmd) throw new Error(`Agent ${this.agentId} 缺少启动命令`);
     const args = Array.isArray(launch.args) ? launch.args.map(a => this.expandHome(String(a))) : [];
     if (!args.includes("--mode")) args.push("--mode", "rpc");
+    if (!args.includes("--append-system-prompt")) {
+      args.push("--append-system-prompt", `Shell commands already run in the session working directory (${this.cwd}). Do not prepend a redundant cd to that directory; use paths relative to it.`);
+    }
     if (this.sessionDir && !args.includes("--session-dir")) {
       fs.mkdirSync(this.sessionDir, {recursive: true, mode: 0o700});
       args.push("--session-dir", this.sessionDir);
@@ -450,12 +462,7 @@ export class PiRpcDriver {
     ]);
     this._applyModels(modelsData);
     this._applyThinkingLevels(levelsData);
-    this.availableCommands = Array.isArray(commandsData?.commands)
-      ? commandsData.commands.map(command => ({
-          name: String(command.name || "").replace(/^\//, ""),
-          description: String(command.description || command.source || ""),
-        })).filter(command => command.name)
-      : [];
+    if (Array.isArray(commandsData?.commands)) this._applyCommands(commandsData.commands);
     return this._state;
   }
 
@@ -475,10 +482,27 @@ export class PiRpcDriver {
     })).filter(model => model.modelId);
   }
 
+  /** Context window of the active model, used to size live context usage updates. */
+  liveContextWindow() {
+    const model = this.stateSnapshot?.model || this._state?.model || null;
+    const direct = Number(model?.contextWindow || 0);
+    if (direct > 0) return direct;
+    const provider = String(model?.provider || "");
+    const rawId = String(model?.id || "");
+    const match = (this.availableModels || []).find(entry => entry.rawId === rawId && (!provider || entry.provider === provider));
+    return Number(match?.contextWindow || 0) || 0;
+  }
+
   _applyThinkingLevels(levelsData) {
     const levels = Array.isArray(levelsData?.levels) ? levelsData.levels.map(String).filter(Boolean) : [];
     this._thinkingLevels = levels;
     this.availableThinkingLevels = levels;
+  }
+
+  _applyCommands(rawCommands) {
+    const normalized = normalizeSkillCommands(rawCommands);
+    this.availableCommands = normalized.commands;
+    this.commandAliases = normalized.aliases;
   }
 
   /** Pi's framing is LF-only: Unicode line separators inside JSON are not record boundaries. */
@@ -749,6 +773,12 @@ export class PiRpcDriver {
     if (!message || message.role !== "assistant" || !run) return;
     addUsage(run.usage, normalizePiUsage(message.usage) || run.providerUsage);
     run.providerUsage = null;
+    // Every model response inside the turn already knows the context footprint, so report it
+    // immediately; the authoritative value still comes from get_session_stats at turn end.
+    const liveUsed = piContextTokens(message.usage);
+    if (liveUsed > 0 && message.stopReason !== "error" && message.stopReason !== "aborted") {
+      this.emit({sessionUpdate: "usage_update", used: liveUsed, size: this.liveContextWindow() || undefined, contextOnly: true});
+    }
     if (message.stopReason === "error") {
       run.lastError = String(message.errorMessage || "模型调用失败");
     } else if (message.stopReason === "aborted") {
@@ -901,7 +931,7 @@ export class PiRpcDriver {
     void this.emitCommandsFor(sessionId);
     const command = {
       type: "prompt",
-      message: converted.message,
+      message: rewriteSkillCommandInvocation(converted.message, this.commandAliases),
       ...(converted.images.length ? {images: converted.images} : {}),
       ...(options.streamingBehavior ? {streamingBehavior: options.streamingBehavior} : {}),
     };
@@ -920,12 +950,9 @@ export class PiRpcDriver {
     if (!key || this._commandsEmittedFor === key) return;
     try {
       const data = await this.request("get_commands", {}, 10_000);
-      const commands = Array.isArray(data?.commands) ? data.commands : [];
+      if (!Array.isArray(data?.commands)) return;
       this._commandsEmittedFor = key;
-      this.availableCommands = commands.map(command => ({
-        name: String(command.name || "").replace(/^\//, ""),
-        description: String(command.description || command.source || ""),
-      })).filter(command => command.name);
+      this._applyCommands(data.commands);
       if (!this.availableCommands.length) return;
       this.emit({sessionUpdate: "available_commands_update", availableCommands: this.availableCommands});
     } catch {}
@@ -993,7 +1020,7 @@ export class PiRpcDriver {
         mimeType: String(image.mimeType || "image/png"),
       }));
     await this.request("steer", {
-      message: String(text ?? ""),
+      message: rewriteSkillCommandInvocation(String(text ?? ""), this.commandAliases),
       ...(piImages.length ? {images: piImages} : {}),
     }, 15_000);
     return {ok: true, native: true};
@@ -1009,7 +1036,7 @@ export class PiRpcDriver {
         mimeType: String(image.mimeType || "image/png"),
       }));
     await this.request("follow_up", {
-      message: String(text ?? ""),
+      message: rewriteSkillCommandInvocation(String(text ?? ""), this.commandAliases),
       ...(piImages.length ? {images: piImages} : {}),
     }, 15_000);
     return {ok: true};
@@ -1070,12 +1097,14 @@ export class PiRpcDriver {
     this.stateSnapshot = state;
     this.sessionFile = state?.sessionFile || this.sessionFile;
     this.piSessionId = state?.sessionId || this.piSessionId;
-    const [modelsData, levelsData] = await Promise.all([
+    const [modelsData, levelsData, commandsData] = await Promise.all([
       this.request("get_available_models", {}, 15_000).catch(() => null),
       this.request("get_available_thinking_levels", {}, 15_000).catch(() => null),
+      this.request("get_commands", {}, 15_000).catch(() => null),
     ]);
     this._applyModels(modelsData);
     this._applyThinkingLevels(levelsData);
+    if (Array.isArray(commandsData?.commands)) this._applyCommands(commandsData.commands);
     this._commandsEmittedFor = "";
     return {
       sessionId: String(state?.sessionId || ""),
@@ -1089,6 +1118,7 @@ export class PiRpcDriver {
       },
       configOptions: this.getConfigOptions(),
       modes: {availableModes: [], currentModeId: null},
+      commands: this.availableCommands,
     };
   }
 

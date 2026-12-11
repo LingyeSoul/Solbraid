@@ -16,6 +16,7 @@ import {
   pruneCheckpointRoot,
   defaultCheckpointRoot,
 } from "./safe-file-io.mjs";
+import {normalizeSkillCommands, rewriteSkillCommandInvocation} from "./skill-commands.mjs";
 
 export {
   computeUnifiedDiff,
@@ -505,6 +506,8 @@ export class AcpDriver {
     this.agentCapabilities = {};
     this.agentInfo = {};
     this.authMethods = [];
+    this.availableCommands = [];
+    this.commandAliases = new Map();
     this.terminals = new Map();
     this.termSeq = 0;
     this.closed = false;
@@ -927,7 +930,13 @@ export class AcpDriver {
   handleNotification(method, params) {
     if (method === "session/update") {
       const sessionId = params.sessionId || "";
-      const update = params.update || params;
+      let update = params.update || params;
+      if (update?.sessionUpdate === "available_commands_update") {
+        const normalized = normalizeSkillCommands(update.availableCommands);
+        this.availableCommands = normalized.commands;
+        this.commandAliases = normalized.aliases;
+        update = {...update, availableCommands: normalized.commands};
+      }
       this.touchPromptWatchers(sessionId, update);
       this.onEvent({agentId: this.agentId, sessionId, kind: "acp-update", update});
     } else {
@@ -1023,6 +1032,21 @@ export class AcpDriver {
     return await this.request("session/fork", params, 60_000);
   }
 
+  rewritePromptSkillCommands(promptBlocks) {
+    if (typeof promptBlocks === "string") {
+      return rewriteSkillCommandInvocation(promptBlocks, this.commandAliases);
+    }
+    if (!Array.isArray(promptBlocks) || this.commandAliases.size === 0) return promptBlocks;
+    let rewritten = false;
+    return promptBlocks.map(block => {
+      if (rewritten || !block || block.type !== "text" || typeof block.text !== "string") return block;
+      const text = rewriteSkillCommandInvocation(block.text, this.commandAliases);
+      if (text === block.text) return block;
+      rewritten = true;
+      return {...block, text};
+    });
+  }
+
   async prompt(sessionId, promptBlocks, options = {}) {
     await this.start();
     const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 0;
@@ -1076,7 +1100,7 @@ export class AcpDriver {
         scheduleStallCheck(stallTimeoutMs);
       }
       try {
-        this.write({jsonrpc: "2.0", id, method: "session/prompt", params: {sessionId, prompt: promptBlocks}});
+        this.write({jsonrpc: "2.0", id, method: "session/prompt", params: {sessionId, prompt: this.rewritePromptSkillCommands(promptBlocks)}});
       } catch (err) {
         if (timer) clearTimeout(timer);
         this.clearPromptWatcher(id);

@@ -75,6 +75,7 @@ import com.galiais.agent.engine.WorkspaceFiles
 import com.galiais.agent.engine.effectiveCodexCollaborationMode
 import com.galiais.agent.engine.mergeReasoningEfforts
 import com.galiais.agent.engine.mergeServiceTiers
+import com.galiais.agent.engine.normalizeEffortValue
 import com.galiais.agent.engine.normalizeModelOptionToken
 import com.galiais.agent.engine.reasoningEfforts
 import com.galiais.agent.engine.serviceTierDisplayName
@@ -319,7 +320,10 @@ fun SessionInfoSheet(
                         },
                     )
                     state?.model?.let { MetaRow("模型", it) }
-                    state?.effort?.let { MetaRow("推理强度", effortLabel(it)) }
+                    val infoEffort = normalizeEffortValue(state?.effort)
+                    val implicitOff = infoEffort.equals("off", ignoreCase = true) &&
+                        provider != null && !provider.hasExplicitEfforts(state?.model.orEmpty())
+                    if (infoEffort != null && !implicitOff) MetaRow("推理强度", effortLabel(infoEffort))
                     if (key.engine.isClaudeFamily) {
                         MetaRow("权限模式", claudePermissionModeLabel(state?.permissionMode))
                         state?.claudeAccountSummary?.takeIf { it.isNotBlank() }?.let { MetaRow("账号", it) }
@@ -650,6 +654,10 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
     val modelId = state?.model ?: model?.id ?: customProvider?.models?.firstOrNull().orEmpty()
     val acpEfforts = thoughtOpt?.options?.map { it.value }.orEmpty()
         .filterNot { it.equals("default", ignoreCase = true) }
+    // A lone "off" is the agent saying the model has no reasoning tiers; it is not a selectable level.
+    val acpMaterialEfforts = acpEfforts.takeUnless {
+        it.size == 1 && it.first().equals("off", ignoreCase = true)
+    }.orEmpty()
     val providerEfforts = customProvider?.modelOption(
         modelId,
         listOfNotNull(model),
@@ -658,15 +666,19 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
     )?.reasoningEfforts().orEmpty()
     val baseEfforts = when {
         customProvider != null && !isAgy && customProvider.hasExplicitEfforts(modelId) -> providerEfforts
-        customProvider != null && !isAgy && acpEfforts.isNotEmpty() -> acpEfforts
+        customProvider != null && !isAgy && thoughtOpt != null -> acpMaterialEfforts
         customProvider != null -> providerEfforts
         builtin -> model?.reasoningEfforts().orEmpty()
         isAgy -> model?.efforts.orEmpty().ifEmpty { acpEfforts }
         acpEfforts.isNotEmpty() -> acpEfforts
         else -> emptyList()
     }
-    val efforts = if (state?.effort != null && state.effort !in baseEfforts) baseEfforts + state.effort else baseEfforts
-    val selectedEffort = state?.effort ?: thoughtOpt?.currentValue?.takeUnless { it.equals("default", ignoreCase = true) }
+    val explicitEffort = normalizeEffortValue(state?.effort)
+    val currentEffort = if (explicitEffort.equals("off", ignoreCase = true) &&
+        customProvider != null && !isAgy && thoughtOpt != null && acpMaterialEfforts.isEmpty()) null else explicitEffort
+    val efforts = if (currentEffort != null && currentEffort !in baseEfforts && customProvider == null) baseEfforts + currentEffort else baseEfforts
+    val selectedEffort = currentEffort?.takeIf { it in efforts }
+        ?: normalizeEffortValue(thoughtOpt?.currentValue)?.takeIf { it in efforts }
     val baseTiers = if (key.engine.isCodexFamily) {
         if (customProvider != null) {
             customProvider.serviceTiersFor(modelId, model?.serviceTiers, settings.customServiceTiers)
@@ -684,7 +696,7 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
     var showCustomTierDialog by remember(key) { mutableStateOf(false) }
     var expandedOptions by remember(key) { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
-        if (efforts.isNotEmpty() || (customProvider != null && state?.effort != null)) {
+        if (efforts.isNotEmpty() || (customProvider != null && currentEffort != null)) {
             val effortOptions = if ((isAgy || key.engine.isPiFamily) && customProvider == null) efforts.map { it to effortLabel(it) }
             else listOf(null to "默认") + efforts.map { it to effortLabel(it) }
             AgentOptionChips(
@@ -1083,6 +1095,15 @@ fun FileMentionSheet(files: WorkspaceFiles, cwd: String, onSelect: (String) -> U
     }
 }
 
+/** Match a slash command against a user query, including native aliases such as `skill:pua`. */
+internal fun SlashCommand.matchesSlashQuery(query: String): Boolean {
+    val q = query.trim().lowercase().removePrefix("/")
+    return q.isEmpty() ||
+        name.lowercase().contains(q) ||
+        aliases.any { alias -> alias.lowercase().contains(q) } ||
+        description.lowercase().contains(q)
+}
+
 fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     val caps = AgentCatalog.capabilitiesOf(engine)
     // 通用会话能力（所有 Agent 体验一致）
@@ -1182,7 +1203,7 @@ fun SlashCommandSheet(
             builtIn.filter { it.name !in dynamicNamesWithArgs }.forEach(::add)
             addAll(extra)
         }.distinctBy { it.name }
-        merged.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
+        merged.filter { it.matchesSlashQuery(q) }
     }
 
     GaliaisSheet(onDismissRequest = onDismiss) {

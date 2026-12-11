@@ -73,6 +73,8 @@ import {
   readAntigravitySessionTelemetry,
   readCodexSessionTelemetry,
   readClaudeSessionTelemetry,
+  readOmpSessionContextUsage,
+  readOpenCodeSessionContextUsage,
   reconcileSessionTelemetryToLedger,
 } from "./session-telemetry.mjs";
 import {
@@ -1715,6 +1717,96 @@ async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
   await writeTextAtomic(file, next, 0o600);
 }
 
+const LIVE_CONTEXT_SAMPLE_MS = 900;
+
+/** Read the newest model-step context footprint from each CLI's own on-disk session store. */
+function readLiveContextUsage({agentId, remoteSessionId, fallbackContextWindow}) {
+  if (agentId === "omp") {
+    return readOmpSessionContextUsage({
+      sessionsDir: path.join(ompAgentDirectory(), "sessions"),
+      remoteSessionId,
+      fallbackContextWindow,
+    });
+  }
+  if (agentId === "opencode2") {
+    const databaseFile = openCodeDatabaseFile();
+    if (!databaseFile) return Promise.resolve(null);
+    return readOpenCodeSessionContextUsage({databaseFile, sessionId: remoteSessionId, fallbackContextWindow});
+  }
+  return Promise.resolve(null);
+}
+
+/**
+ * OMP and OpenCode report context usage only once per ACP turn (`usage_update` when the turn
+ * finishes), so a long multi-step turn leaves the chat header on the previous turn's numbers.
+ * Sample their own session stores instead and stream each model step's context footprint.
+ */
+function createLiveContextProbe({agentId, sessionId, sessionKey}) {
+  let lastSampleAt = 0;
+  let sampling = false;
+  let lastUsed = -1;
+  let lastSize = 0;
+  let warned = false;
+  return turn => {
+    if (!turn || turn.cancelled || sampling) return;
+    const now = Date.now();
+    if (now - lastSampleAt < LIVE_CONTEXT_SAMPLE_MS) return;
+    const record = sessions.get(sessionKey);
+    const remoteSessionId = String(record?.remoteSessionId || "");
+    if (!remoteSessionId) return;
+    lastSampleAt = now;
+    sampling = true;
+    readLiveContextUsage({
+      agentId,
+      remoteSessionId,
+      fallbackContextWindow: turn.contextWindow || record?.lastContextWindow || 0,
+    }).then(usage => {
+      if (!usage || turn.cancelled) return;
+      if (usage.used === lastUsed && usage.size === lastSize) return;
+      lastUsed = usage.used;
+      lastSize = usage.size;
+      turn.usageEnd = usage.used;
+      if (usage.size > 0) turn.contextWindow = usage.size;
+      notify("agent/event", {
+        agentId,
+        sessionId,
+        turnId: turn.turnId,
+        kind: "acp-update",
+        update: {
+          sessionUpdate: "usage_update",
+          used: usage.used,
+          ...(usage.size > 0 ? {size: usage.size} : {}),
+          contextOnly: true,
+        },
+      });
+    }).catch(error => {
+      if (warned) return;
+      warned = true;
+      console.warn(`[${agentId}] 读取实时上下文用量失败：${error?.message || error}`);
+    }).finally(() => {
+      sampling = false;
+    });
+  };
+}
+
+const PERMISSION_CAPABLE_AGENT_IDS = new Set(["pi", "omp", "opencode2"]);
+
+/**
+ * A "完全信任" default configured through Solbraid's permission card must seed
+ * the session-level bypass. Native config alone is invisible to the app, so a
+ * new session would otherwise start on "Agent 默认" and require a manual toggle.
+ */
+async function resolveDefaultSessionBypass(agentId) {
+  if (!PERMISSION_CAPABLE_AGENT_IDS.has(agentId)) return false;
+  try {
+    const permission = await extMarket.getAgentPermissions({agent: agentId, env: baseEnv(null, null)});
+    return permission?.managed === true && permission?.preset === "full";
+  } catch (error) {
+    console.warn(`[agent-hub] 读取 ${agentId} 默认权限失败：${error?.message || error}`);
+    return false;
+  }
+}
+
 async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = null, launchOverrides = null) {
   const id = manifest.id;
   const key = `${id}:${sessionId}`;
@@ -1818,9 +1910,14 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   // OMP has a real auto-approve launch flag. OpenCode has none for `acp`;
   // its full access overrides OpenCode 2 permissions through a per-process
   // config layer, and all ACP permission asks are auto-approved below.
-  if (id === "omp" && launchOpts.bypassPermissions === true) {
+  if (id === "omp") {
     const args = Array.isArray(effectiveManifest.launch?.args) ? [...effectiveManifest.launch.args] : ["acp"];
-    if (!args.includes("--auto-approve")) args.unshift("--auto-approve");
+    if (launchOpts.bypassPermissions === true && !args.includes("--auto-approve")) args.unshift("--auto-approve");
+    const ompCwd = cwd || path.join(HOME, "workspace");
+    if (!args.includes("--cwd")) args.push("--cwd", ompCwd);
+    if (!args.includes("--append-system-prompt")) {
+      args.push("--append-system-prompt", `Shell commands already run in the session working directory (${ompCwd}). Do not prepend a redundant cd to that directory; use paths relative to it.`);
+    }
     effectiveManifest = {...effectiveManifest, launch: {...effectiveManifest.launch, args}};
   }
   if (id === "opencode2" && launchOpts.bypassPermissions === true) {
@@ -1837,6 +1934,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   }
   const proto = useAgyStreamJson ? "agy-stream-json" : (effectiveManifest.protocol || "exec-stream");
   const driverGeneration = ++nextDriverGeneration;
+  const probeLiveContextUsage = createLiveContextProbe({agentId: id, sessionId, sessionKey: key});
   const onEvent = (turn, evt) => {
     // 恢复历史会话期间抑制 ACP 历史重放，防止前端重复拼接整段聊天记录
     if (replayingSessions.has(key)) return;
@@ -2015,7 +2113,8 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
         turn.usageEnd = upd.used;
         if (typeof upd.size === "number" && upd.size > 0) turn.contextWindow = upd.size;
         // agy acp 每次模型 API 请求完成后都会下发一条 used > 0 的 usage_update，记录单步耗时/TTFT/上下文供逐请求入账
-        if (upd.used > 0) {
+        // contextOnly 用于 pi/omp/opencode2 的轮内实时刷新，只更新上下文占用，不参与逐步骤入账
+        if (upd.used > 0 && upd.contextOnly !== true) {
           const sStart = turn.stepStartedAt || now;
           const wallMs = Math.max(1, now - sStart);
           const sToolMs = Math.min(wallMs, turn.stepToolElapsedMs || 0);
@@ -2050,6 +2149,16 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.stepThoughtChars = 0;
           turn.awaitingNextStepStart = true;
         }
+      }
+      if (id === "omp" || id === "opencode2") probeLiveContextUsage(turn);
+    }
+    // Keep the persisted session metadata in sync so reopening a session still
+    // exposes skill slash aliases without waiting for a fresh agent notification.
+    if (upd?.sessionUpdate === "available_commands_update" && Array.isArray(upd.availableCommands)) {
+      const liveRecord = sessions.get(key);
+      if (liveRecord) {
+        liveRecord.commands = upd.availableCommands;
+        void saveSession(liveRecord).catch(() => {});
       }
     }
     // 将 ACP diff 块中庞大的整文件 oldText/newText 预计算为紧凑 unified diff 后再转发给前端，避免 Socket 传输与主线程卡顿；
@@ -3404,6 +3513,13 @@ function normalizeAcpConfigOptions(configOptions) {
     thought.id = "thought_level";
   }
   if (thought && !thought.category) thought.category = "thought_level";
+  if (thought) {
+    // OpenCode reports "default" as an effort value; the app models the unset level as null.
+    if (Array.isArray(thought.options)) {
+      thought.options = thought.options.filter(option => String(option?.value || "").trim().toLowerCase() !== "default");
+    }
+    if (String(thought.currentValue || "").trim().toLowerCase() === "default") thought.currentValue = "";
+  }
   return {configOptions: list, aliases};
 }
 
@@ -5865,6 +5981,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       let availableModes = [];
       let configOptions = [];
       let acpConfigAliases = {};
+      let availableCommands = [];
       let currentModel = params.model || null;
       let defaultModel = null;
       let currentMode = null;
@@ -5874,8 +5991,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const isAgyM = isAgyEngine(m);
       const parsedParamModel = (isAgyM && !params.provider?.id && params.model) ? splitAgyModelEffort(params.model) : null;
       const explicitEffort = requestedEffort || parsedParamModel?.effort || null;
+      let bypassPermissions = requestedMode === "bypass" || params.bypassPermissions === true;
+      if (!bypassPermissions && !requestedMode) bypassPermissions = await resolveDefaultSessionBypass(m.id);
       const launchOpts = {
-        bypassPermissions: requestedMode === "bypass" || params.bypassPermissions === true,
+        bypassPermissions,
         sandbox: params.sandbox === true,
         agentName: typeof params.agentName === "string" ? params.agentName.trim() : "",
         transport: typeof params.transport === "string" ? params.transport.trim() : "acp",
@@ -5901,6 +6020,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           if (!created?.sessionId) throw new Error("Agent 未返回有效会话标识");
           remoteSessionId = created.sessionId;
           drv._attachedSessionId = remoteSessionId;
+          availableCommands = Array.isArray(drv.availableCommands) ? drv.availableCommands : [];
           const normalizedConfig = normalizeConfigOptionsForAgent(m.id, params.provider?.id || null, created?.configOptions);
           const createdConfigModels = modelsFromConfigOptions(normalizedConfig.configOptions);
           const createdModelCount = Array.isArray(created?.models?.availableModels) ? created.models.availableModels.length : 0;
@@ -6015,6 +6135,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const drv = await getDriver(m, cwd, params.provider || null, id, params.apiKey || null, launchOpts);
           const created = await drv.newSession();
           remoteSessionId = created?.sessionId || null;
+          availableCommands = Array.isArray(created?.commands) ? created.commands : [];
           if (Array.isArray(created?.models?.availableModels)) availableModels = created.models.availableModels;
           if (Array.isArray(created?.configOptions)) configOptions = created.configOptions;
           currentModel = created?.models?.currentModelId || params.model || null;
@@ -6066,6 +6187,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           availableModels,
           availableModes,
           configOptions,
+          commands: availableCommands,
           acpConfigAliases,
           ...(launchOpts._pendingModelSyncFromCreate ? {_pendingModelSync: true} : {}),
           messages: [],

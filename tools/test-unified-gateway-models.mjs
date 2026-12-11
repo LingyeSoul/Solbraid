@@ -66,7 +66,7 @@ assert.deepEqual(pi, {
   contextWindow: 128000,
   maxTokens: 16000,
   input: ["text", "image"],
-  thinkingLevelMap: {low: "low", high: "high", max: "max"},
+  thinkingLevelMap: {minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max"},
 });
 
 const omp = ompModelLines(specs[0], "    ");

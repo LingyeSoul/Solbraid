@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {PiRpcDriver, preparePiGatewayAgentDir} from "../runtime/pi-rpc-driver.mjs";
 import {createAgentConfigStore} from "../runtime/agent-config.mjs";
-import {inspectAgentEcosystem} from "../runtime/extension-sync.mjs";
+import {inspectAgentEcosystem, normalizeManagedSkillFrontmatter, parseSkillFrontmatter} from "../runtime/extension-sync.mjs";
 
 const MOCK_CHILD_SOURCE = `
 let buf = Buffer.alloc(0);
@@ -38,6 +38,8 @@ function handle(cmd) {
       return send({type: "response", id, command: cmd.type, success: true, data: {commands: [
         {name: "tree", description: "浏览会话树"},
         {name: "compact", description: "压缩上下文"},
+        {name: "skill:pua", description: "高绩效文化技能", source: "skill"},
+        {name: "skill:compact", description: "与原生命令重名的技能", source: "skill"},
       ]}});
     case "get_session_stats":
       return send({type: "response", id, command: cmd.type, success: true, data: {contextUsage: {tokens: 1234, contextWindow: 200000}}});
@@ -117,9 +119,16 @@ function handle(cmd) {
         send({type: "extension_ui_request", id: "ui-confirm-1", method: "confirm", title: "确认操作", message: "是否继续？"});
         return;
       }
+      if (cmd.message.startsWith("/skill:")) {
+        send({type: "message_update", assistantMessageEvent: {type: "text_delta", delta: "native:" + cmd.message}});
+        send({type: "agent_end"});
+        send({type: "agent_settled"});
+        return;
+      }
       // 显式注入 U+2028 与 U+2029，验证 LF-only Buffer 分帧不会误切 JSON
       const sepDelta = "alpha\\u2028beta\\u2029gamma";
       send({type: "message_update", assistantMessageEvent: {type: "thinking_delta", delta: "plan-step"}});
+      send({type: "message_end", message: {role: "assistant", stopReason: "toolUse", usage: {input: 100, output: 50, cacheRead: 20, cacheWrite: 0, totalTokens: 170}}});
       send({type: "tool_execution_start", toolCallId: "tc-1", toolName: "edit", args: {path: "src/app.js"}});
       send({type: "tool_execution_update", toolCallId: "tc-1", partialResult: {content: [{type: "text", text: "patching..."}]}});
       send({type: "tool_execution_end", toolCallId: "tc-1", toolName: "edit", isError: false, result: {content: [{type: "text", text: "done"}], details: {diff: "@@ -1 +1 @@\\n-old\\n+new"}}});
@@ -189,7 +198,19 @@ async function runTests() {
   await driver.start();
   assert.equal(driver.availableModels.length, 2);
   assert.equal(driver.availableModels[0].modelId, "openai/gpt-5");
-  assert.equal(driver.availableCommands.length, 2);
+  assert.equal(driver.availableCommands.length, 4);
+  assert.ok(
+    driver.availableCommands.some(command => command.name === "pua" && command.aliases?.[0] === "skill:pua"),
+    "skill commands must expose a friendly slash alias",
+  );
+  assert.ok(
+    driver.availableCommands.some(command => command.name === "skill:compact"),
+    "skill commands must keep the canonical name when a native command already owns the friendly alias",
+  );
+  assert.equal(driver.commandAliases.get("pua"), "skill:pua");
+  assert.equal(driver.commandAliases.has("compact"), false, "protocol control commands must never be shadowed by a skill alias");
+  const skillPrompt = await driver.prompt("sol-pi-1", "/pua do it");
+  assert.equal(skillPrompt.text, "native:/skill:pua do it");
   const cfgOpts = driver.getConfigOptions();
   assert.ok(cfgOpts.some(o => o.id === "thought_level" && o.currentValue === "medium"));
   assert.ok(cfgOpts.some(o => o.id === "steering_mode" && o.currentValue === "one-at-a-time"));
@@ -200,13 +221,18 @@ async function runTests() {
   assert.equal(res1.contextUsage?.used, 1234);
   assert.ok(events.some(e => e.update?.sessionUpdate === "agent_thought_chunk" && e.update.content?.text === "plan-step"));
   assert.ok(events.some(e => e.update?.sessionUpdate === "tool_call_update" && e.update.content?.[0]?.type === "diff" && e.update.content?.[0]?.path === "src/app.js"));
+  // 轮内每条模型响应结束都要实时上报上下文占用（整轮结束时再以 get_session_stats 的权威值收敛）
+  assert.ok(
+    events.some(e => e.update?.sessionUpdate === "usage_update" && e.update.used === 170 && e.update.contextOnly === true && e.update.size === 200000),
+    "message_end reports live context usage before the turn settles",
+  );
 
   // 4. 验证运行时原生 steer（中途引导）
   const p2 = driver.prompt("sol-pi-1", "wait-for-steer");
   await new Promise(r => setTimeout(r, 80));
-  await driver.steer("switch to plan B");
+  await driver.steer("/pua switch to plan B");
   const res2 = await p2;
-  assert.equal(res2.text, "working [steered:switch to plan B]");
+  assert.equal(res2.text, "working [steered:/skill:pua switch to plan B]");
 
   // 5. 验证 extension_ui_request confirm 双向回调
   const res3 = await driver.prompt("sol-pi-1", "ask-confirm");
@@ -254,11 +280,17 @@ async function runTests() {
   const acpMeta = await acpDriver.newSession(tmpDir, [], []);
   assert.equal(acpMeta.sessionId, "pi-sess-1");
   assert.ok(acpMeta.configOptions.some(option => option.id === "model" && option.options.length === 2), "ACP meta exposes model options");
+  assert.ok(
+    acpMeta.commands.some(command => command.name === "pua" && command.aliases?.[0] === "skill:pua"),
+    "ACP session meta exposes normalized skill commands",
+  );
   assert.deepEqual(acpMeta.modes, {availableModes: [], currentModeId: null});
   const blockResult = await acpDriver.prompt("pi-sess-1", [{type: "text", text: "hello"}], {stallTimeoutMs: 20_000});
   assert.equal(blockResult.text, "alpha\u2028beta\u2029gamma");
   assert.equal(blockResult.contextUsage?.used, 1234);
   assert.equal(blockResult.usage.total_tokens, 170);
+  const acpSkillResult = await acpDriver.prompt("pi-sess-1", [{type: "text", text: "/pua acp"}], {stallTimeoutMs: 20_000});
+  assert.equal(acpSkillResult.text, "native:/skill:pua acp");
   await acpDriver.prompt("pi-sess-1", [{type: "text", text: "bash-tool"}], {stallTimeoutMs: 20_000});
   assert.ok(
     acpEvents.some(event => event.update?.toolCallId === "tc-bash" && event.update?._meta?.terminal_exit?.exit_code === 0),
@@ -299,7 +331,25 @@ async function runTests() {
   assert.ok(piEco.piExtensions.some(e => e.name === "my-ext.ts"));
   assert.ok(piEco.piPrompts.some(p => p.name === "review"));
 
-  // 10. 回归校验：agent-hub.mjs 中 agents/install 与 agents/uninstall 不得与外层 handleRequest 重复抢锁自死锁
+  // 10. Managed skill descriptions containing ": " must be repaired to valid YAML so Pi can register /skill:<name>
+  const managedRoot = path.join(fakeHome, ".galiais", "extensions");
+  const brokenSkillDir = path.join(managedRoot, "skills", "pua");
+  const brokenDescription = "Use for coaching. Triggers include: try harder, retry, evidence";
+  await fs.mkdir(brokenSkillDir, {recursive: true});
+  await fs.writeFile(
+    path.join(brokenSkillDir, "SKILL.md"),
+    `---\nname: pua\ndescription: ${brokenDescription}\n---\n\n# Body\n`,
+    "utf8",
+  );
+  assert.equal(await normalizeManagedSkillFrontmatter(brokenSkillDir, managedRoot), true);
+  const repairedRaw = await fs.readFile(path.join(brokenSkillDir, "SKILL.md"), "utf8");
+  assert.ok(repairedRaw.includes(`description: ${JSON.stringify(brokenDescription)}`), "managed skill descriptions must be YAML-quoted");
+  const repaired = parseSkillFrontmatter(repairedRaw, "fallback");
+  assert.equal(repaired.name, "pua");
+  assert.equal(repaired.description, brokenDescription);
+  assert.equal(await normalizeManagedSkillFrontmatter(brokenSkillDir, managedRoot), false, "frontmatter repair must be idempotent");
+
+  // 11. 回归校验：agent-hub.mjs 中 agents/install 与 agents/uninstall 不得与外层 handleRequest 重复抢锁自死锁
   const hubSrc = await fs.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
   const installCaseIdx = hubSrc.indexOf('case "agents/install":');
   const uninstallCaseIdx = hubSrc.indexOf('case "agents/uninstall":');

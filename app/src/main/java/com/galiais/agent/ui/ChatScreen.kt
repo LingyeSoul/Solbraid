@@ -179,6 +179,7 @@ import com.galiais.agent.engine.extractArtifactsFromItems
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.engine.fs.normalizeVfsPath
+import com.galiais.agent.engine.normalizeEffortValue
 import com.galiais.agent.engine.jsonOf
 import com.galiais.agent.engine.selectedModel
 import com.galiais.agent.ui.ds.SolLinearProgress
@@ -1683,7 +1684,7 @@ fun ChatScreen(
         if (state?.running == true || !draft.startsWith("/") || draft.contains(' ') || draft.contains('\n')) emptyList()
         else {
             val q = draft.removePrefix("/").lowercase()
-            allSlashCommands.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }.take(8)
+            allSlashCommands.filter { it.matchesSlashQuery(q) }.take(8)
         }
     }
     val atToken = remember(draft, cwd, state?.running) {
@@ -4029,7 +4030,11 @@ fun ChatScreen(
                                     if (runtime.ready) {
                                         val modelShort = currentModelOption?.label ?: state?.model ?: "默认模型"
                                         val tierShort = if (key.engine.isCodexFamily) state?.serviceTier?.let { serviceTierLabel(it) } else null
-                                        val effortShort = listOfNotNull(state?.effort?.let { effortLabel(it) }, tierShort)
+                                        val shortEffort = normalizeEffortValue(state?.effort)?.takeUnless {
+                                            it.equals("off", ignoreCase = true) && activeProvider != null &&
+                                                !activeProvider.hasExplicitEfforts(state?.model.orEmpty())
+                                        }
+                                        val effortShort = listOfNotNull(shortEffort?.let { effortLabel(it) }, tierShort)
                                             .joinToString(" · ")
                                             .ifBlank { null }
                                         val fastTierActive = (key.engine.isCodexFamily && state?.serviceTier?.lowercase() in setOf("priority", "fast", "ultrafast")) ||

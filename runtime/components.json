@@ -160,6 +160,7 @@
     "agent-hub.mjs",
     "safe-file-io.mjs",
     "acp-driver.mjs",
+    "skill-commands.mjs",
     "pi-rpc-driver.mjs",
     "cli-bridge-driver.mjs",
     "dev-tools-hub.mjs",

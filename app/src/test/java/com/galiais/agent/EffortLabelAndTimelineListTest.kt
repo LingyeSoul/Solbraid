@@ -5,6 +5,7 @@ import com.galiais.agent.ui.FileChangeSummary
 import com.galiais.agent.ui.deduplicateModelOptions
 import com.galiais.agent.ui.effortLabel
 import com.galiais.agent.ui.partitionEditedFiles
+import com.galiais.agent.engine.normalizeEffortValue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -32,6 +33,15 @@ class EffortLabelAndTimelineListTest {
         val labels = expected.map { effortLabel(it.first) }
         assertEquals("Each tier needs a distinct label", expected.size, labels.toSet().size)
         assertFalse("Native top tiers must avoid conflicting superlatives", labels.any { it == "最高" || it == "超高" })
+    }
+
+    @Test
+    fun unsetAgentEffortsNormalizeToNull() {
+        assertEquals(null, normalizeEffortValue(null))
+        assertEquals(null, normalizeEffortValue(""))
+        assertEquals(null, normalizeEffortValue(" default "))
+        assertEquals("off", normalizeEffortValue("off"))
+        assertEquals("medium", normalizeEffortValue("medium"))
     }
 
     @Test

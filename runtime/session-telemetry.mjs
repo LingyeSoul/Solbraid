@@ -852,6 +852,132 @@ export async function readClaudeSessionTelemetry(sidOrOpts = {}, maybeOpts = {})
   return claudeResult;
 }
 
+const OMP_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const ompTranscriptPathCache = new Map(); // remoteSessionId -> transcript path
+
+/** OMP's own context estimate: latest response total minus orchestrated subagent tokens. */
+function ompContextTokens(usage) {
+  if (!usage || typeof usage !== "object") return 0;
+  if (usage.contextTokens !== undefined && usage.contextTokens !== null) {
+    return Math.max(0, Number(usage.contextTokens) || 0);
+  }
+  const orchestration = usage.orchestration && typeof usage.orchestration === "object" ? usage.orchestration : null;
+  const orchestrated = orchestration
+    ? (Number(orchestration.input) || 0) + (Number(orchestration.output) || 0) + (Number(orchestration.cacheRead) || 0)
+    : 0;
+  const total = Number(usage.totalTokens)
+    || (Number(usage.input) || 0) + (Number(usage.output) || 0) + (Number(usage.cacheRead) || 0) + (Number(usage.cacheWrite) || 0);
+  return Math.max(0, total - orchestrated);
+}
+
+/** Scan a transcript tail backwards for the newest assistant context footprint. */
+function latestOmpTranscriptUsage(text) {
+  const assistantRoleRe = /"role"\s*:\s*"assistant"/;
+  const lines = text.split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!assistantRoleRe.test(line)) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+    const used = ompContextTokens(entry.message.usage);
+    if (used > 0) return used;
+  }
+  return 0;
+}
+
+async function resolveOmpTranscriptPath(sessionsDir, remoteSessionId) {
+  const cached = ompTranscriptPathCache.get(remoteSessionId);
+  if (cached && fs.existsSync(cached)) return cached;
+  const found = await findFileContainingName(sessionsDir, remoteSessionId, 3);
+  if (!found) return null;
+  ompTranscriptPathCache.set(remoteSessionId, found);
+  return found;
+}
+
+/**
+ * Live context usage from an OMP session transcript (`<agentDir>/sessions/<cwd>/<ts>_<id>.jsonl`).
+ * OMP emits `usage_update` only once per ACP turn, so long multi-step turns need this per-step
+ * sample to keep the chat header in sync while the turn is still running.
+ */
+export async function readOmpSessionContextUsage(opts) {
+  const sessionsDir = String(opts.sessionsDir || "");
+  const remoteSessionId = String(opts.remoteSessionId || "").trim();
+  const fallbackContextWindow = Math.max(0, Number(opts.fallbackContextWindow) || 0);
+  if (!sessionsDir || !/^[a-zA-Z0-9._-]{4,128}$/.test(remoteSessionId)) return null;
+  const filePath = await resolveOmpTranscriptPath(sessionsDir, remoteSessionId);
+  if (!filePath) return null;
+  const stat = await fsp.stat(filePath).catch(() => null);
+  if (!stat?.isFile() || stat.size <= 0) return null;
+  const start = Math.max(0, stat.size - OMP_TRANSCRIPT_TAIL_BYTES);
+  const buffer = Buffer.allocUnsafe(stat.size - start);
+  const handle = await fsp.open(filePath, "r");
+  try {
+    await handle.read(buffer, 0, buffer.length, start);
+  } finally {
+    await handle.close();
+  }
+  const used = latestOmpTranscriptUsage(buffer.toString("utf8"));
+  if (used <= 0) return null;
+  return {used, size: fallbackContextWindow};
+}
+
+const openCodeUsageCache = new Map(); // sessionId -> {stamp, usage}
+const OPENCODE_USAGE_CACHE_MAX = 32;
+
+/** OpenCode's own context estimate: newest response usage incl. reasoning and cache tokens. */
+function openCodeContextTokens(tokens) {
+  if (!tokens || typeof tokens !== "object") return 0;
+  const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : null;
+  const total = (Number(tokens.input) || 0) + (Number(tokens.output) || 0) + (Number(tokens.reasoning) || 0)
+    + (cache ? (Number(cache.read) || 0) + (Number(cache.write) || 0) : 0);
+  return Math.max(0, total);
+}
+
+/**
+ * Live context usage from OpenCode's SQLite store (`session_message` rows): every assistant
+ * message carries the token usage of that model request, but OpenCode itself only emits an
+ * ACP `usage_update` when the whole turn finishes.
+ */
+export async function readOpenCodeSessionContextUsage(opts) {
+  const databaseFile = String(opts.databaseFile || "");
+  const sessionId = String(opts.sessionId || "").trim();
+  const fallbackContextWindow = Math.max(0, Number(opts.fallbackContextWindow) || 0);
+  if (!databaseFile || !sessionId) return null;
+  const stamp = `${readSqliteChangeStamp(databaseFile)}|${readSqliteChangeStamp(`${databaseFile}-wal`)}`;
+  const cached = openCodeUsageCache.get(sessionId);
+  if (cached && cached.stamp === stamp) return cached.usage;
+  const DatabaseSync = await getNodeSqliteDatabaseSync();
+  if (!DatabaseSync) return null;
+  const remember = usage => {
+    openCodeUsageCache.delete(sessionId);
+    openCodeUsageCache.set(sessionId, {stamp, usage});
+    while (openCodeUsageCache.size > OPENCODE_USAGE_CACHE_MAX) {
+      openCodeUsageCache.delete(openCodeUsageCache.keys().next().value);
+    }
+    return usage;
+  };
+  const db = new DatabaseSync(databaseFile, {readOnly: true});
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;");
+    // A streaming response is persisted before its token usage exists, so skip rows without usage.
+    const rows = db.prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' AND data LIKE '%\"tokens\"%' ORDER BY seq DESC LIMIT 3").all(sessionId);
+    for (const row of rows) {
+      let message;
+      try {
+        message = JSON.parse(String(row.data));
+      } catch (error) {
+        throw new Error(`OpenCode 会话消息解析失败（${databaseFile}）：${error.message}`);
+      }
+      const used = openCodeContextTokens(message.tokens);
+      if (used > 0) return remember({used, size: fallbackContextWindow});
+    }
+    return remember(null);
+  } finally {
+    db.close();
+  }
+}
+
 export async function reconcileSessionTelemetryToLedger({
   home = process.env.HOME || os.homedir(),
   agent = "",
