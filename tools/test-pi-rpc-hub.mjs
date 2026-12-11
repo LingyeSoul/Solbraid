@@ -106,7 +106,8 @@ try {
   const history = await rpc("sessions/load", {agentId: "pi", sessionId: created.session.id});
   const toolMessage = history.session.messages.find(message => message.role === "tool" && message.command === "printf HUB_SMOKE");
   assert.ok(toolMessage && toolMessage.exitCode === 0, "tool call is persisted with its command and exit code");
-  assert.ok(toolMessage.result.includes("HUB_SMOKE"), "tool output is rendered from Pi's result envelope");
+  assert.equal(toolMessage.result.trim(), "HUB_SMOKE", "tool output is rendered from Pi's result envelope");
+  assert.ok(!toolMessage.result.includes("structuredContent"), "the raw tool result envelope must never reach the transcript");
   await rpc("agents/stop", {agentId: "pi"});
   const resumed = await rpc("sessions/prompt", {agentId: "pi", sessionId: created.session.id, text: "run hub smoke again"});
   assert.equal(resumed.stopReason, "end_turn");

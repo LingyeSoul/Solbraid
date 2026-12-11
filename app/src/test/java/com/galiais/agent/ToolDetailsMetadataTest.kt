@@ -61,4 +61,23 @@ class ToolDetailsMetadataTest {
         assertEquals(literal, toolValueText(literal))
         assertEquals(literal, toolOutputText(literal))
     }
+
+    @Test fun piStructuredContentEnvelopeNeverReachesTheTimeline() {
+        val envelope = JSONObject()
+            .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", "---BRANCH---\n* main")))
+            .put("details", JSONObject().put("truncated", false))
+            .put("structuredContent", JSONObject().put("output", "---BRANCH---\n* main")
+                .put("truncated", false).put("exit_code", 0).put("wall_time_seconds", 1.9))
+        assertEquals("---BRANCH---\n* main", toolValueText(envelope))
+        assertEquals("---BRANCH---\n* main", toolOutputText(envelope, JSONArray()))
+        assertEquals("---BRANCH---\n* main", toolValueText(envelope.toString()))
+        // structuredContent is the fallback when content carries no text.
+        assertEquals("FALLBACK_OUTPUT", toolOutputText(
+            JSONObject().put("content", JSONArray())
+                .put("structuredContent", JSONObject().put("output", "FALLBACK_OUTPUT").put("exit_code", 0)),
+            JSONArray(),
+        ))
+        assertEquals("READ_TEXT", toolValueText(JSONObject().put("content", JSONArray())
+            .put("details", JSONObject()).put("structuredContent", "READ_TEXT")))
+    }
 }

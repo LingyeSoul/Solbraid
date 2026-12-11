@@ -14,24 +14,43 @@ function meaningfulToolKeys(value) {
   return Object.keys(value).filter(key => !TOOL_TRANSPORT_KEYS.has(key));
 }
 
-// Pi and OMP return tool results as `{content, details}` envelopes: content is
-// the model-visible output, details is client bookkeeping (timings, cwd,
-// traces). Rendering the envelope verbatim hides the real output behind JSON.
-const TOOL_RESULT_ENVELOPE_KEYS = new Set(["content", "details", "isError"]);
+// Pi and OMP return tool results as `{content, details, structuredContent}`
+// envelopes: content is the model-visible output, details is client
+// bookkeeping (timings, cwd, traces) and structuredContent is the programmatic
+// payload (bash `{output, exit_code, ...}`, read text). Rendering the envelope
+// verbatim hides the real output behind JSON.
+const TOOL_RESULT_ENVELOPE_KEYS = new Set(["content", "details", "structuredContent", "isError"]);
+// Stringified envelopes only need a marker to attempt a parse; the shape decides.
+const ENVELOPE_MARKERS = ['"details"', '"structuredContent"'];
 
 function isToolResultEnvelope(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const keys = Object.keys(value);
-  return keys.includes("content") && keys.includes("details") &&
+  return keys.includes("content") && (keys.includes("details") || keys.includes("structuredContent")) &&
     keys.every(key => TOOL_RESULT_ENVELOPE_KEYS.has(key));
+}
+
+/** structuredContent is a fallback only: content is what the model already saw. */
+function structuredToolText(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (typeof value !== "object" || Array.isArray(value)) return toolValueText(value);
+  if (typeof value.output === "string") return value.output;
+  if (typeof value.text === "string") return value.text;
+  return toolValueText(value);
+}
+
+function toolResultEnvelopeText(value) {
+  const contentText = toolValueText(value.content);
+  return contentText.trim() ? contentText : structuredToolText(value.structuredContent);
 }
 
 export function toolValueText(value) {
   if (value == null) return "";
   if (typeof value === "string") {
-    if (value.trimStart().startsWith("{") && value.includes('"details"')) {
+    if (value.trimStart().startsWith("{") && ENVELOPE_MARKERS.some(marker => value.includes(marker))) {
       const parsed = toolInputObject(value);
-      if (isToolResultEnvelope(parsed)) return toolValueText(parsed.content);
+      if (isToolResultEnvelope(parsed)) return toolResultEnvelopeText(parsed);
     }
     if (!value.includes('"metadata"')) return value;
     const parsed = toolInputObject(value);
@@ -43,7 +62,7 @@ export function toolValueText(value) {
   }
   if (Array.isArray(value)) return value.map(toolValueText).filter(Boolean).join("\n");
   if (typeof value !== "object") return String(value);
-  if (isToolResultEnvelope(value)) return toolValueText(value.content);
+  if (isToolResultEnvelope(value)) return toolResultEnvelopeText(value);
   const keys = meaningfulToolKeys(value);
   if (keys.length === 0) return "";
   if (keys.length !== Object.keys(value).length) {

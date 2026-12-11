@@ -89,6 +89,22 @@ export async function testToolDetails() {
   record(turn, "omp", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: ompEnvelope, content: ompBlocks}, 16);
   assert.equal(turn.toolMap.get("omp").result, "authheader.go\nbundled.go");
 
+  // Pi native tools attach structuredContent next to content. The envelope must
+  // collapse to the model-visible text instead of the raw JSON payload.
+  const piBashEnvelope = {
+    content: [{type: "text", text: "---BRANCH---\n* main"}],
+    details: {truncated: false},
+    structuredContent: {output: "---BRANCH---\n* main", truncated: false, exit_code: 0, wall_time_seconds: 1.9},
+  };
+  assert.equal(toolOutputText(piBashEnvelope), "---BRANCH---\n* main");
+  assert.equal(toolOutputText(JSON.stringify(piBashEnvelope)), "---BRANCH---\n* main");
+  assert.equal(toolOutputText({content: [], structuredContent: {output: "FALLBACK_OUTPUT", exit_code: 0}}), "FALLBACK_OUTPUT");
+  assert.equal(toolOutputText({content: [], details: {}, structuredContent: "READ_TEXT"}), "READ_TEXT");
+  assert.equal(toolOutputText({content: [{type: "text", text: "OUT"}], details: {}, structuredContent: {output: "OUT"}, isError: true}), "OUT");
+  record(turn, "pi-structured", {sessionUpdate: "tool_call", title: "bash", kind: "execute", status: "in_progress", rawInput: {command: "git branch -vv"}}, 17);
+  record(turn, "pi-structured", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: piBashEnvelope}, 18);
+  assert.equal(turn.toolMap.get("pi-structured").result, "---BRANCH---\n* main");
+
   // Legacy pi-acp 0.0.36 streams bash through ACP terminal metadata: the actual command
   // arrives in `title`, output deltas in `_meta.terminal_output.data`, and the
   // exit code in `_meta.terminal_exit`.

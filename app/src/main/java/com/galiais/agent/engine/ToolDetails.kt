@@ -59,14 +59,38 @@ private val TOOL_TRANSPORT_KEYS = setOf("metadata", "status", "truncated", "exit
 private fun meaningfulToolKeys(value: JSONObject): List<String> =
     value.keys().asSequence().filterNot { it in TOOL_TRANSPORT_KEYS }.toList()
 
-// Pi and OMP wrap tool results as `{content, details}`: content is the
-// model-visible output and details is client bookkeeping (timings, cwd,
-// traces). The envelope must never be rendered as JSON in the timeline.
-private val TOOL_RESULT_ENVELOPE_KEYS = setOf("content", "details", "isError")
+// Pi and OMP wrap tool results as `{content, details, structuredContent}`:
+// content is the model-visible output, details is client bookkeeping (timings,
+// cwd, traces) and structuredContent is the programmatic payload (bash
+// `{output, exit_code, ...}`, read text). The envelope must never be rendered
+// as JSON in the timeline.
+private val TOOL_RESULT_ENVELOPE_KEYS = setOf("content", "details", "structuredContent", "isError")
+// Stringified envelopes only need a marker to attempt a parse; the shape decides.
+private val ENVELOPE_MARKERS = listOf("\"details\"", "\"structuredContent\"")
 
 private fun isToolResultEnvelope(value: JSONObject): Boolean {
     val keys = value.keys().asSequence().toSet()
-    return "content" in keys && "details" in keys && keys.all { it in TOOL_RESULT_ENVELOPE_KEYS }
+    return "content" in keys && ("details" in keys || "structuredContent" in keys) &&
+        keys.all { it in TOOL_RESULT_ENVELOPE_KEYS }
+}
+
+/** structuredContent is a fallback only: content is what the model already saw. */
+private fun structuredToolText(value: Any?): String {
+    when (value) {
+        null, JSONObject.NULL -> return ""
+        is String -> return value
+        is JSONObject -> {
+            (value.opt("output") as? String)?.let { return it }
+            (value.opt("text") as? String)?.let { return it }
+            return toolValueText(value)
+        }
+        else -> return toolValueText(value)
+    }
+}
+
+private fun toolResultEnvelopeText(value: JSONObject): String {
+    val contentText = toolValueText(value.opt("content"))
+    return contentText.ifBlank { structuredToolText(value.opt("structuredContent")) }
 }
 
 /** Tool results may contain structured errors, embedded resources or both output streams. */
@@ -74,9 +98,9 @@ internal fun toolValueText(value: Any?): String {
     when (value) {
         null, JSONObject.NULL -> return ""
         is String -> {
-            if (value.trimStart().startsWith("{") && value.contains("\"details\"")) {
+            if (value.trimStart().startsWith("{") && ENVELOPE_MARKERS.any(value::contains)) {
                 val parsed = runCatching { JSONObject(value) }.getOrNull()
-                if (parsed != null && isToolResultEnvelope(parsed)) return toolValueText(parsed.opt("content"))
+                if (parsed != null && isToolResultEnvelope(parsed)) return toolResultEnvelopeText(parsed)
             }
             if (!value.contains("\"metadata\"")) return value
             val parsed = runCatching { JSONObject(value) }.getOrNull()
@@ -87,7 +111,7 @@ internal fun toolValueText(value: Any?): String {
         is JSONArray -> return (0 until value.length()).map { toolValueText(value.opt(it)) }
             .filter { it.isNotBlank() }.joinToString("\n")
         is JSONObject -> {
-            if (isToolResultEnvelope(value)) return toolValueText(value.opt("content"))
+            if (isToolResultEnvelope(value)) return toolResultEnvelopeText(value)
             val keys = meaningfulToolKeys(value)
             if (keys.isEmpty()) return ""
             if (keys.size != value.length()) {
