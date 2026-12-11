@@ -51,6 +51,7 @@ import * as distroOps from "./distro-ops.mjs";
 import * as ociPull from "./oci-pull.mjs";
 import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, cliComponents, cliPathDirectories} from "./cli-components.mjs";
 import * as extSync from "./extension-sync.mjs";
+import * as extMarket from "./extension-market.mjs";
 import * as worktreeMgr from "./worktree-manager.mjs";
 import * as envSsh from "./env-ssh-hub.mjs";
 import {createComputerUseHub} from "./computer-use-hub.mjs";
@@ -3186,6 +3187,18 @@ async function writeAgyCustomSettings(providerInfo, model, sessionId = "default"
   return settingsPath;
 }
 
+/** Context window the app explicitly configured for this provider/model. */
+function providerContextWindow(providerInfo, model) {
+  const capabilities = providerInfo?.modelCapabilities;
+  if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) return 0;
+  const candidates = [model, providerInfo?.modelMap?.[model]];
+  for (const candidate of candidates) {
+    const value = Number(capabilities[candidate]?.contextWindow);
+    if (Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return 0;
+}
+
 function inferModelContextWindow(model, isCustomProvider = false) {
   const m = String(model || "").trim().toLowerCase();
   if (m.includes("[1m]") || m.includes("1m-context")) return 1_000_000;
@@ -5230,6 +5243,7 @@ async function dispatchRequest(method, params = {}) {
           allowDelegation: params.allowDelegation === true,
           model: currentModel,
           defaultModel,
+          lastContextWindow: providerContextWindow(params.provider, currentModel) || null,
           mode: currentMode,
           effort: explicitEffort || (typeof params.effort === "string" ? params.effort : null),
           bypassPermissions: launchOpts.bypassPermissions === true,
@@ -5295,8 +5309,14 @@ async function dispatchRequest(method, params = {}) {
         }
       }
       if (!record.lastContextUsed) {
-        const ledgerSum = await usageLedger.queryUsageSummary({period: "all", view: "sessions", sessionId: record.id}).catch(() => null);
-        const sessRow = Array.isArray(ledgerSum?.bySession) ? ledgerSum.bySession.find(s => s?.id === record.id) : null;
+        // Pi/OMP traffic is billed by the local gateway under the native session id.
+        const ledgerIds = [...new Set([record.id, ...(!isAgyEngine(agentId) && record.remoteSessionId ? [record.remoteSessionId] : [])])];
+        let sessRow = null;
+        for (const ledgerId of ledgerIds) {
+          const ledgerSum = await usageLedger.queryUsageSummary({period: "all", view: "sessions", sessionId: ledgerId}).catch(() => null);
+          sessRow = Array.isArray(ledgerSum?.bySession) ? ledgerSum.bySession.find(s => s?.id === ledgerId) : null;
+          if (sessRow?.maxContextUsed > 0) break;
+        }
         if (sessRow && sessRow.maxContextUsed > 0) {
           record.lastContextUsed = sessRow.maxContextUsed;
           if (!record.lastContextWindow) {
@@ -5403,7 +5423,7 @@ async function dispatchRequest(method, params = {}) {
         usageStart: record.lastContextUsed ?? null,
         initialContextUsed: Math.max(0, Number(record.lastContextUsed || 0)),
         usageEnd: null,
-        contextWindow: record.lastContextWindow ?? null,
+        contextWindow: record.lastContextWindow || providerContextWindow(params.provider, record.model) || null,
         firstTokenAt: 0,
         lastTokenAt: 0,
         activeTools: new Set(),
@@ -5996,7 +6016,7 @@ async function dispatchRequest(method, params = {}) {
             turn.currentThought = null;
           }
           if (turn.usageEnd !== null) record.lastContextUsed = turn.usageEnd;
-          const effectiveWindow = turn.contextWindow || driverContextUsage?.size || inferModelContextWindow(record.model, Boolean(params.provider?.id));
+          const effectiveWindow = turn.contextWindow || driverContextUsage?.size || providerContextWindow(params.provider, record.model) || inferModelContextWindow(record.model, Boolean(params.provider?.id));
           if (effectiveWindow > 0) record.lastContextWindow = effectiveWindow;
           const effectiveContextUsed = turn.usageEnd ?? driverContextUsage?.used ?? null;
           const isCompactCommand = text.trim().toLowerCase().startsWith("/compact");
@@ -7537,6 +7557,44 @@ async function dispatchRequest(method, params = {}) {
       return await extSync.installBuiltinPluginFiles(params);
     case "extensions/uninstallPlugin":
       return await extSync.uninstallPluginFiles(params);
+
+    case "extensions/marketSearchSkills":
+      return await extMarket.searchSkills({...params, env: baseEnv(null, null)});
+    case "extensions/marketSearchMcp":
+      return await extMarket.searchMcp({...params, env: baseEnv(null, null)});
+    case "extensions/marketSearchPlugins":
+      return await extMarket.searchAgentPlugins({
+        ...params,
+        env: baseEnv(null, null),
+        claudeBinary: (await resolveCliInstallation("claude")).binary || "",
+      });
+    case "extensions/agentPluginsList":
+      return {
+        ok: true,
+        items: await extMarket.listAgentPlugins({
+          ...params,
+          env: baseEnv(null, null),
+          claudeBinary: (await resolveCliInstallation("claude")).binary || "",
+        }),
+      };
+    case "extensions/agentPluginsInstall":
+      return await extMarket.installAgentPlugin({
+        ...params,
+        env: baseEnv(null, null),
+        claudeBinary: (await resolveCliInstallation("claude")).binary || "",
+      });
+    case "extensions/agentPluginsUninstall":
+      return await extMarket.uninstallAgentPlugin({
+        ...params,
+        env: baseEnv(null, null),
+        claudeBinary: (await resolveCliInstallation("claude")).binary || "",
+      });
+    case "extensions/agentPermissionsGet":
+      return {ok: true, state: await extMarket.getAgentPermissions({...params, env: baseEnv(null, null)})};
+    case "extensions/agentPermissionsSet":
+      return {ok: true, state: await extMarket.setAgentPermissions({...params, env: baseEnv(null, null)})};
+    case "extensions/agentPermissionsReset":
+      return {ok: true, state: await extMarket.resetAgentPermissions({...params, env: baseEnv(null, null)})};
 
     case "worktree/probe":
       return await worktreeMgr.probeWorkspaceGit(params);

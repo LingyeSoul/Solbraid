@@ -133,12 +133,18 @@ try {
   const editResult = await rpc("sessions/prompt", {agentId: "pi", sessionId: created.session.id, text: "edit hub file"});
   assert.equal(editResult.stopReason, "end_turn");
   assert.equal(editResult.text, "EDIT_HUB_OK");
+  const usageUpdates = liveEvents.filter(event => event.kind === "acp-update" && event.update?.sessionUpdate === "usage_update");
+  const lastUsage = usageUpdates.at(-1)?.update;
+  assert.ok(lastUsage && lastUsage.used > 0, "hub forwards Pi context usage");
+  assert.equal(lastUsage.size, 128000, "Pi context usage carries the model context window");
   const liveEdit = liveEvents.find(event => event.kind === "acp-update" &&
     event.update?.sessionUpdate === "tool_call_update" && event.update?.toolCallId === "call_hub_edit");
   assert.ok(liveEdit, "hub forwards the pi edit completion to the client");
   assert.ok(liveEdit.update.content?.some(block => block.type === "diff" && block.path === "target.txt" && block.diff.includes("+new line")),
     "live pi edit update carries the unified diff block");
   const history = await rpc("sessions/load", {agentId: "pi", sessionId: created.session.id});
+  assert.equal(history.session.lastContextUsed, lastUsage.used, "Pi context usage is persisted on the session");
+  assert.equal(history.session.lastContextWindow, lastUsage.size, "Pi context window is persisted on the session");
   const toolMessage = history.session.messages.find(message => message.role === "tool" && message.command === "printf HUB_SMOKE");
   assert.ok(toolMessage && toolMessage.exitCode === 0, "tool call is persisted with its command and exit code");
   assert.equal(toolMessage.result.trim(), "HUB_SMOKE", "tool output is rendered from Pi's result envelope");

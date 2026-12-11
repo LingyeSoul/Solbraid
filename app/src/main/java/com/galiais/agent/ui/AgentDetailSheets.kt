@@ -67,6 +67,7 @@ import com.galiais.agent.engine.ChatArtifact
 import com.galiais.agent.engine.CliAuthStatus
 import com.galiais.agent.engine.FilePreview
 import com.galiais.agent.engine.ModelOption
+import com.galiais.agent.engine.PERMISSION_CAPABLE_AGENTS
 import com.galiais.agent.engine.WorkspaceFiles
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -265,6 +266,8 @@ fun UniversalAgentDetailScreen(
                     }
                 }
             }
+
+            if (agentId in PERMISSION_CAPABLE_AGENTS) AgentPermissionSection(app, agentId)
 
             if (logs.isNotEmpty() && (status?.showInstallationProgress == true || !status?.installError.isNullOrBlank())) {
                 CrispCard(background = G.codeBg, borderColor = G.codeBorder, padding = PaddingValues(12.dp)) {

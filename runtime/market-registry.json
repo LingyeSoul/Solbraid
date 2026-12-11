@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "skills": [
+    {
+      "id": "anthropic-skills",
+      "name": "Anthropic Skills",
+      "repo": "anthropics/skills",
+      "ref": "main",
+      "pathPrefix": "skills",
+      "summary": "Anthropic 官方技能库：文档、设计、MCP 构建与 Web 测试。"
+    },
+    {
+      "id": "superpowers",
+      "name": "Superpowers",
+      "repo": "obra/superpowers",
+      "ref": "main",
+      "pathPrefix": "skills",
+      "summary": "社区高口碑工程技能：TDD、系统化调试、代码审查与并行代理。"
+    }
+  ],
+  "pluginMarketplaces": [
+    {
+      "id": "claude-plugins-official",
+      "name": "Claude 官方插件目录",
+      "repo": "anthropics/claude-plugins-official",
+      "ref": "main",
+      "manifestPath": ".claude-plugin/marketplace.json",
+      "agents": [
+        "claude",
+        "omp"
+      ]
+    },
+    {
+      "id": "claude-code-plugins",
+      "name": "Anthropic Claude Code 插件",
+      "repo": "anthropics/claude-code",
+      "ref": "main",
+      "manifestPath": ".claude-plugin/marketplace.json",
+      "agents": [
+        "claude",
+        "omp"
+      ]
+    },
+    {
+      "id": "superpowers-marketplace",
+      "name": "Superpowers 插件市场",
+      "repo": "obra/superpowers-marketplace",
+      "ref": "main",
+      "manifestPath": ".claude-plugin/marketplace.json",
+      "agents": [
+        "claude",
+        "omp"
+      ]
+    }
+  ],
+  "npmPluginKeyword": "pi-package",
+  "mcpRegistry": "https://registry.modelcontextprotocol.io",
+  "featuredMcpQueries": [
+    "github",
+    "filesystem",
+    "browser"
+  ]
+}

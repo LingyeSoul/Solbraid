@@ -173,6 +173,8 @@
     "artifact-mermaid.js",
     "artifact-renderer.js",
     "extension-sync.mjs",
+    "extension-market.mjs",
+    "market-registry.json",
     "plugin-kernel.mjs",
     "plugin-builtins.mjs",
     "solbraid-ctl-client.mjs",

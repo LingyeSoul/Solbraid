@@ -68,7 +68,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
     val builtinMcpMode by app.extensions.builtinMcpMode.collectAsState()
     val scope = rememberCoroutineScope()
 
-    var section by rememberSaveable { mutableStateOf("plugins") } // "plugins" | "instructions" | "mcp" | "skills" | "subagents" | "hooks"
+    var section by rememberSaveable { mutableStateOf("plugins") } // "plugins" | "market" | "instructions" | "mcp" | "skills" | "subagents" | "hooks"
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var topMenuOpen by remember { mutableStateOf(false) }
     var showSyncTargets by remember { mutableStateOf(false) }
@@ -193,6 +193,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
         GaliaisScrollableTabBar(
             options = listOf(
                 "plugins" to "插件",
+                "market" to "市场",
                 "instructions" to "指令",
                 "mcp" to "MCP",
                 "skills" to "技能",
@@ -203,11 +204,13 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
             onSelect = { section = it },
         )
 
-        SearchBar(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            placeholder = "搜索当前分类",
-        )
+        if (section != "market") {
+            SearchBar(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = "搜索当前分类",
+            )
+        }
 
         if (busyMessage != null) {
             CrispCard(padding = PaddingValues(12.dp)) {
@@ -221,6 +224,16 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
             KeepAliveTabHost(activeTab = section, modifier = Modifier.fillMaxWidth()) { activeSection ->
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
                     when (activeSection) {
+                        "market" -> {
+                            MarketSection(
+                                app = app,
+                                runtimeReady = runtime.ready,
+                                projects = settings.projects,
+                                defaultCwd = settings.defaultCwd,
+                                onBusy = { busyMessage = it },
+                            )
+                        }
+
                         "plugins" -> {
                             HostPluginsSection(
                                 app = app,
@@ -596,7 +609,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                                     CompactActionButton(text = "拉取更新", tonal = true, onClick = {
                                                         scope.launch {
                                                             busyMessage = "正在更新技能 ${sk.name}…"
-                                                            try { app.extensions.importSkillFromGitHub(sk.sourceUrl) }
+                                                            try { app.extensions.importSkillFromGitHub(sk.sourceUrl, sk.targets, sk.scope) }
                                                             catch (e: Exception) { app.conversations.notify("更新失败：${e.message}") }
                                                             finally { busyMessage = null }
                                                         }
@@ -926,7 +939,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
             importSkillGitHub = false
             scope.launch {
                 busyMessage = "正在从 GitHub 克隆并校验 SKILL.md…"
-                try { app.extensions.importSkillFromGitHub(url) }
+                try { app.extensions.importSkillFromGitHub(url, listOf("all"), "global") }
                 catch (e: Exception) { app.conversations.notify("导入技能失败：${e.message}") }
                 finally { busyMessage = null }
             }

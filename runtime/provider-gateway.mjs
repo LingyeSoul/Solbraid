@@ -924,6 +924,34 @@ function validateUrl(raw, required = false) {
   return url.toString().replace(/\/+$/, "");
 }
 
+/** Keep the per-model context caps the app edits so gateway usage rows can report a real window. */
+function sanitizeModelCapabilities(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const capabilities = {};
+  for (const [name, value] of Object.entries(raw)) {
+    const model = String(name || "").trim();
+    if (!model || model.length > 200 || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const contextWindow = positiveModelNumber(value.contextWindow);
+    if (contextWindow) capabilities[model] = {contextWindow};
+  }
+  return capabilities;
+}
+
+/** Resolve a model's configured context window, following the provider's model alias map. */
+function modelContextWindow(provider, ...models) {
+  const capabilities = provider?.modelCapabilities || {};
+  for (const candidate of models) {
+    const model = String(candidate || "").trim();
+    if (!model) continue;
+    const direct = positiveModelNumber(capabilities[model]?.contextWindow);
+    if (direct) return direct;
+    const mapped = provider?.modelMap?.[model];
+    const aliased = mapped ? positiveModelNumber(capabilities[mapped]?.contextWindow) : undefined;
+    if (aliased) return aliased;
+  }
+  return 0;
+}
+
 function normalizeProvider(raw) {
   if (!raw || typeof raw !== "object") throw new Error("Invalid provider");
   const id = String(raw.id ?? "");
@@ -1017,6 +1045,7 @@ function normalizeProvider(raw) {
     models,
     modelMap,
     modelProtocols,
+    modelCapabilities: sanitizeModelCapabilities(raw.modelCapabilities),
     headers,
     queryParams,
     extraBody,
@@ -1861,7 +1890,7 @@ async function handleCompatibleIngress(provider, route, subPath, body, req, res,
   const effectiveRequested = reqMetaExtra.requestedModel || (mappedGemini !== model ? model : "");
   model = mappedGemini;
   const startedAt = Date.now();
-  const meta = {startedAt, agent: agentLabel, providerId: provider.id, providerName: provider.name, model, requestedModel: effectiveRequested, sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
+  const meta = {startedAt, agent: agentLabel, providerId: provider.id, providerName: provider.name, model, requestedModel: effectiveRequested, contextWindow: modelContextWindow(provider, model, effectiveRequested), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   const desired = route === "gemini" ? "google_gemini" : "openai_chat";
   provider = {...provider, defaultStream: stream};
   const target = resolveNativeTarget(provider, desired, model);
@@ -2113,7 +2142,7 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
   const cleanSubPath = subPath.replace(/^\/v1(?=\/)/, "");
   const allowFailover = Boolean(reqMetaExtra.allowFailover);
   const startedAt = Date.now();
-  const meta = {startedAt, agent: "codex", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
+  const meta = {startedAt, agent: "codex", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", contextWindow: modelContextWindow(provider, body.model || "", reqMetaExtra.requestedModel || ""), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   provider = {...provider, defaultStream: cleanSubPath === "/responses/compact" ? false : body.stream !== false};
   const target = resolveNativeTarget(provider, "openai_responses", body.model || "");
   const sessionVars = {sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", subagentId: String(req.headers["x-openai-subagent"] || ""), model: body.model || ""};
@@ -2231,7 +2260,7 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
 async function handleClaudeIngress(provider, subPath, query, body, req, res, signal, reqMetaExtra = {}) {
   const allowFailover = Boolean(reqMetaExtra.allowFailover);
   const startedAt = Date.now();
-  const meta = {startedAt, agent: "claude", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
+  const meta = {startedAt, agent: "claude", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", contextWindow: modelContextWindow(provider, body.model || "", reqMetaExtra.requestedModel || ""), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   provider = {...provider, defaultStream: body.stream === true};
   const target = resolveNativeTarget(provider, "anthropic_messages", body.model || "");
   const sessionVars = {sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", model: body.model || ""};
@@ -2466,6 +2495,7 @@ async function handleHttp(req, res) {
             providerName: picked.provider.name,
             model: mappedModel || requestedModel,
             requestedModel: requestedModel && mappedModel && requestedModel !== mappedModel ? requestedModel : "",
+            contextWindow: modelContextWindow(picked.provider, requestedModel, mappedModel),
             sessionId: inferredSessionId,
             source: "gateway",
             billingKind: picked.provider.billingKind,

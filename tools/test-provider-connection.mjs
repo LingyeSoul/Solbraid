@@ -57,7 +57,8 @@ const rpc = (method, params) => new Promise((resolve, reject) => {
   pending.set(id, {resolve, reject, timer}); child.stdin.write(JSON.stringify({id, method, params}) + "\n");
 });
 const provider = (id, protocol, scenario) => ({id, name: id, protocol, authMode: "none",
-  baseUrl: `http://127.0.0.1:${server.address().port}/${protocol}/${scenario}/v1`, requestOptions: {streamMode: "non_stream"}});
+  baseUrl: `http://127.0.0.1:${server.address().port}/${protocol}/${scenario}/v1`, requestOptions: {streamMode: "non_stream"},
+  modelCapabilities: {"fixture-model": {contextWindow: 1_000_000}}});
 const nativeChildren = new Set();
 try {
   const init = await rpc("initialize", {});
@@ -153,6 +154,7 @@ try {
   assert(ledger.some(row => row.status === 499));
   assert(ledger.some(row => row.status === 429));
   assert(ledger.every(row => !row.streamed), "Heartbeat traffic must not count as streamed model tokens");
+  assert(ledger.every(row => row.contextWindow === 1_000_000), "Gateway usage rows must carry the provider's configured context window");
   const error = new TypeError("fetch failed", {cause: Object.assign(new Error("https://secret.invalid?key=DO_NOT_EXPOSE"), {code: "UND_ERR_SOCKET"})});
   assert.match(providerErrorMessage(error), /UND_ERR_SOCKET/);
   assert.doesNotMatch(providerErrorMessage(error), /DO_NOT_EXPOSE/);

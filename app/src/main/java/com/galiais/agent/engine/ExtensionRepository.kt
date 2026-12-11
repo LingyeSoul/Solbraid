@@ -347,9 +347,16 @@ class ExtensionRepository(
         }.filter { it.relPath.isNotBlank() }
     }
 
-    suspend fun importSkillFromGitHub(url: String) = skillMutex.withLock {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val res = runtime.hubRequest("extensions/importSkillGitHub", jsonOf("url" to url.trim()), timeoutMs = 100_000)
+    suspend fun importSkillFromGitHub(url: String, targets: List<String>, scope: String) = skillMutex.withLock {
+        registerSkillFromGitHub(url = url, targets = targets, scope = scope, skillId = null)
+    }
+
+    private suspend fun registerSkillFromGitHub(url: String, targets: List<String>, scope: String, skillId: String?) {
+        check(runtime.snapshot.value.ready && runtime.hubAvailable) { "请先启动本地运行环境" }
+        require(targets.isNotEmpty()) { "请至少选择一个生效 Agent" }
+        val params = jsonOf("url" to url.trim())
+        skillId?.takeIf { it.isNotBlank() }?.let { params.put("skillId", it) }
+        val res = runtime.hubRequest("extensions/importSkillGitHub", params, timeoutMs = 130_000)
         val skill = ManagedSkill(
             id = res.getString("id"),
             name = res.optString("name", res.getString("id")),
@@ -359,9 +366,11 @@ class ExtensionRepository(
             source = "github",
             sourceUrl = url.trim(),
             enabled = true,
+            scope = scope,
+            targets = targets,
         )
         commit { reg -> reg.copy(skills = reg.skills.filterNot { it.id == skill.id } + skill) }
-        onNotify("已导入技能：${skill.name}")
+        onNotify("已安装技能：${skill.name}")
     }
 
     fun toggleSkill(id: String, enabled: Boolean) {
@@ -451,6 +460,130 @@ class ExtensionRepository(
             )
         }
         onNotify("已卸载插件包")
+    }
+
+    // ── Online market and native agent settings ───────────────────────────────
+
+    private fun requireMarketRuntime() {
+        check(runtime.snapshot.value.ready && runtime.hubAvailable) { "运行环境未就绪，请先启动 Linux 环境" }
+    }
+
+    suspend fun searchMarketSkills(query: String, limit: Int): MarketResult<MarketSkillListing> {
+        requireMarketRuntime()
+        val res = runtime.hubRequest(
+            "extensions/marketSearchSkills",
+            jsonOf("query" to query, "limit" to limit),
+            timeoutMs = 120_000,
+        )
+        return MarketResult(
+            items = res.arr("items").objects().map(MarketSkillListing::fromJson),
+            warning = res.optString("warning"),
+        )
+    }
+
+    suspend fun searchMarketMcp(query: String, limit: Int): MarketResult<MarketMcpListing> {
+        requireMarketRuntime()
+        val res = runtime.hubRequest(
+            "extensions/marketSearchMcp",
+            jsonOf("query" to query, "limit" to limit),
+            timeoutMs = 90_000,
+        )
+        return MarketResult(
+            items = res.arr("items").objects().map(MarketMcpListing::fromJson),
+            warning = res.optString("warning"),
+        )
+    }
+
+    suspend fun searchMarketPlugins(agent: String, query: String, limit: Int): MarketResult<MarketPluginListing> {
+        requireMarketRuntime()
+        val res = runtime.hubRequest(
+            "extensions/marketSearchPlugins",
+            jsonOf("agent" to agent, "query" to query, "limit" to limit),
+            timeoutMs = 150_000,
+        )
+        return MarketResult(
+            items = res.arr("items").objects().map(MarketPluginListing::fromJson),
+            warning = res.optString("warning"),
+        )
+    }
+
+    suspend fun installMarketSkill(listing: MarketSkillListing, targets: List<String>, scope: String) = skillMutex.withLock {
+        registerSkillFromGitHub(url = listing.installUrl, targets = targets, scope = scope, skillId = listing.skillId)
+    }
+
+    fun installMarketMcp(listing: MarketMcpListing, targets: List<String>, scope: String) {
+        require(targets.isNotEmpty()) { "请至少选择一个生效 Agent" }
+        upsertMcp(listing.toManagedServer(targets = targets, scope = scope))
+    }
+
+    suspend fun listAgentPlugins(agent: String): List<AgentPluginEntry> {
+        requireMarketRuntime()
+        val res = runtime.hubRequest(
+            "extensions/agentPluginsList",
+            jsonOf("agent" to agent),
+            timeoutMs = 90_000,
+        )
+        return res.arr("items").objects().map(AgentPluginEntry::fromJson)
+    }
+
+    suspend fun installAgentPlugin(listing: MarketPluginListing): List<AgentPluginEntry> {
+        requireMarketRuntime()
+        val res = runtime.hubRequest(
+            "extensions/agentPluginsInstall",
+            jsonOf(
+                "agent" to listing.agent,
+                "listing" to jsonOf(
+                    "name" to listing.name,
+                    "package" to listing.packageSpec,
+                    "marketplace" to listing.marketplace,
+                    "marketplaceRepo" to listing.marketplaceRepo,
+                ),
+            ),
+            timeoutMs = 600_000,
+        )
+        onNotify("已安装插件：${listing.name}")
+        return res.arr("installed").objects().map(AgentPluginEntry::fromJson)
+    }
+
+    suspend fun uninstallAgentPlugin(agent: String, id: String): List<AgentPluginEntry> {
+        requireMarketRuntime()
+        val res = runtime.hubRequest(
+            "extensions/agentPluginsUninstall",
+            jsonOf("agent" to agent, "id" to id),
+            timeoutMs = 150_000,
+        )
+        onNotify("已卸载插件：$id")
+        return res.arr("installed").objects().map(AgentPluginEntry::fromJson)
+    }
+
+    suspend fun getAgentPermissions(agent: String): AgentPermissionState {
+        requireMarketRuntime()
+        val res = runtime.hubRequest(
+            "extensions/agentPermissionsGet",
+            jsonOf("agent" to agent),
+            timeoutMs = 60_000,
+        )
+        return AgentPermissionState.fromJson(res.getJSONObject("state"))
+    }
+
+    suspend fun setAgentPermissions(agent: String, preset: String): AgentPermissionState {
+        requireMarketRuntime()
+        val res = runtime.hubRequest(
+            "extensions/agentPermissionsSet",
+            jsonOf("agent" to agent, "preset" to preset),
+            timeoutMs = 90_000,
+        )
+        return AgentPermissionState.fromJson(res.getJSONObject("state"))
+    }
+
+    suspend fun resetAgentPermissions(agent: String): AgentPermissionState {
+        requireMarketRuntime()
+        val res = runtime.hubRequest(
+            "extensions/agentPermissionsReset",
+            jsonOf("agent" to agent),
+            timeoutMs = 90_000,
+        )
+        return AgentPermissionState.fromJson(res.getJSONObject("state"))
     }
 
     /** 汇总所有已启用插件包与 Host 微内核插件提供的 `/` 快捷指令，自动注入聊天页指令补全。 */
