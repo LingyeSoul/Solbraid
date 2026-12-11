@@ -107,6 +107,8 @@ export class PiRpcDriver {
     this.seq = 0;
     this.pending = new Map();
     this.activeProcs = new Set();
+    // Pi's tool_execution_end omits args; keep the start payload so edit results can be attributed to a file.
+    this.toolArgs = new Map();
     this.activePrompt = null;
     this.lastActivity = Date.now();
     this.stderrTail = "";
@@ -453,10 +455,13 @@ export class PiRpcDriver {
 
   handleToolStart(event, run) {
     if (!event.toolCallId) return;
-    if (run) run.activeTools.add(String(event.toolCallId));
+    const tid = String(event.toolCallId);
+    if (run) run.activeTools.add(tid);
+    this.toolArgs.set(tid, event.args ?? {});
+    if (this.toolArgs.size > 64) this.toolArgs.delete(this.toolArgs.keys().next().value);
     this.emit({
       sessionUpdate: "tool_call",
-      toolCallId: String(event.toolCallId),
+      toolCallId: tid,
       title: String(event.toolName || "tool"),
       kind: piToolKind(event.toolName),
       status: "in_progress",
@@ -466,13 +471,46 @@ export class PiRpcDriver {
 
   handleToolUpdate(event, run) {
     if (!event.toolCallId) return;
+    const tid = String(event.toolCallId);
+    if (event.args !== undefined) this.toolArgs.set(tid, event.args ?? {});
     this.emit({
       sessionUpdate: "tool_call_update",
-      toolCallId: String(event.toolCallId),
+      toolCallId: tid,
       title: String(event.toolName || "tool"),
       status: "in_progress",
       ...(event.partialResult !== undefined ? {rawOutput: event.partialResult} : {}),
     });
+  }
+
+  /** Build ACP diff content from a Pi edit result. Pi exposes a unified `patch` and a display `diff`. */
+  piEditDiffContent(toolName, result, args) {
+    if (toolName !== "edit" && toolName !== "write") return [];
+    const details = result && typeof result === "object" ? result.details : null;
+    const entries = details && Array.isArray(details.perFileResults) && details.perFileResults.length
+      ? details.perFileResults
+      : (details ? [details] : []);
+    const content = [];
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object" || entry.isError === true) continue;
+      const filePath = typeof entry.path === "string" && entry.path
+        ? entry.path
+        : (args && typeof args.path === "string" ? args.path : "");
+      if (!filePath) continue;
+      const patch = typeof entry.patch === "string" && entry.patch ? entry.patch : "";
+      const diff = typeof entry.diff === "string" && entry.diff ? entry.diff : "";
+      const kind = entry.op === "create" ? "add" : entry.op === "delete" ? "delete" : entry.op === "update" ? "update" : "";
+      if (patch) {
+        content.push({type: "diff", path: filePath, diff: patch, ...(kind ? {kind} : {})});
+      } else if (entry.oldText != null || entry.newText != null) {
+        content.push({type: "diff", path: filePath, oldText: entry.oldText ?? null, newText: entry.newText ?? ""});
+      } else if (diff) {
+        content.push({type: "diff", path: filePath, diff, ...(kind ? {kind} : {})});
+      }
+    }
+    if (content.length === 0 && args && typeof args.path === "string" && args.path && toolName === "write" && typeof args.content === "string") {
+      content.push({type: "diff", path: args.path, oldText: null, newText: args.content});
+    }
+    return content;
   }
 
   handleToolEnd(event, run) {
@@ -480,14 +518,10 @@ export class PiRpcDriver {
     const tid = String(event.toolCallId);
     if (run) run.activeTools.delete(tid);
     const toolName = String(event.toolName || "").toLowerCase();
-    const content = [];
-    if (toolName === "edit") {
-      const details = event.result && typeof event.result === "object" ? event.result.details : null;
-      const args = event.args && typeof event.args === "object" ? event.args : null;
-      const filePath = args && typeof args.path === "string" ? args.path : "";
-      const diff = details && typeof details.diff === "string" ? details.diff : "";
-      if (filePath && diff) content.push({type: "diff", path: filePath, diff});
-    }
+    const cachedArgs = this.toolArgs.get(tid);
+    this.toolArgs.delete(tid);
+    const args = event.args ?? cachedArgs ?? null;
+    const content = this.piEditDiffContent(toolName, event.result, args);
     const structured = event.result && typeof event.result === "object" ? event.result.structuredContent : null;
     const exitCode = structured && typeof structured.exit_code === "number"
       ? structured.exit_code
@@ -581,6 +615,7 @@ export class PiRpcDriver {
     clearTimeout(run.stallTimer);
     if (this.activePrompt === run) this.activePrompt = null;
     this.activeProcs.delete(run);
+    this.toolArgs.clear();
     if (emitStats) {
       const stats = await this.request("get_session_stats", {}, 5000).catch(() => null);
       const context = stats && typeof stats === "object" ? stats.contextUsage : null;
@@ -782,6 +817,7 @@ export class PiRpcDriver {
       entry.reject(error);
     }
     this.pending.clear();
+    this.toolArgs.clear();
     if (this.activePrompt) this.failPrompt(this.activePrompt, error);
   }
 

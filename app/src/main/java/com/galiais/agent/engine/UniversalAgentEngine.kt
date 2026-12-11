@@ -1674,7 +1674,7 @@ class AgentHubController(val repo: ConversationRepository) {
                     status = ItemStatus.RUNNING,
                 ))
             }
-            val diffChanges = extractAcpFileDiffs(toolKind, rawInput, toolCall.arr("content").objects())
+            val diffChanges = acpFileDiffs(toolKind, rawInput, toolCall.arr("content").objects())
             repo.addRequest(PendingRequest.ToolApproval(
                 engine = kind,
                 requestId = reqId,
@@ -2148,7 +2148,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 val terminal = acpTerminalEvent(update, contentBlocks)
                 val terminalCalls = terminalAcpCalls.getOrPut(key) { mutableSetOf() }
                 if (terminal.isTerminal) terminalCalls.add(callId)
-                val diffBlocks = extractAcpFileDiffs(kindStr, rawInputObj, contentBlocks)
+                val diffBlocks = acpFileDiffs(kindStr, rawInputObj, contentBlocks)
                 val outputText = extractAcpOutputText(rawOutputAny, contentBlocks)
 
                 // 原生计划 Artifact 文件识别（implementation_plan.md / plan.md / ArtifactMetadata 计划文档 / ACP locations）
@@ -2403,38 +2403,6 @@ class AgentHubController(val repo: ConversationRepository) {
             return true
         }
         return false
-    }
-
-    private fun extractAcpFileDiffs(kind: String, rawInput: JSONObject?, contentBlocks: List<JSONObject>): List<FileDiff> {
-        val diffs = mutableListOf<FileDiff>()
-        for (block in contentBlocks) {
-            if (block.optString("type").equals("diff", ignoreCase = true)) {
-                val path = block.str("path") ?: continue
-                val precomputed = block.str("diff")
-                val oldText = block.optString("oldText", "")
-                val newText = block.optString("newText", "")
-                val editKind = block.str("kind")?.takeIf { it in setOf("add", "delete", "update") } ?: when {
-                    oldText.isEmpty() && newText.isNotEmpty() -> "add"
-                    newText.isEmpty() && oldText.isNotEmpty() -> "delete"
-                    else -> "update"
-                }
-                val diffBody = precomputed ?: unifiedDiff(path, oldText, newText)
-                diffs += FileDiff(path, editKind, diffBody)
-            }
-        }
-        if (diffs.isNotEmpty() || rawInput == null) return diffs
-        val path = rawInput.str("path") ?: rawInput.str("file_path") ?: rawInput.str("filePath") ?: return emptyList()
-        return when {
-            rawInput.has("old_string") || rawInput.has("new_string") ->
-                listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("old_string"), rawInput.optString("new_string"))))
-            rawInput.has("oldText") || rawInput.has("newText") ->
-                listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("oldText"), rawInput.optString("newText"))))
-            kind == "write" && rawInput.has("content") ->
-                listOf(FileDiff(path, "add", unifiedDiff(path, "", rawInput.optString("content"))))
-            kind == "delete" ->
-                listOf(FileDiff(path, "delete", ""))
-            else -> emptyList()
-        }
     }
 
     private fun extractAcpOutputText(rawOutput: Any?, contentBlocks: List<JSONObject>): String? =
@@ -2896,6 +2864,9 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                                 val dk = d.optString("kind", "update")
                                 val diffText = d.str("diff") ?: unifiedDiff(p, d.optString("oldText"), d.optString("newText"))
                                 FileDiff(p, dk, diffText)
+                            }.ifEmpty {
+                                // Old Pi/OMP records predate diff forwarding: rebuild the card from the tool input.
+                                if (st == ItemStatus.COMPLETED) acpFileDiffs(kindStr, toolInputObject(m.str("input")), emptyList()) else emptyList()
                             }
                             val cmd = m.str("command")
                             when {

@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import vm from "node:vm";
 import {fileURLToPath} from "node:url";
-import {agyFailureMessage, agyToolDetails, toolInputObject, toolOutputText} from "../runtime/tool-details.mjs";
+import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObject, toolOutputText} from "../runtime/tool-details.mjs";
 import {normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff} from "../runtime/acp-driver.mjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "../runtime/plan-progress.mjs";
 
@@ -12,7 +12,7 @@ export async function testToolDetails() {
   const start = source.indexOf("function upsertTurnPlan(");
   const end = source.indexOf("\nfunction buildContextBridgedPrompt(", start);
   const record = vm.runInNewContext(source.slice(start, end) + "\nrecordTurnToolUpdate", {
-    path, toolInputObject, toolOutputText, normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff,
+    path, toolInputObject, toolOutputText, derivedToolDiffBlocks, normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff,
     normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus, extractHubPlanTitle: () => "Plan",
   });
   const turn = {toolMap: new Map(), timelineOrder: []};
@@ -104,6 +104,38 @@ export async function testToolDetails() {
   record(turn, "pi-structured", {sessionUpdate: "tool_call", title: "bash", kind: "execute", status: "in_progress", rawInput: {command: "git branch -vv"}}, 17);
   record(turn, "pi-structured", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: piBashEnvelope}, 18);
   assert.equal(turn.toolMap.get("pi-structured").result, "---BRANCH---\n* main");
+
+  // Pi's tool_execution_end omits args: the file path must come from the cached
+  // start input while the unified patch comes from result.details.
+  record(turn, "pi-edit", {sessionUpdate: "tool_call", title: "edit", kind: "edit", status: "in_progress",
+    rawInput: {path: "target.txt", edits: [{oldText: "old line", newText: "new line"}]}}, 19);
+  record(turn, "pi-edit", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: {
+    content: [{type: "text", text: "Successfully replaced 1 block(s) in target.txt."}],
+    details: {
+      diff: " 1 alpha\n-2 old line\n+2 new line\n 3 omega",
+      patch: "--- target.txt\n+++ target.txt\n@@ -1,3 +1,3 @@\n alpha\n-old line\n+new line\n omega\n",
+      firstChangedLine: 2,
+    },
+  }}, 20);
+  const piEdit = JSON.parse(JSON.stringify(turn.toolMap.get("pi-edit")));
+  assert.equal(piEdit.diffs.length, 1);
+  assert.equal(piEdit.diffs[0].path, "target.txt");
+  assert.ok(piEdit.diffs[0].diff.includes("-old line") && piEdit.diffs[0].diff.includes("+new line"));
+
+  // OMP edit details expose whole-file oldText/newText even when no content diff
+  // block is forwarded; the hub must still synthesize a compact diff.
+  record(turn, "omp-edit", {sessionUpdate: "tool_call", title: "edit: sample.kt", kind: "edit", status: "pending",
+    rawInput: {path: "sample.kt", old_string: "old", new_string: "new"}}, 21);
+  record(turn, "omp-edit", {sessionUpdate: "tool_call_update", status: "completed", rawOutput: {details: {
+    path: "/workspace/sample.kt", op: "update", diff: " 1|old\n-1|old\n+1|new",
+    oldText: "old\n", newText: "new\n",
+  }}}, 22);
+  const ompEdit = JSON.parse(JSON.stringify(turn.toolMap.get("omp-edit")));
+  assert.equal(ompEdit.diffs.length, 1);
+  assert.equal(ompEdit.diffs[0].path, "/workspace/sample.kt");
+  assert.equal(ompEdit.diffs[0].kind, "update");
+  assert.ok(ompEdit.diffs[0].diff.includes("@@ -1,1 +1,1 @@"));
+  assert.ok(ompEdit.diffs[0].diff.includes("-old") && ompEdit.diffs[0].diff.includes("+new"));
 
   // Legacy pi-acp 0.0.36 streams bash through ACP terminal metadata: the actual command
   // arrives in `title`, output deltas in `_meta.terminal_output.data`, and the

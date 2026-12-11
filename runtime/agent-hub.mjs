@@ -9,7 +9,7 @@ import {createInterface} from "node:readline";
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "./plan-progress.mjs";
 import {agyModelOptions} from "./agent-model-options.mjs";
-import {agyFailureMessage, agyToolDetails, toolInputObject, toolOutputText} from "./tool-details.mjs";
+import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObject, toolOutputText} from "./tool-details.mjs";
 import {
   unifiedGatewayModelSpecs,
   openCodeLegacyModelEntry,
@@ -4298,7 +4298,27 @@ function recordTurnPlanUpdate(turn, upd) {
   }
 }
 
+/**
+ * ACP clients render file edits from `content` diff blocks. Pi and some OMP edit
+ * modes return the patch/diff only inside `rawOutput.details`, so synthesize the
+ * block from there when the agent did not send one. Mutates the forwarded update
+ * so both the transcript and the live client see the same diff.
+ */
+function attachDerivedToolDiffs(upd, turn, tid) {
+  if (!upd || (upd.sessionUpdate !== "tool_call" && upd.sessionUpdate !== "tool_call_update")) return;
+  const content = Array.isArray(upd.content) ? upd.content : [];
+  if (content.some(block => String(block?.type || "").toLowerCase() === "diff" && block.path)) return;
+  const cachedInput = toolInputObject(turn?.toolMap?.get(tid)?.input);
+  const updateInput = toolInputObject(upd.rawInput);
+  const fallbackPath = typeof cachedInput?.path === "string" && cachedInput.path
+    ? cachedInput.path
+    : (typeof updateInput?.path === "string" ? updateInput.path : "");
+  const derived = derivedToolDiffBlocks(upd.rawOutput, fallbackPath);
+  if (derived.length) upd.content = [...content, ...derived];
+}
+
 function recordTurnToolUpdate(turn, tid, upd, now) {
+  attachDerivedToolDiffs(upd, turn, tid);
   if (!turn.metaToolNames) turn.metaToolNames = new Map();
   const incomingTitle = String(upd.title || "");
   const title = isAcpMetaToolName(incomingTitle) ? incomingTitle : turn.metaToolNames.get(tid) || incomingTitle;

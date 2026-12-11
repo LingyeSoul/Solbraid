@@ -141,6 +141,69 @@ internal fun toolValueText(value: Any?): String {
     }
 }
 
+/**
+ * ACP file diffs from `content` blocks, with a fallback for Pi/OMP edit payloads
+ * that only expose the replacement text in `rawInput`. Pi's edit tool sends an
+ * `edits` array; OMP's replace mode sends `old_string`/`new_string`.
+ */
+internal fun acpFileDiffs(kind: String, rawInput: JSONObject?, contentBlocks: List<JSONObject>): List<FileDiff> {
+    val diffs = mutableListOf<FileDiff>()
+    for (block in contentBlocks) {
+        if (!block.optString("type").equals("diff", ignoreCase = true)) continue
+        val path = block.cleanStr("path") ?: continue
+        val precomputed = block.str("diff")?.takeIf { it.isNotBlank() }
+        val oldText = block.str("oldText").orEmpty()
+        val newText = block.str("newText").orEmpty()
+        val editKind = block.str("kind")?.takeIf { it in setOf("add", "delete", "update") } ?: when {
+            oldText.isEmpty() && newText.isNotEmpty() -> "add"
+            newText.isEmpty() && oldText.isNotEmpty() -> "delete"
+            else -> "update"
+        }
+        diffs += FileDiff(path, editKind, precomputed ?: unifiedDiff(path, oldText, newText))
+    }
+    if (diffs.isNotEmpty() || rawInput == null) return diffs
+    val path = rawInput.cleanStr("path") ?: rawInput.cleanStr("file_path") ?: rawInput.cleanStr("filePath")
+        ?: return emptyList()
+    val edits = rawInput.optJSONArray("edits")
+    if (edits != null && edits.length() > 0) {
+        val parts = mutableListOf<String>()
+        var editKind = "update"
+        for (index in 0 until edits.length()) {
+            val edit = edits.optJSONObject(index) ?: continue
+            val op = edit.cleanStr("op")
+            editKind = when (op) {
+                "create", "add" -> "add"
+                "delete" -> "delete"
+                else -> editKind
+            }
+            val diff = edit.cleanStr("diff")
+            if (diff != null) {
+                // Patch-mode edit entries carry hunk text without file headers.
+                parts += if (diff.startsWith("@@") || diff.startsWith("--- ")) diff else "@@\n$diff"
+            } else if (edit.has("oldText") || edit.has("newText")) {
+                parts += unifiedDiff(path, edit.str("oldText").orEmpty(), edit.str("newText").orEmpty())
+            }
+        }
+        if (parts.isNotEmpty()) {
+            val body = parts.joinToString("\n") { part ->
+                part.lineSequence().dropWhile { it.startsWith("--- ") || it.startsWith("+++ ") }.joinToString("\n")
+            }
+            return listOf(FileDiff(path, editKind, "--- a/$path\n+++ b/$path\n$body\n"))
+        }
+    }
+    return when {
+        rawInput.has("old_string") || rawInput.has("new_string") ->
+            listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("old_string"), rawInput.optString("new_string"))))
+        rawInput.has("oldText") || rawInput.has("newText") ->
+            listOf(FileDiff(path, "update", unifiedDiff(path, rawInput.optString("oldText"), rawInput.optString("newText"))))
+        kind == "write" && rawInput.has("content") ->
+            listOf(FileDiff(path, "add", unifiedDiff(path, "", rawInput.optString("content"))))
+        kind == "delete" ->
+            listOf(FileDiff(path, "delete", ""))
+        else -> emptyList()
+    }
+}
+
 internal fun toolOutputText(raw: Any?, blocks: JSONArray? = null): String? {
     val parts = listOf(toolValueText(raw), toolValueText(blocks)).filter { it.isNotBlank() }
     return parts.filterIndexed { index, text ->

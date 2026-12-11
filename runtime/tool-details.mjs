@@ -91,6 +91,36 @@ export function toolOutputText(rawOutput, content = []) {
   return parts.filter((s, i) => !parts.some((other, j) => j !== i && other.includes(s) && (other !== s || j < i))).join("\n");
 }
 
+/**
+ * ACP clients render file edits from `content` diff blocks. Pi and some OMP
+ * edit modes expose the patch only in `rawOutput.details`; synthesize the
+ * blocks from there when the agent did not already send one.
+ */
+export function derivedToolDiffBlocks(rawOutput, fallbackPath = "") {
+  const details = rawOutput && typeof rawOutput === "object" ? rawOutput.details : null;
+  if (!details || typeof details !== "object") return [];
+  const entries = Array.isArray(details.perFileResults) && details.perFileResults.length
+    ? details.perFileResults
+    : [details];
+  const blocks = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object" || entry.isError === true) continue;
+    const filePath = typeof entry.path === "string" && entry.path ? entry.path : fallbackPath;
+    if (!filePath) continue;
+    const patch = typeof entry.patch === "string" ? entry.patch : "";
+    const diff = typeof entry.diff === "string" ? entry.diff : "";
+    const kind = entry.op === "create" ? "add" : entry.op === "delete" ? "delete" : entry.op === "update" ? "update" : "";
+    if (patch) {
+      blocks.push({type: "diff", path: filePath, diff: patch, ...(kind ? {kind} : {})});
+    } else if (entry.oldText != null || entry.newText != null) {
+      blocks.push({type: "diff", path: filePath, oldText: entry.oldText ?? null, newText: entry.newText ?? ""});
+    } else if (diff) {
+      blocks.push({type: "diff", path: filePath, diff, ...(kind ? {kind} : {})});
+    }
+  }
+  return blocks;
+}
+
 /** The native error step has no body; result.error carries the actual failure. */
 export function agyFailureMessage(resultError, stderr, exitCode) {
   let detail = resultError;
