@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +53,7 @@ import androidx.compose.ui.zIndex
 import android.webkit.WebView
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.browser.BrowserApproval
+import com.galiais.agent.engine.browser.BrowserSessionSummary
 import com.galiais.agent.engine.browser.BrowserTabInfo
 import com.galiais.agent.engine.browser.BrowserUiState
 import kotlinx.coroutines.CancellationException
@@ -68,6 +70,7 @@ fun BrowserSheet(
 ) {
     val sessionId = uiState.sessionId
     val scope = rememberCoroutineScope()
+    val sessions by app.browserUse.sessionSummaries.collectAsState()
     var address by remember(sessionId) { mutableStateOf(uiState.url) }
     var webViewHolder by remember(sessionId) { mutableStateOf<WebView?>(null) }
     val overlayInteraction = remember { MutableInteractionSource() }
@@ -116,15 +119,16 @@ fun BrowserSheet(
             ) {
                 Surface(color = G.surface) {
                     Column {
+                        // Single header row: close + navigation cluster on the left, title fills the rest.
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(52.dp)
-                                .padding(horizontal = 6.dp),
+                                .padding(start = 2.dp, end = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            IconButton(onClick = onDismiss) {
+                            IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp)) {
                                 Icon(
                                     GaliaisIcons.Close,
                                     contentDescription = "关闭浏览器",
@@ -132,8 +136,28 @@ fun BrowserSheet(
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
+                            BrowserNavButton(
+                                icon = GaliaisIcons.ArrowLeft,
+                                label = "后退",
+                                enabled = uiState.canGoBack,
+                                onClick = { runAction("back", JSONObject().put("sessionId", sessionId)) },
+                            )
+                            BrowserNavButton(
+                                icon = GaliaisIcons.Refresh,
+                                label = "刷新",
+                                enabled = true,
+                                onClick = { runAction("reload", JSONObject().put("sessionId", sessionId)) },
+                            )
+                            BrowserNavButton(
+                                icon = GaliaisIcons.ArrowForward,
+                                label = "前进",
+                                enabled = uiState.canGoForward,
+                                onClick = { runAction("forward", JSONObject().put("sessionId", sessionId)) },
+                            )
                             Column(
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(start = 6.dp),
                                 verticalArrangement = Arrangement.spacedBy(1.dp),
                             ) {
                                 Text(
@@ -152,47 +176,6 @@ fun BrowserSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 4.dp, end = 10.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            IconButton(
-                                enabled = uiState.canGoBack,
-                                onClick = { runAction("back", JSONObject().put("sessionId", sessionId)) },
-                            ) {
-                                Icon(
-                                    GaliaisIcons.ArrowLeft,
-                                    contentDescription = "后退",
-                                    tint = if (uiState.canGoBack) G.ink else G.inkSubtle,
-                                    modifier = Modifier.size(19.dp),
-                                )
-                            }
-                            IconButton(
-                                enabled = uiState.canGoForward,
-                                onClick = { runAction("forward", JSONObject().put("sessionId", sessionId)) },
-                            ) {
-                                Icon(
-                                    GaliaisIcons.ArrowForward,
-                                    contentDescription = "前进",
-                                    tint = if (uiState.canGoForward) G.ink else G.inkSubtle,
-                                    modifier = Modifier.size(19.dp),
-                                )
-                            }
-                            IconButton(
-                                onClick = { runAction("reload", JSONObject().put("sessionId", sessionId)) },
-                            ) {
-                                Icon(
-                                    GaliaisIcons.Refresh,
-                                    contentDescription = "刷新",
-                                    tint = G.ink,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                            Spacer(Modifier.weight(1f))
                             if (uiState.loading) {
                                 Text(
                                     "加载中…",
@@ -249,9 +232,12 @@ fun BrowserSheet(
                         BrowserTabStrip(
                             tabs = uiState.tabs,
                             canAdd = uiState.tabs.size < app.settings.state.value.browserUse.maxTabsPerSession,
+                            sessions = sessions,
+                            currentSessionId = sessionId,
                             onSelect = { app.browserUse.selectTab(sessionId, it) },
                             onClose = { app.browserUse.closeTab(sessionId, it) },
                             onNew = { app.browserUse.newTab(sessionId) },
+                            onSelectSession = { app.browserUse.showBrowser(it) },
                         )
                         HeaderProgressSlot(uiState.loading)
                     }
@@ -373,6 +359,28 @@ fun BrowserSheet(
     }
 }
 
+/** Compact icon button for the header navigation cluster; the a11y label doubles as the stable handle. */
+@Composable
+private fun BrowserNavButton(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    IconButton(
+        enabled = enabled,
+        onClick = onClick,
+        modifier = Modifier.size(38.dp),
+    ) {
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = if (enabled) G.ink else G.inkSubtle,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
 @Composable
 private fun BrowserControlBanner(
     controlling: Boolean,
@@ -420,9 +428,12 @@ private fun BrowserControlBanner(
 private fun BrowserTabStrip(
     tabs: List<BrowserTabInfo>,
     canAdd: Boolean,
+    sessions: List<BrowserSessionSummary>,
+    currentSessionId: String,
     onSelect: (String) -> Unit,
     onClose: (String) -> Unit,
     onNew: () -> Unit,
+    onSelectSession: (String) -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -431,6 +442,13 @@ private fun BrowserTabStrip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        if (sessions.size > 1) {
+            BrowserSessionSwitcher(
+                sessions = sessions,
+                currentSessionId = currentSessionId,
+                onSelect = onSelectSession,
+            )
+        }
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -461,6 +479,44 @@ private fun BrowserTabStrip(
                 tint = if (canAdd) G.ink else G.inkSubtle,
                 modifier = Modifier.size(13.dp),
             )
+        }
+    }
+}
+
+/** Session switcher shown only when the agent and the conversation opened separate sessions. */
+@Composable
+private fun BrowserSessionSwitcher(
+    sessions: List<BrowserSessionSummary>,
+    currentSessionId: String,
+    onSelect: (String) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val index = sessions.indexOfFirst { it.sessionId == currentSessionId }
+    Box {
+        TagPill(
+            text = if (index >= 0) "会话 ${index + 1}/${sessions.size}" else "会话 ${sessions.size}",
+            fg = G.accent,
+            bg = G.accentContainer,
+            onClick = { expanded = true },
+        )
+        GaliaisAnchoredPopover(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            preferAbove = false,
+            minWidth = 220.dp,
+            maxWidth = 280.dp,
+        ) {
+            sessions.forEach { item ->
+                GaliaisMenuRow(
+                    title = item.title.ifBlank { browserHostLabel(item.url) },
+                    subtitle = "标签 ${item.tabCount}" + if (item.userHasControl) " · 你正在控制" else "",
+                    selected = item.sessionId == currentSessionId,
+                    onClick = {
+                        expanded = false
+                        onSelect(item.sessionId)
+                    },
+                )
+            }
         }
     }
 }

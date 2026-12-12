@@ -1493,13 +1493,14 @@ description: Solbraid 零子进程原生控制命令（\`solbraid\` CLI）。用
 - 通用动作直调：\`solbraid call <action> --json '{...}'\`
 
 ## 5. 浏览器使用（Browser Use · 多会话）
-- 状态与打开：\`solbraid browser status\` / \`solbraid browser open --json '{"url":"https://example.com","sessionId":"main"}'\`
-- 感知与操作：\`solbraid browser snapshot --json '{"sessionId":"main"}'\` / \`solbraid browser read --json '{"maxChars":8000}'\` / \`solbraid browser click --json '{"ref":"e1"}'\` / \`solbraid browser type --json '{"ref":"e2","text":"关键词","submit":true}'\`
+- 状态与打开：\`solbraid browser status\` / \`solbraid browser open --json '{"url":"https://example.com"}'\`
+- 感知与操作：\`solbraid browser snapshot\` / \`solbraid browser read --json '{"maxChars":8000}'\` / \`solbraid browser click --json '{"ref":"e1"}'\` / \`solbraid browser type --json '{"ref":"e2","text":"关键词","submit":true}'\`
 - 等待与导航：\`solbraid browser wait --json '{"text":"结果","timeoutMs":10000}'\` / \`solbraid browser back\` / \`solbraid browser forward\` / \`solbraid browser reload\`
 - 标签页、对话框与截图：\`solbraid browser tabs --json '{"action":"new","url":"..."}'\` / \`solbraid browser dialog --json '{"accept":true}'\` / \`solbraid browser screenshot\`（自动落盘 \`imagePath\`，用 \`read_file\` 查看，不塞大 Base64）
 - 日志与人工接管：\`solbraid browser logs\` / \`solbraid browser ask-user --json '{"reason":"需要登录或验证码"}'\`（最多等待约 5 分钟，超时后 Agent 可继续其他工作）
-- 清理：\`solbraid browser close --json '{"sessionId":"main"}'\` / \`solbraid browser clear-data\`
-- 多会话并行时显式传 \`sessionId\`；未传时客户端自动透传环境变量 \`SOLBRAID_SESSION_ID\`。页面正文仅通过 snapshot/read 返回，禁止写入日志。
+- 清理：\`solbraid browser close\` / \`solbraid browser clear-data\`
+- 会话规则：默认**不要传 \`sessionId\`**，客户端自动透传环境变量 \`SOLBRAID_SESSION_ID\`，与用户在该会话页看到的浏览器面板是同一个会话，用户可随时接管、收起后重新打开。
+- 仅当用户明确要求并行独立浏览时才传语义化 \`sessionId\`（如 \`research\`）；禁止使用 \`main\`/\`default\`/\`test\` 这类通用名，否则会额外开出一套用户点不到的会话。页面正文仅通过 snapshot/read 返回，禁止写入日志。
 `;
 
 async function ensureBuiltinPluginSdkSkill() {

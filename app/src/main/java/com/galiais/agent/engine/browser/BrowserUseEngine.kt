@@ -61,6 +61,10 @@ import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+/** Blank-frame retries for one screenshot; a tab that just navigated paints late, not never. */
+private const val SCREENSHOT_CAPTURE_ATTEMPTS = 5
+private const val SCREENSHOT_CAPTURE_RETRY_MS = 150L
+
 /**
  * Android-native browser-use engine.
  *
@@ -84,6 +88,9 @@ class BrowserUseEngine(
     private val tunnels = ConcurrentHashMap<Int, Int>() // vmPort -> localPort
     private val hostValidationCache = ConcurrentHashMap<String, HostValidation>()
     private val approvalLock = Mutex()
+
+    /** Upper bound for waiting on the asynchronous onPageStarted callback of goBack/goForward/reload. */
+    private val loadStartGraceMs = 1_500L
 
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
@@ -265,9 +272,13 @@ class BrowserUseEngine(
         return created
     }
 
+    /** Tab the per-session cap drops before a new tab replaces it; mirrors createTab's victim choice. */
+    private fun tabEvictionTarget(session: BrowserSession): BrowserTab? =
+        session.tabs.values.firstOrNull { it.id != session.activeTabId }
+
     private fun createTab(session: BrowserSession, cfg: BrowserUseConfig, initialUrl: String): BrowserTab {
         if (session.tabs.size >= cfg.maxTabsPerSession) {
-            val victim = session.tabs.values.firstOrNull { it.id != session.activeTabId }
+            val victim = tabEvictionTarget(session)
                 ?: throw IllegalStateException("浏览器标签页已达上限 ${cfg.maxTabsPerSession}，请先关闭一个标签页")
             destroyTab(session, victim, keepActive = false)
         }
@@ -368,6 +379,11 @@ class BrowserUseEngine(
         val targetUrl = prepareUrl(policy)
         session.lastSnapshotTabId = ""
         val newTab = params.optBoolean("newTab", false) || session.tabs.isEmpty()
+        val evictedTabId = if (newTab && session.tabs.size >= cfg.maxTabsPerSession) {
+            tabEvictionTarget(session)?.id.orEmpty()
+        } else {
+            ""
+        }
         val tab = if (newTab) createTab(session, cfg, targetUrl) else ensureTab(session, cfg).also {
             navigate(it, targetUrl)
         }
@@ -377,6 +393,7 @@ class BrowserUseEngine(
         return baseTabJson(session, tab)
             .put("ok", true)
             .put("timedOut", tab.loading)
+            .put("evictedTabId", evictedTabId.ifBlank { JSONObject.NULL })
     }
 
     private suspend fun prepareUrl(policy: BrowserUrlPolicyResult): String {
@@ -674,10 +691,17 @@ class BrowserUseEngine(
     }
 
     private suspend fun handleTabs(session: BrowserSession, params: JSONObject, cfg: BrowserUseConfig): JSONObject {
+        var evictedTabId = ""
         when (params.optString("action", "list").trim().lowercase()) {
             "list" -> Unit
             "new" -> {
                 val rawUrl = params.optString("url").trim()
+                // Report the tab that the tab cap will drop, otherwise the agent silently loses it.
+                evictedTabId = if (session.tabs.size >= cfg.maxTabsPerSession) {
+                    tabEvictionTarget(session)?.id.orEmpty()
+                } else {
+                    ""
+                }
                 val tab = if (rawUrl.isBlank()) {
                     createTab(session, cfg, "about:blank")
                 } else {
@@ -708,6 +732,7 @@ class BrowserUseEngine(
         return JSONObject().put("ok", true)
             .put("sessionId", session.id)
             .put("activeTabId", session.activeTabId)
+            .put("evictedTabId", evictedTabId.ifBlank { JSONObject.NULL })
             .put("tabs", tabsJson(session))
     }
 
@@ -756,7 +781,7 @@ class BrowserUseEngine(
         val attached = tab.webView.parent != null
         val pageTextLength = evalJs(tab, "document.body ? document.body.innerText.length : 0", 2_000)
             ?.trim()?.toIntOrNull() ?: 0
-        val bitmap = captureBitmap(tab, strictBlank = !visible || !attached, pageHasText = pageTextLength > 0)
+        val bitmap = awaitPaintedFrame(tab, strictBlank = !visible || !attached, pageHasText = pageTextLength > 0)
         val sourceWidth = bitmap.width
         val sourceHeight = bitmap.height
         val scaled = if (sourceWidth > maxWidth) {
@@ -803,27 +828,29 @@ class BrowserUseEngine(
             bitmap.recycle()
             throw IllegalStateException("浏览器截图失败：${it.message ?: "WebView 绘制异常"}")
         }
-        var transparent = true
-        var uniform = true
-        var firstColor = 0
-        val stepX = (width / 12).coerceAtLeast(1)
-        val stepY = (height / 12).coerceAtLeast(1)
-        var y = stepY / 2
-        while (y < height) {
-            var x = stepX / 2
-            while (x < width) {
-                val pixel = bitmap.getPixel(x, y)
-                if (Color.alpha(pixel) != 0) transparent = false
-                if (firstColor == 0) firstColor = pixel else if (pixel != firstColor) uniform = false
-                x += stepX
-            }
-            y += stepY
-        }
-        if (transparent || ((strictBlank || pageHasText) && uniform)) {
+        val sampling = sampleFrame(width, height) { x, y -> bitmap.getPixel(x, y) }
+        if (sampling.transparent || ((strictBlank || pageHasText) && sampling.uniform)) {
             bitmap.recycle()
-            throw IllegalStateException("浏览器截图返回空白；后台截图在部分机型/后台不可用，请打开浏览器面板或切换截图模式")
+            throw BlankFrameException("浏览器截图返回空白；后台截图在部分机型/后台不可用，请打开浏览器面板或切换截图模式")
         }
         return bitmap
+    }
+
+    /**
+     * A freshly navigated WebView can hand back a uniform frame before it paints any content.
+     * Retry with linear backoff so a slow first paint does not turn into a failed screenshot.
+     */
+    private suspend fun awaitPaintedFrame(tab: BrowserTab, strictBlank: Boolean, pageHasText: Boolean): Bitmap {
+        var attempt = 0
+        while (true) {
+            try {
+                return captureBitmap(tab, strictBlank = strictBlank, pageHasText = pageHasText)
+            } catch (blank: BlankFrameException) {
+                attempt += 1
+                if (attempt >= SCREENSHOT_CAPTURE_ATTEMPTS) throw blank
+                delay(SCREENSHOT_CAPTURE_RETRY_MS * attempt)
+            }
+        }
     }
 
     private fun handleLogs(session: BrowserSession, params: JSONObject): JSONObject {
@@ -1009,6 +1036,10 @@ class BrowserUseEngine(
 
     private suspend fun awaitLoad(tab: BrowserTab, timeoutMs: Long) {
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        // goBack/goForward/reload start the load asynchronously, so waiting for "not loading" first
+        // would drain nothing and leave the reply holding the pre-navigation url, title and history flags.
+        val startDeadline = SystemClock.elapsedRealtime() + minOf(loadStartGraceMs, timeoutMs / 4)
+        while (!tab.loading && SystemClock.elapsedRealtime() < startDeadline) delay(50)
         while (tab.loading && SystemClock.elapsedRealtime() < deadline) delay(120)
         val state = evalJson(tab, BrowserScripts.pageStateScript(), 3_000)
         if (state != null) {
@@ -1510,3 +1541,31 @@ class BrowserUseEngine(
         }
     }
 }
+
+/** ARGB frame sampling; a frame without any opaque pixel or contrast carries no page content. */
+internal data class FrameSampling(val transparent: Boolean, val uniform: Boolean)
+
+/** Samples a captured frame on a 12x12 grid; `pixelAt` stays injectable so the blank rule is testable off-device. */
+internal fun sampleFrame(width: Int, height: Int, pixelAt: (Int, Int) -> Int): FrameSampling {
+    var transparent = true
+    var uniform = true
+    var firstColor = 0
+    val stepX = (width / 12).coerceAtLeast(1)
+    val stepY = (height / 12).coerceAtLeast(1)
+    var y = stepY / 2
+    while (y < height) {
+        var x = stepX / 2
+        while (x < width) {
+            val pixel = pixelAt(x, y)
+            // Mirror Color.alpha without touching android.graphics.Color so the rule runs in JVM tests.
+            if ((pixel ushr 24) != 0) transparent = false
+            if (firstColor == 0) firstColor = pixel else if (pixel != firstColor) uniform = false
+            x += stepX
+        }
+        y += stepY
+    }
+    return FrameSampling(transparent = transparent, uniform = uniform)
+}
+
+/** A frame the WebView paints before it renders content; retried by BrowserUseEngine before a screenshot fails. */
+private class BlankFrameException(message: String) : IllegalStateException(message)
