@@ -14,6 +14,13 @@ import {
   listClaudeSubagentsMerged,
   getClaudeSubagentMessagesMerged,
 } from "../runtime/claude-subagents.mjs";
+import {
+  listOpenCodeSubagents,
+  readOpenCodeSubagentTranscript,
+  listOmpSubagents,
+  readOmpSubagentTranscript,
+  resolveNativeSubagentDescriptor,
+} from "../runtime/subagent-history.mjs";
 
 const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "solbraid-subagent-test-"));
 
@@ -204,13 +211,151 @@ try {
   assert.equal(fetchedByToolUse.messages.length, 2, "must fall back to reading disk JSONL when SDK returns empty");
 
   // =========================================================================
-  // 3. Packaging guard: runtime/components.json must register claude-subagents.mjs
+  // 3. OpenCode: parent_id child sessions + session_message/session_part replay
+  // =========================================================================
+  const openCodeDbPath = path.join(tmpRoot, "opencode", "opencode.db");
+  await fsp.mkdir(path.dirname(openCodeDbPath), {recursive: true});
+  const openCodeParent = "ses_testparent0000000000000";
+  const openCodeChild = "ses_testchild00000000000000";
+  const ocDb = new DatabaseSync(openCodeDbPath);
+  ocDb.exec(`
+    CREATE TABLE session_v2 (
+      id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, agent TEXT, directory TEXT,
+      time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+    );
+    CREATE TABLE session_message (
+      id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER NOT NULL, data TEXT NOT NULL
+    );
+    CREATE TABLE session_part (
+      message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, data TEXT NOT NULL,
+      PRIMARY KEY(message_id, ordinal)
+    );
+  `);
+  ocDb.prepare("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)").run(
+    openCodeParent, null, "Parent session", "build", "/workspace", 1000, 1000,
+  );
+  ocDb.prepare("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)").run(
+    openCodeChild, openCodeParent, "Audit OpenCode child", "general", "/workspace", 2000, 3000,
+  );
+  const ocInsertMsg = ocDb.prepare("INSERT INTO session_message VALUES (?,?,?,?,?)");
+  ocInsertMsg.run("msg-oc-user", openCodeChild, "user", 1, JSON.stringify({text: "Review the OpenCode subagent transcript reader."}));
+  ocInsertMsg.run("msg-oc-assistant", openCodeChild, "assistant", 2, "{}");
+  const ocInsertPart = ocDb.prepare("INSERT INTO session_part VALUES (?,?,?,?,?,?)");
+  ocInsertPart.run("msg-oc-assistant", openCodeChild, 0, "reasoning", null, JSON.stringify({type: "reasoning", text: "Inspect session_part rows."}));
+  ocInsertPart.run("msg-oc-assistant", openCodeChild, 1, "text", null, JSON.stringify({type: "text", text: "Found the child transcript."}));
+  ocInsertPart.run("msg-oc-assistant", openCodeChild, 2, "tool", "call-oc-1", JSON.stringify({
+    type: "tool",
+    name: "shell",
+    state: {status: "completed", input: {command: "printf ok"}, content: [{type: "text", text: "ok"}]},
+  }));
+  ocInsertPart.run("msg-oc-assistant", openCodeChild, 3, "tool", "call-oc-2", JSON.stringify({
+    type: "tool",
+    name: "edit",
+    state: {status: "error", input: {path: "x"}, error: {message: "No changes to apply"}},
+  }));
+  ocDb.close();
+
+  const ocChildren = await listOpenCodeSubagents({databaseFile: openCodeDbPath, parentSessionId: openCodeParent});
+  assert.equal(ocChildren.length, 1, "should list OpenCode child sessions by parent_id");
+  assert.equal(ocChildren[0].id, openCodeChild);
+  assert.equal(ocChildren[0].title, "Audit OpenCode child");
+  assert.equal(ocChildren[0].role, "general");
+  assert.ok(ocChildren[0].promptPreview.includes("Review the OpenCode subagent"));
+
+  const ocTranscript = await readOpenCodeSubagentTranscript({databaseFile: openCodeDbPath, sessionId: openCodeChild});
+  assert.equal(ocTranscript.title, "Audit OpenCode child");
+  assert.equal(ocTranscript.messages[0].role, "user");
+  assert.ok(ocTranscript.messages.some(m => m.role === "thought" && m.text.includes("session_part")));
+  assert.ok(ocTranscript.messages.some(m => m.role === "assistant" && m.text.includes("Found the child transcript")));
+  const ocTool = ocTranscript.messages.find(m => m.role === "tool");
+  assert.ok(ocTool && ocTool.text.includes("printf ok") && ocTool.text.includes("ok"), "OpenCode tool part must include input and output");
+  assert.ok(ocTranscript.messages.some(m => m.role === "tool" && m.text.includes("No changes to apply")), "OpenCode failed tool must surface its error message");
+  const ocLimited = await readOpenCodeSubagentTranscript({databaseFile: openCodeDbPath, sessionId: openCodeChild, limit: 2});
+  assert.equal(ocLimited.messages.length, 2, "transcript limit must be honored for OpenCode");
+  assert.equal(ocLimited.messages[0].role, "user", "first user prompt must be preserved when truncating");
+
+  // OpenCode children share the same "spawned by another session" preamble, so a
+  // unique title must win over the near-identical prompt preview.
+  const ambiguousOpenCodeChildren = [
+    {id: "ses_oc_a", title: "Runtime browser wiring", role: "general", promptPreview: "You are a subagent spawned by another session. Runtime work."},
+    {id: "ses_oc_b", title: "Browser settings and UI", role: "general", promptPreview: "You are a subagent spawned by another session. Settings work."},
+  ];
+  assert.equal(
+    resolveNativeSubagentDescriptor(ambiguousOpenCodeChildren, {
+      role: "general",
+      title: "Browser settings and UI",
+      prompt: "You are a subagent spawned by another session.",
+    })?.id,
+    "ses_oc_b",
+    "unique child title must beat the shared OpenCode prompt preamble",
+  );
+
+  // =========================================================================
+  // 4. OMP: child JSONL lives under the parent session directory
+  // =========================================================================
+  const ompAgentDir = path.join(tmpRoot, "omp", "agent");
+  const ompParentId = "11111111-2222-3333-4444-555555555555";
+  const ompSessionBase = `2026-01-01T00-00-00-000Z_${ompParentId}`;
+  const ompProjectDir = path.join(ompAgentDir, "sessions", "-workspace");
+  const ompChildDir = path.join(ompProjectDir, ompSessionBase);
+  await fsp.mkdir(ompChildDir, {recursive: true});
+  await fsp.writeFile(
+    path.join(ompProjectDir, `${ompSessionBase}.jsonl`),
+    JSON.stringify({type: "session", version: 3, id: ompParentId, cwd: "/workspace"}) + "\n",
+    "utf8",
+  );
+  await fsp.writeFile(
+    path.join(ompChildDir, "AuditJob.jsonl"),
+    [
+      {type: "title", v: 1, title: "OMP audit job"},
+      {type: "session", version: 3, id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", cwd: "/workspace"},
+      {type: "session_init", task: "Audit the OMP subagent reader.", agent: "reviewer", parentToolCallId: "call-omp-1"},
+      {type: "message", message: {role: "user", content: [{type: "text", text: "Audit the OMP subagent reader."}]}},
+      {type: "message", message: {role: "assistant", content: [
+        {type: "thinking", thinking: "Read the JSONL rows first."},
+        {type: "toolCall", name: "read", arguments: {path: "runtime/subagent-history.mjs"}},
+        {type: "text", text: "OMP child report ready."},
+      ]}},
+      {type: "message", message: {role: "toolResult", toolName: "read", content: [{type: "text", text: "file contents"}]}},
+    ].map(row => JSON.stringify(row)).join("\n") + "\n",
+    "utf8",
+  );
+
+  const ompChildren = await listOmpSubagents({agentDir: ompAgentDir, parentSessionId: ompParentId});
+  assert.equal(ompChildren.length, 1, "should list OMP child JSONL files in the parent session directory");
+  assert.equal(ompChildren[0].id, "AuditJob");
+  assert.equal(ompChildren[0].title, "OMP audit job");
+  assert.equal(ompChildren[0].role, "reviewer");
+  assert.equal(ompChildren[0].toolCallId, "call-omp-1");
+
+  const ompTranscript = await readOmpSubagentTranscript({
+    agentDir: ompAgentDir,
+    parentSessionId: ompParentId,
+    subagentId: "AuditJob",
+  });
+  assert.equal(ompTranscript.title, "OMP audit job");
+  assert.equal(ompTranscript.messages[0].role, "user");
+  assert.ok(ompTranscript.messages.some(m => m.role === "thought" && m.text.includes("JSONL rows")));
+  assert.ok(ompTranscript.messages.some(m => m.role === "tool" && m.text.includes("subagent-history.mjs")));
+  assert.ok(ompTranscript.messages.some(m => m.role === "assistant" && m.text.includes("OMP child report ready")));
+  assert.ok(ompTranscript.messages.some(m => m.role === "tool" && m.name.includes("工具结果")));
+
+  const resolvedOmp = resolveNativeSubagentDescriptor(ompChildren, {
+    subagentId: "missing-job",
+    prompt: "Audit the OMP subagent reader.",
+  });
+  assert.equal(resolvedOmp?.id, "AuditJob", "prompt preview must resolve the OMP child when the hint is stale");
+  assert.equal(resolveNativeSubagentDescriptor(ompChildren, {subagentId: "AuditJob"})?.id, "AuditJob");
+
+  // =========================================================================
+  // 5. Packaging guard: runtime/components.json must register claude-subagents.mjs + subagent-history.mjs
   // =========================================================================
   const compPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../runtime/components.json");
   const comp = JSON.parse(fs.readFileSync(compPath, "utf8"));
   assert.ok(comp.runtimeFiles.includes("claude-subagents.mjs"), "claude-subagents.mjs must be registered in runtime/components.json");
+  assert.ok(comp.runtimeFiles.includes("subagent-history.mjs"), "subagent-history.mjs must be registered in runtime/components.json");
 
-  console.log("PASS: test-subagent-all-agents.mjs (Antigravity + Claude + packaging checks)");
+  console.log("PASS: test-subagent-all-agents.mjs (Antigravity + Claude + OpenCode + OMP + packaging checks)");
 } finally {
   await fsp.rm(tmpRoot, {recursive: true, force: true});
 }

@@ -6,6 +6,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.galiais.agent.engine.browser.BrowserUseConfig
 import com.galiais.agent.engine.mobile.MobileUseConfig
 import com.galiais.agent.island.DynamicIslandConfig
 import com.galiais.agent.island.ISLAND_MODE_AUTO
@@ -162,6 +163,8 @@ data class SettingsState(
     val selfBuild: SelfBuildConfig = SelfBuildConfig(),
     /** 双模式 AI 手机操控（Mobile-Use）配置：chroot/Root 与 PRoot/无障碍统一护栏与后端路由。 */
     val mobileUse: MobileUseConfig = MobileUseConfig(),
+    /** AI browser use (Browser-Use) configuration: panel behavior, screenshot mode, limits and UA mode. */
+    val browserUse: BrowserUseConfig = BrowserUseConfig(),
     /** 灵动岛 / Android 16 实时更新 / 厂商实况通知与悬浮降级配置。 */
     val dynamicIsland: DynamicIslandConfig = DynamicIslandConfig(),
     /** 基于默认三 Agent 派生的独立隔离克隆分身列表（绝不污染基础三 Agent）。 */
@@ -771,6 +774,9 @@ class AppSettings(context: Context) {
             mobileUse = prefs.getString(MOBILE_USE_CONFIG_KEY, null).let { raw ->
                 memoizedParse(MOBILE_USE_CONFIG_KEY, raw) { MobileUseConfig.fromJson(raw) }
             },
+            browserUse = prefs.getString(BROWSER_USE_CONFIG_KEY, null).let { raw ->
+                memoizedParse(BROWSER_USE_CONFIG_KEY, raw) { BrowserUseConfig.fromJson(raw) }
+            },
             dynamicIsland = DynamicIslandConfig(
                 enabled = prefs.getBoolean("island.enabled", true),
                 mode = prefs.getString("island.mode", ISLAND_MODE_AUTO)?.takeIf { it in ISLAND_MODES } ?: ISLAND_MODE_AUTO,
@@ -982,6 +988,11 @@ class AppSettings(context: Context) {
     fun setMobileUseConfig(config: MobileUseConfig) {
         val validated = config.validated()
         edit { putString(MOBILE_USE_CONFIG_KEY, validated.toJson().toString()) }
+    }
+
+    fun setBrowserUseConfig(config: BrowserUseConfig) {
+        val validated = config.validated()
+        edit { putString(BROWSER_USE_CONFIG_KEY, validated.toJson().toString()) }
     }
 
     fun updateDynamicIsland(transform: (DynamicIslandConfig) -> DynamicIslandConfig) {
@@ -1743,6 +1754,7 @@ class AppSettings(context: Context) {
         const val CHAT_DRAFT_PREFIX = "chat.draft."
         const val SELF_BUILD_CONFIG_KEY = "selfbuild.config.v1"
         const val MOBILE_USE_CONFIG_KEY = "mobileuse.config.v1"
+        const val BROWSER_USE_CONFIG_KEY = "browseruse.config.v1"
         const val AGENT_PROFILES_KEY = "agent.profiles.v1"
         const val LINUX_ENVS_KEY = "linux.envs.v1"
         const val WORKSPACE_UI_MODE_KEY = "ui.workspaceMode"

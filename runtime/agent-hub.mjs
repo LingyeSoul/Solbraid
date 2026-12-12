@@ -57,6 +57,7 @@ import * as distroOps from "./distro-ops.mjs";
 import * as ociPull from "./oci-pull.mjs";
 import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, cliComponents, cliPathDirectories} from "./cli-components.mjs";
 import * as extSync from "./extension-sync.mjs";
+import {patchToolOrchestration, readToolOrchestration, piCodemodeEnabled, setPiCodemodeEnabled} from "./tool-orchestration-settings.mjs";
 import * as extMarket from "./extension-market.mjs";
 import * as worktreeMgr from "./worktree-manager.mjs";
 import * as envSsh from "./env-ssh-hub.mjs";
@@ -101,6 +102,13 @@ import {
   resolveAntigravitySubagentByHint,
   readAntigravityNativeTranscript,
 } from "./history-search.mjs";
+import {
+  listOpenCodeSubagents,
+  readOpenCodeSubagentTranscript,
+  listOmpSubagents,
+  readOmpSubagentTranscript,
+  resolveNativeSubagentDescriptor,
+} from "./subagent-history.mjs";
 import {reviewToolAction} from "./ai-reviewer.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {
@@ -249,6 +257,32 @@ function defaultClientTimeoutMs(method) {
     return 15 * 60 * 1000;
   }
   return 90 * 1000;
+}
+
+const BROWSER_USE_TIMEOUTS = Object.freeze({
+  status: 20_000,
+  open: 90_000,
+  snapshot: 45_000,
+  read: 45_000,
+  click: 180_000,
+  type: 180_000,
+  scroll: 45_000,
+  wait: 90_000,
+  back: 60_000,
+  forward: 60_000,
+  reload: 60_000,
+  tabs: 90_000,
+  dialog: 30_000,
+  screenshot: 60_000,
+  logs: 20_000,
+  askUser: 0,
+  close: 30_000,
+  clearData: 60_000,
+});
+
+function browserUseTimeoutMs(action) {
+  const timeoutMs = BROWSER_USE_TIMEOUTS[String(action || "")];
+  return typeof timeoutMs === "number" ? timeoutMs : 90_000;
 }
 
 function askClient(method, params, timeoutMs = defaultClientTimeoutMs(method)) {
@@ -438,6 +472,8 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
     env.GEMINI_API_KEY = extraApiKey.trim();
     delete env.GOOGLE_API_KEY;
   }
+  const sessionIdText = sessionId ? String(sessionId).trim() : "";
+  if (sessionIdText) env.SOLBRAID_SESSION_ID = sessionIdText;
   return env;
 }
 
@@ -1187,6 +1223,64 @@ function openCodeDatabaseFile() {
   return path.join(dataDirectory, "opencode", "opencode.db");
 }
 
+/** Resolve OpenCode's SQLite database for the base agent and isolated clones. */
+function openCodeDatabaseForAgent(agentId) {
+  const home = homeForAgent(agentId);
+  if (home === HOME) return openCodeDatabaseFile();
+  const dataDirectory = expandHomePath(configuredEnv("XDG_DATA_HOME")) || path.join(home, ".local", "share");
+  return path.join(dataDirectory, "opencode", "opencode.db");
+}
+
+/** Resolve OMP's agent directory for the base agent and isolated clones. */
+function ompAgentDirectoryForAgent(agentId) {
+  const home = homeForAgent(agentId);
+  return home === HOME ? ompAgentDirectory() : path.join(home, ".omp", "agent");
+}
+
+/** Launch-system guidance shared by every driver whose shell tool starts in the session cwd. */
+function sessionCwdGuidance(cwd) {
+  return `Shell commands already run in the session working directory (${cwd}). Never prepend a redundant "cd ${cwd}" (joined with && or ;) to a command; use paths relative to that directory. Only change directory when you intentionally need another one for the rest of the command.`;
+}
+
+/**
+ * OpenCode appends every path listed in `instructions` to its system prompt.
+ * Write one file per ACP session so a resumed or concurrent session can never
+ * receive another session's working-directory guidance.
+ */
+async function ensureOpenCodeWorkdirInstruction(agentId, env, cwd, sessionId) {
+  const agentHome = homeForAgent(agentId);
+  const configuredConfigHome = expandHomePath(env?.XDG_CONFIG_HOME || "");
+  const configHome = configuredConfigHome
+    ? (path.isAbsolute(configuredConfigHome) ? configuredConfigHome : path.resolve(agentHome, configuredConfigHome))
+    : path.join(agentHome, ".config");
+  const directory = path.join(configHome, "opencode", "solbraid-workdir");
+  const safeId = String(sessionId || "session").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
+  const file = path.join(directory, `${safeId}.md`);
+  const text = [
+    "# Shell working directory",
+    "",
+    `The shell tool already starts in the session working directory: \`${cwd}\`.`,
+    `Never prepend a redundant \`cd ${cwd} &&\` or \`cd ${cwd};\` to a command; use paths relative to that directory.`,
+    "Only change directory inside a command when you intentionally need another directory.",
+    "",
+  ].join("\n");
+  await fs.mkdir(directory, {recursive: true, mode: 0o700});
+  await fs.writeFile(file, text, {mode: 0o600});
+  return file;
+}
+
+/** Parse OPENCODE_CONFIG_CONTENT without silently discarding an invalid user value. */
+function parseOpenCodeConfigContent(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  let parsed;
+  try { parsed = JSON.parse(raw); }
+  catch (error) { throw new Error(`OPENCODE_CONFIG_CONTENT 不是有效的 JSON：${error.message}`); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("OPENCODE_CONFIG_CONTENT 必须是 JSON 对象");
+  }
+  return parsed;
+}
+
 /** Count active credentials in OMP's local SQLite auth store. */
 async function countOmpCredentials() {
   const file = path.join(ompAgentDirectory(), "agent.db");
@@ -1911,27 +2005,35 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   // OMP has a real auto-approve launch flag. OpenCode has none for `acp`;
   // its full access overrides OpenCode 2 permissions through a per-process
   // config layer, and all ACP permission asks are auto-approved below.
-  if (id === "omp") {
+  const isOmpAgent = id === "omp" || effectiveManifest.baseEngineId === "omp";
+  const isOpenCodeAgent = id === "opencode2" || effectiveManifest.baseEngineId === "opencode2";
+  if (isOmpAgent) {
     const args = Array.isArray(effectiveManifest.launch?.args) ? [...effectiveManifest.launch.args] : ["acp"];
     if (launchOpts.bypassPermissions === true && !args.includes("--auto-approve")) args.unshift("--auto-approve");
     const ompCwd = cwd || path.join(HOME, "workspace");
     if (!args.includes("--cwd")) args.push("--cwd", ompCwd);
     if (!args.includes("--append-system-prompt")) {
-      args.push("--append-system-prompt", `Shell commands already run in the session working directory (${ompCwd}). Do not prepend a redundant cd to that directory; use paths relative to it.`);
+      args.push("--append-system-prompt", sessionCwdGuidance(ompCwd));
     }
     effectiveManifest = {...effectiveManifest, launch: {...effectiveManifest.launch, args}};
   }
-  if (id === "opencode2" && launchOpts.bypassPermissions === true) {
-    env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
-      permissions: [
+  if (isOpenCodeAgent) {
+    const openCodeCwd = cwd || path.join(HOME, "workspace");
+    const config = parseOpenCodeConfigContent(env.OPENCODE_CONFIG_CONTENT);
+    if (launchOpts.bypassPermissions === true) {
+      config.permissions = [
         {action: "*", resource: "*", effect: "allow"},
         {action: "read", resource: "*", effect: "allow"},
         {action: "edit", resource: "*", effect: "allow"},
         {action: "shell", resource: "*", effect: "allow"},
         {action: "webfetch", resource: "*", effect: "allow"},
         {action: "external_directory", resource: "*", effect: "allow"},
-      ],
-    });
+      ];
+    }
+    const instructionFile = await ensureOpenCodeWorkdirInstruction(id, env, openCodeCwd, sessionId);
+    const instructions = Array.isArray(config.instructions) ? config.instructions.filter(item => item !== instructionFile) : [];
+    config.instructions = [...instructions, instructionFile];
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
   }
   const proto = useAgyStreamJson ? "agy-stream-json" : (effectiveManifest.protocol || "exec-stream");
   const driverGeneration = ++nextDriverGeneration;
@@ -4672,7 +4774,7 @@ async function handlePiSettings(params = {}) {
     followUpMode: cfg.followUpMode === "all" ? "all" : "one-at-a-time",
     autoCompaction: cfg?.compaction?.enabled !== false,
     autoRetry: cfg?.retry?.enabled !== false,
-    codemode: cfg?.codemode?.mode === "off" ? "off" : "on",
+    codemode: piCodemodeEnabled(cfg) ? "on" : "off",
     cacheWarming: ["off", "streaming", "idle"].includes(cfg.cacheWarming) ? cfg.cacheWarming : "idle",
     enableSkillCommands: cfg.enableSkillCommands !== false,
     defaultThinkingLevel: String(cfg.defaultThinkingLevel || "medium"),
@@ -4687,7 +4789,14 @@ async function handlePiSettings(params = {}) {
     if (patch.followUpMode === "all" || patch.followUpMode === "one-at-a-time") next.followUpMode = patch.followUpMode;
     if (typeof patch.autoCompaction === "boolean") next.compaction = {...(next.compaction || {}), enabled: patch.autoCompaction};
     if (typeof patch.autoRetry === "boolean") next.retry = {...(next.retry || {}), enabled: patch.autoRetry};
-    if (patch.codemode === "on" || patch.codemode === "off") next.codemode = {...(next.codemode || {}), mode: patch.codemode};
+    if (patch.codemode === "on" || patch.codemode === "off") {
+      const updated = setPiCodemodeEnabled(next, patch.codemode === "on");
+      for (const key of Object.keys(next)) delete next[key];
+      Object.assign(next, updated);
+      const mcpFile = path.join(piDir, "mcp.json");
+      const mcp = await readJsonObject(mcpFile);
+      await writeJsonAtomic(mcpFile, {...mcp, autoEnableCodemode: patch.codemode === "on"});
+    }
     if (["off", "streaming", "idle"].includes(patch.cacheWarming)) next.cacheWarming = patch.cacheWarming;
     if (typeof patch.enableSkillCommands === "boolean") next.enableSkillCommands = patch.enableSkillCommands;
     if (typeof patch.defaultThinkingLevel === "string" && ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(patch.defaultThinkingLevel)) {
@@ -4700,6 +4809,36 @@ async function handlePiSettings(params = {}) {
     return {ok: true, settings: toSnapshot(next)};
   }
   throw new Error("不支持的 Pi 设置操作：" + action);
+}
+
+async function handleToolOrchestrationSettings(params = {}) {
+  const action = String(params.action || "read").trim().toLowerCase();
+  const agentId = String(params.agentId || "").trim();
+  if (!agentId) throw new Error("缺少 agentId");
+  const manifest = manifests.get(agentId);
+  const baseEngineId = String(manifest?.baseEngineId || (agentId.startsWith("pi_") ? "pi" : agentId)).trim();
+  const piDir = piAgentDirForAgent(agentId);
+  const ompDir = ompAgentDirectory();
+  // OMP reads config.yml first, then config.yaml; keep an existing YAML file in place.
+  let ompConfigFile = path.join(ompDir, "config.yml");
+  const ompConfigYaml = path.join(ompDir, "config.yaml");
+  const ymlExists = await fs.stat(ompConfigFile).then(stat => stat.isFile()).catch(() => false);
+  const yamlExists = await fs.stat(ompConfigYaml).then(stat => stat.isFile()).catch(() => false);
+  if (!ymlExists && yamlExists) ompConfigFile = ompConfigYaml;
+  const paths = {
+    piSettingsFile: path.join(piDir, "settings.json"),
+    piMcpFile: path.join(piDir, "mcp.json"),
+    ompConfigFile,
+    openCodeConfigFile: openCodeConfigFile(),
+  };
+  if (action === "read") {
+    return {settings: await readToolOrchestration({agentId, baseEngineId, paths})};
+  }
+  if (action === "patch") {
+    const patch = params.patch && typeof params.patch === "object" && !Array.isArray(params.patch) ? params.patch : {};
+    return {ok: true, settings: await patchToolOrchestration({agentId, baseEngineId, paths, patch})};
+  }
+  throw new Error("不支持的工具编排设置操作：" + action);
 }
 
 async function handlePiAuth(params = {}) {
@@ -5717,6 +5856,15 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const ctlOpts = {
           ...(process.env.SOLBRAID_PLUGIN_CTL_SOCKET ? {socketPath: process.env.SOLBRAID_PLUGIN_CTL_SOCKET} : {}),
           onMobileUse: (action, actionParams = {}) => askClient("mobileUse/execute", {action, params: actionParams}),
+          onBrowserUse: (action, actionParams) => {
+            const browserParams = actionParams && typeof actionParams === "object" ? actionParams : {};
+            const browserSessionId = typeof browserParams.sessionId === "string" ? browserParams.sessionId.trim() : "";
+            return askClient(
+              "browserUse/execute",
+              {action, params: browserParams, ...(browserSessionId ? {sessionId: browserSessionId} : {})},
+              browserUseTimeoutMs(action),
+            );
+          },
           onComputerUse: (action, actionParams = {}) => computerUseHub.execute(action, actionParams, {origin: "mcp"}),
           onToolchain: async (action, p = {}) => {
             const onProgress = evt => notify("toolchains/progress", evt);
@@ -8203,6 +8351,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return await handlePiPackages(params);
     case "pi/settings":
       return await handlePiSettings(params);
+    case "toolOrchestration/settings":
+      return await handleToolOrchestrationSettings(params);
     case "pi/auth":
       return await handlePiAuth(params);
     case "sessions/bash": {
@@ -8763,12 +8913,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           throw new Error(`远端 Codex 会话已启用 localOnly 隔离，禁止调用仅限本机动作：${action}`);
         }
       }
-      const actionParams = params?.params && typeof params.params === "object" ? params.params : {};
+      const actionParams = params?.params && typeof params.params === "object" ? {...params.params} : {};
+      const sessionId = typeof params?.sessionId === "string" ? params.sessionId.trim() : "";
+      if (sessionId && action.startsWith("browser") && !actionParams.sessionId) actionParams.sessionId = sessionId;
       let data = await pluginControlServer.dispatch(action, actionParams);
       if (data && typeof data === "object" && typeof data._mcpImageBase64 === "string" && data._mcpImageBase64.length > 0) {
         const saved = saveScreenshotArtifact(data._mcpImageBase64, {
           mimeType: data._mcpMimeType || "image/jpeg",
-          prefix: action === "pcScreenshot" ? "pc" : "mobile",
+          prefix: action === "pcScreenshot" ? "pc" : action === "browserScreenshot" ? "browser" : "mobile",
           home: HOME,
         });
         const {_mcpImageBase64, _mcpMimeType, ...rest} = data;
@@ -9298,6 +9450,86 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const env = baseEnv(manifests.get(targetAgent) || manifests.get("antigravity") || null, null, networkConfig, userGlobalEnv);
       const {stdout, stderr} = await execFileAsync(antigravityInstallation.binary, args, {timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env});
       return {ok: true, output: stripAnsi((stdout || "") + "\n" + (stderr || "")).trim()};
+    }
+
+    case "subagents/list": {
+      const targetAgent = String(params?.agentId || "").trim();
+      if (!targetAgent) throw new Error("缺少 Agent 标识，无法枚举子代理");
+      const record = params?.sessionId
+        ? await loadStoredSession(targetAgent, String(params.sessionId)).catch(() => null)
+        : null;
+      const remoteSessionId = String(params?.remoteSessionId || record?.remoteSessionId || "").trim();
+      if (!remoteSessionId) return {subagents: []};
+      const baseEngine = manifests.get(targetAgent)?.baseEngineId || targetAgent;
+      const limit = Number(params?.limit) || 60;
+      if (baseEngine === "opencode2") {
+        const databaseFile = openCodeDatabaseForAgent(targetAgent);
+        if (!databaseFile) return {subagents: []};
+        return {
+          subagents: await listOpenCodeSubagents({databaseFile, parentSessionId: remoteSessionId, limit}),
+        };
+      }
+      if (baseEngine === "omp") {
+        return {
+          subagents: await listOmpSubagents({
+            agentDir: ompAgentDirectoryForAgent(targetAgent),
+            parentSessionId: remoteSessionId,
+            limit,
+          }),
+        };
+      }
+      return {subagents: []};
+    }
+
+    case "subagents/messages": {
+      const targetAgent = String(params?.agentId || "").trim();
+      if (!targetAgent) throw new Error("缺少 Agent 标识，无法读取子代理轨迹");
+      const record = params?.sessionId
+        ? await loadStoredSession(targetAgent, String(params.sessionId)).catch(() => null)
+        : null;
+      const remoteSessionId = String(params?.remoteSessionId || record?.remoteSessionId || "").trim();
+      if (!remoteSessionId) return {subagentId: null, title: null, role: null, messages: []};
+      const baseEngine = manifests.get(targetAgent)?.baseEngineId || targetAgent;
+      const hints = {
+        subagentId: params?.subagentId,
+        role: params?.role,
+        prompt: params?.prompt,
+        title: params?.title,
+      };
+      const limit = Number(params?.limit) || 240;
+      if (baseEngine === "opencode2") {
+        const databaseFile = openCodeDatabaseForAgent(targetAgent);
+        if (!databaseFile) return {subagentId: null, title: null, role: null, messages: []};
+        let descriptor = null;
+        const rawSessionId = String(hints.subagentId || "").trim();
+        const hasOpenCodeSessionId = /^ses_[A-Za-z0-9]+$/.test(rawSessionId);
+        if (!hasOpenCodeSessionId && (hints.role || hints.prompt || hints.title)) {
+          const listed = await listOpenCodeSubagents({databaseFile, parentSessionId: remoteSessionId, limit: 100});
+          descriptor = resolveNativeSubagentDescriptor(listed, hints);
+        }
+        const targetId = String((hasOpenCodeSessionId ? rawSessionId : descriptor?.id) || "").trim();
+        if (!targetId) return {subagentId: null, title: null, role: null, messages: []};
+        const res = await readOpenCodeSubagentTranscript({databaseFile, sessionId: targetId, limit});
+        return {subagentId: res.sessionId, title: res.title || descriptor?.title || null, role: res.role || null, messages: res.messages};
+      }
+      if (baseEngine === "omp") {
+        const agentDir = ompAgentDirectoryForAgent(targetAgent);
+        let descriptor = null;
+        if (!hints.subagentId && (hints.role || hints.prompt || hints.title)) {
+          const listed = await listOmpSubagents({agentDir, parentSessionId: remoteSessionId, limit: 100});
+          descriptor = resolveNativeSubagentDescriptor(listed, hints);
+        }
+        const targetId = String(hints.subagentId || descriptor?.id || "").trim();
+        if (!targetId) return {subagentId: null, title: null, role: null, messages: []};
+        const res = await readOmpSubagentTranscript({
+          agentDir,
+          parentSessionId: remoteSessionId,
+          subagentId: targetId,
+          limit,
+        });
+        return {subagentId: res.sessionId, title: res.title || descriptor?.title || null, role: res.role || null, messages: res.messages};
+      }
+      return {subagentId: null, title: null, role: null, messages: []};
     }
 
     case "agy/subagents": {

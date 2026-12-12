@@ -172,12 +172,16 @@ internal fun NativeSubagentDrawerCard(
         NativeSubagentSource.CLAUDE -> G.claude
         NativeSubagentSource.CODEX -> G.codex
         NativeSubagentSource.ANTIGRAVITY -> G.accent
+        NativeSubagentSource.OMP -> G.warning
+        NativeSubagentSource.OPENCODE -> G.codex
         NativeSubagentSource.GENERIC -> G.inkMuted
     }
     val tint = when (entry.source) {
         NativeSubagentSource.CLAUDE -> G.claudeTint
         NativeSubagentSource.CODEX -> G.codexTint
         NativeSubagentSource.ANTIGRAVITY -> G.accentContainer
+        NativeSubagentSource.OMP -> G.warningTint
+        NativeSubagentSource.OPENCODE -> G.codexTint
         NativeSubagentSource.GENERIC -> G.surfaceSubtle
     }
     Surface(

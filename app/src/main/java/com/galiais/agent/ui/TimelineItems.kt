@@ -612,6 +612,8 @@ internal fun buildTruncationNotice(fullText: String, previewLimit: Int): String?
 internal fun ToolCallDetails(item: TimelineItem.ToolCall) {
     val input = item.input.takeUnless { it.isBlank() || it.trim() in setOf("{}", "null") }
     val output = item.result?.takeIf { it.isNotBlank() }
+    val script = remember(item.name, item.input, item.kind) { orchestrationScript(item.name, item.input, item.kind) }
+    val childCalls = remember(item.result) { orchestrationChildCalls(item.result) }
     var viewingInput by rememberSaveable(item.id) { mutableStateOf<Boolean?>(null) }
     var inputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
     var outputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
@@ -630,6 +632,9 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall) {
     val inputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, input) {
         input?.let { buildTruncationNotice(it, 12_000) }
     }
+    val scriptNotice by rememberRetainedBackgroundValue<String?>(null, item.id, script?.code) {
+        script?.code?.let { buildTruncationNotice(it, 12_000) }
+    }
     val outputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, output) {
         output?.let { buildTruncationNotice(it, 24_000) }
     }
@@ -638,7 +643,41 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall) {
         if (webCitations.isNotEmpty()) WebCitationVisualCard(webCitations)
         if (grepHits.isNotEmpty()) GrepHitsVisualCard(grepHits)
         if (dirEntries.isNotEmpty() && grepHits.isEmpty()) DirectoryTreeVisualCard(dirEntries)
-        if (input != null) {
+        if (script != null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("编排脚本", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                TagPill(script.language, fg = G.accent, bg = G.accentContainer)
+            }
+            Box(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()).testTag("tool-input-${item.id}")) {
+                CodeBlock(
+                    script.code.take(12_000), script.language,
+                    copyText = script.code,
+                    truncationNotice = scriptNotice,
+                    onViewFull = { viewingInput = true },
+                )
+            }
+            if (childCalls.isNotEmpty()) {
+                Text("子工具调用（${childCalls.size}）", style = MaterialTheme.typography.labelSmall, color = G.inkMuted)
+                childCalls.forEach { child ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TagPill(
+                            child.status.ifBlank { "completed" },
+                            fg = when (child.status.lowercase()) {
+                                "failed", "error" -> G.danger
+                                "running", "pending", "in_progress" -> G.warning
+                                else -> G.success
+                            },
+                            bg = when (child.status.lowercase()) {
+                                "failed", "error" -> G.dangerTint
+                                "running", "pending", "in_progress" -> G.warningTint
+                                else -> G.successTint
+                            },
+                        )
+                        Text(child.name, fontFamily = Mono, fontSize = 11.sp, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        } else if (input != null) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("参数", style = MaterialTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
                 if (inputIsJson) {
@@ -684,7 +723,7 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall) {
         }
     }
     val fullText = when (viewingInput) {
-        true -> input
+        true -> script?.code ?: input
         false -> output
         null -> null
     }
@@ -758,6 +797,7 @@ internal enum class ToolCallKind {
     FIND_FILES,
     WEB_SEARCH,
     WEB_FETCH,
+    BROWSER,
     TERMINAL,
     SUBAGENT,
     SKILL,
@@ -765,6 +805,7 @@ internal enum class ToolCallKind {
     IMAGE,
     MOBILE,
     MCP,
+    ORCHESTRATION,
     GENERIC,
 }
 
@@ -797,7 +838,7 @@ internal fun toolKindIcon(kind: ToolCallKind): ImageVector = when (kind) {
     ToolCallKind.DELETE_FILE -> GaliaisIcons.FileMinus
     ToolCallKind.SEARCH_CODE -> GaliaisIcons.Search
     ToolCallKind.FIND_FILES -> GaliaisIcons.FolderSearch
-    ToolCallKind.WEB_SEARCH, ToolCallKind.WEB_FETCH -> GaliaisIcons.Globe
+    ToolCallKind.WEB_SEARCH, ToolCallKind.WEB_FETCH, ToolCallKind.BROWSER -> GaliaisIcons.Globe
     ToolCallKind.TERMINAL -> GaliaisIcons.Terminal
     ToolCallKind.SUBAGENT -> GaliaisIcons.Bot
     ToolCallKind.SKILL -> GaliaisIcons.BookOpen
@@ -805,6 +846,7 @@ internal fun toolKindIcon(kind: ToolCallKind): ImageVector = when (kind) {
     ToolCallKind.IMAGE -> GaliaisIcons.Image
     ToolCallKind.MOBILE -> GaliaisIcons.Smartphone
     ToolCallKind.MCP -> GaliaisIcons.Plug
+    ToolCallKind.ORCHESTRATION -> GaliaisIcons.Code
     ToolCallKind.GENERIC -> GaliaisIcons.Wrench
 }
 
@@ -872,6 +914,9 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         obj?.optString(k)?.takeIf { it.isNotBlank() }
     }
     val plainFallback = input.trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && !it.startsWith("[") }?.lineSequence()?.firstOrNull()?.take(80)
+    orchestrationScript(cleanName, input, kindHint)?.let { script ->
+        return ToolCallMeta("工具编排", script.summary, "accent", ToolCallKind.ORCHESTRATION)
+    }
     val strippedSubject = cleanName.replace(TOOL_ACTION_PREFIX_RE, "").trim().ifBlank { cleanName }
     fun pathSummary(): String {
         val fromInput = str("file_path", "path", "Path", "TargetFile", "file", "target_file", "notebook_path")
@@ -929,6 +974,33 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         // The host-side search proxy runs locally; render it as a native web search card.
         lower.endsWith("mcp__websearch__web_search") ->
             return ToolCallMeta("网页搜索", str("query") ?: plainFallback ?: "搜索网页", "claude", ToolCallKind.WEB_SEARCH)
+    }
+    val ctlAction = obj?.optString("action")?.trim()?.lowercase().orEmpty()
+    val browserAction = when {
+        ctlAction.startsWith("browser") -> ctlAction
+        lower.startsWith("browser") || lower.contains("browser_") || lower.contains("browseruse") -> lower
+        else -> ""
+    }
+    if (browserAction.isNotEmpty()) {
+        val label = when {
+            browserAction.contains("open") -> "打开网页"
+            browserAction.contains("snapshot") -> "读取页面"
+            browserAction.contains("read") -> "读取网页"
+            browserAction.contains("click") -> "点击网页"
+            browserAction.contains("type") -> "填写网页"
+            browserAction.contains("scroll") -> "滚动网页"
+            browserAction.contains("wait") -> "等待网页"
+            browserAction.contains("askuser") || browserAction.contains("ask_user") -> "用户接管"
+            browserAction.contains("screenshot") -> "网页截图"
+            browserAction.contains("tabs") -> "浏览器标签"
+            browserAction.contains("logs") -> "网页日志"
+            browserAction.contains("close") -> "关闭浏览器"
+            browserAction.contains("clear") -> "清除浏览数据"
+            else -> "浏览器"
+        }
+        val subject = str("url", "ref", "selector", "text", "reason", "direction")
+            ?: plainFallback ?: "浏览器操作"
+        return ToolCallMeta(label, subject, "accent", ToolCallKind.BROWSER)
     }
     val isTrueMcp = lower.startsWith("mcp__") ||
         lower.startsWith("mcp_") ||

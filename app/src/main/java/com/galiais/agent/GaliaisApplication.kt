@@ -23,6 +23,7 @@ import com.galiais.agent.engine.RuntimeClient
 import com.galiais.agent.engine.SuperAgentCoordinator
 import com.galiais.agent.engine.ToolchainRepository
 import com.galiais.agent.engine.UsbPcBridgeReceiver
+import com.galiais.agent.engine.browser.BrowserUseEngine
 import com.galiais.agent.engine.debug.DebugToolboxRepository
 import com.galiais.agent.engine.fs.UnifiedFileRepository
 import com.galiais.agent.engine.mobile.MobileUseEngine
@@ -90,6 +91,15 @@ class GaliaisApplication : Application() {
             settings = settings,
             fileManager = fileManager,
             agentBusyFlow = conversations.anyAgentRunning,
+            onNotify = { conversations.notify(it) },
+        )
+    }
+    val browserUse: BrowserUseEngine by nonReentrantLazy("browserUse") {
+        BrowserUseEngine(
+            app = this,
+            settings = settings,
+            conversations = conversations,
+            isAppForeground = { dynamicIsland.isAppForeground.value },
             onNotify = { conversations.notify(it) },
         )
     }

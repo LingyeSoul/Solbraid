@@ -1046,6 +1046,32 @@ class AgentHubController(val repo: ConversationRepository) {
         return parsePiSettings(res.obj("settings"))
     }
 
+    private fun parseToolOrchestrationSettings(obj: JSONObject?): ToolOrchestrationSnapshot = ToolOrchestrationSnapshot(
+        agentId = obj?.optString("agentId", "").orEmpty(),
+        baseEngineId = obj?.optString("baseEngineId", "").orEmpty(),
+        supported = obj?.optBoolean("supported", false) ?: false,
+        enabled = obj?.optBoolean("enabled", false) ?: false,
+        mode = obj?.optString("mode", "on").orEmpty().ifBlank { "on" },
+        inlineBudget = (obj?.optInt("inlineBudget", 0) ?: 0).coerceAtLeast(0),
+        autoEnable = obj?.optBoolean("autoEnable", true) ?: true,
+        evalJs = obj?.optBoolean("evalJs", true) ?: true,
+        evalPy = obj?.optBoolean("evalPy", true) ?: true,
+        evalToolsEnabled = obj?.optBoolean("evalToolsEnabled", false) ?: false,
+        mcpEvalNamespaces = obj?.optBoolean("mcpEvalNamespaces", false) ?: false,
+    )
+
+    suspend fun readToolOrchestrationSettings(agentId: String): ToolOrchestrationSnapshot {
+        if (!runtime.hubAvailable) return ToolOrchestrationSnapshot(agentId = agentId)
+        val res = runtime.hubRequest("toolOrchestration/settings", jsonOf("action" to "read", "agentId" to agentId), 15_000)
+        return parseToolOrchestrationSettings(res.obj("settings"))
+    }
+
+    suspend fun patchToolOrchestrationSettings(agentId: String, patch: JSONObject): ToolOrchestrationSnapshot {
+        check(runtime.hubAvailable) { "运行环境未就绪" }
+        val res = runtime.hubRequest("toolOrchestration/settings", jsonOf("action" to "patch", "agentId" to agentId, "patch" to patch), 15_000)
+        return parseToolOrchestrationSettings(res.obj("settings"))
+    }
+
     private fun parsePiAuthProviders(arr: JSONArray): List<PiAuthProviderEntry> = arr.objects().mapNotNull { p ->
         val provider = p.str("provider") ?: return@mapNotNull null
         PiAuthProviderEntry(
@@ -1772,6 +1798,26 @@ class AgentHubController(val repo: ConversationRepository) {
                     throw cancel
                 } catch (err: Exception) {
                     runCatching { runtime.hubReject(reqId, -32000, err.message ?: "手机操控执行失败") }
+                }
+            }
+            return
+        }
+        if (packet.has("id") && method == "browserUse/execute") {
+            val reqId = packet.get("id")
+            val action = params.optString("action")
+            val actionParams = params.optJSONObject("params") ?: JSONObject()
+            val sessionId = params.optString("sessionId").trim()
+            if (sessionId.isNotEmpty()) actionParams.put("sessionId", sessionId)
+            repo.scope.launch {
+                try {
+                    val browser = (runtime.app as com.galiais.agent.GaliaisApplication).browserUse
+                    val result = browser.execute(action, actionParams)
+                    runCatching { runtime.hubRespond(reqId, result) }
+                } catch (cancel: CancellationException) {
+                    runCatching { runtime.hubReject(reqId, -32000, "浏览器请求已取消") }
+                    throw cancel
+                } catch (err: Exception) {
+                    runCatching { runtime.hubReject(reqId, -32000, err.message ?: "浏览器执行失败") }
                 }
             }
             return
@@ -2606,7 +2652,8 @@ class AgentHubController(val repo: ConversationRepository) {
                 // Keep edit calls with no diff as tools so their parameters and errors remain visible.
                 val isFileEdit = existing is TimelineItem.FileEdit || diffBlocks.isNotEmpty()
                 val rawCommand = rawInputObj?.str("command") ?: rawInputObj?.str("cmd") ?: rawInputObj?.str("CommandLine")
-                val isCommand = existing is TimelineItem.CommandRun || (!isFileEdit && (kindStr == "execute" || rawCommand != null || terminal.isTerminal))
+                val hasOrchestrationScript = rawInputObj?.str("code")?.isNotBlank() == true || rawInputObj?.str("script")?.isNotBlank() == true
+                val isCommand = existing is TimelineItem.CommandRun || (!isFileEdit && (rawCommand != null || terminal.isTerminal || (kindStr == "execute" && !hasOrchestrationScript)))
 
                 when {
                     isFileEdit -> {
@@ -3058,6 +3105,77 @@ class AgentHubController(val repo: ConversationRepository) {
         }
     }
 
+    /** 列举 OpenCode / OMP 等 ACP Agent 的原生子代理会话（含克隆 Agent 的隔离目录）。 */
+    suspend fun listNativeSubagentDescriptors(key: ConversationKey): List<SubagentDescriptor> {
+        val remoteId = repo.state(key)?.remoteSessionId
+        val res = runtime.hubRequest(
+            "subagents/list",
+            jsonOf(
+                "agentId" to key.engine.id,
+                "sessionId" to key.id,
+                "remoteSessionId" to remoteId,
+                "limit" to 100,
+            ),
+            timeoutMs = 15_000,
+        )
+        return res.arr("subagents").objects().mapNotNull { item ->
+            val id = item.cleanStr("id") ?: return@mapNotNull null
+            val role = item.cleanStr("role")
+            val agentName = item.cleanStr("agentType")
+            val title = item.cleanStr("title") ?: role ?: id.take(12)
+            SubagentDescriptor(
+                id = id,
+                title = title,
+                role = role,
+                agentType = agentName,
+                status = item.cleanStr("status"),
+                preview = item.cleanStr("preview"),
+                promptPreview = item.cleanStr("promptPreview") ?: item.cleanStr("preview"),
+                toolCallId = item.cleanStr("toolCallId"),
+                remoteId = item.cleanStr("remoteId") ?: id,
+                updatedAt = item.optLong("updatedAt", 0L),
+            )
+        }
+    }
+
+    /** 读取 OpenCode / OMP 原生子代理的完整轨迹；缺少 ID 时由 hub 按角色或首条指令回退匹配。 */
+    suspend fun nativeSubagentMessages(
+        key: ConversationKey,
+        subagentId: String?,
+        role: String?,
+        prompt: String?,
+        title: String?,
+        includeThoughts: Boolean,
+    ): List<SubagentMessageEntry> {
+        val remoteId = repo.state(key)?.remoteSessionId
+        val params = jsonOf(
+            "agentId" to key.engine.id,
+            "sessionId" to key.id,
+            "remoteSessionId" to remoteId,
+            "includeThoughts" to includeThoughts,
+            "limit" to 240,
+        )
+        subagentId?.trim()?.takeIf(String::isNotBlank)?.let { params.put("subagentId", it) }
+        role?.trim()?.takeIf(String::isNotBlank)?.let { params.put("role", it) }
+        prompt?.trim()?.takeIf(String::isNotBlank)?.let { params.put("prompt", it.take(1600)) }
+        title?.trim()?.takeIf(String::isNotBlank)?.let { params.put("title", it) }
+        val res = runtime.hubRequest("subagents/messages", params, timeoutMs = 20_000)
+        return res.arr("messages").objects().mapNotNull { m ->
+            val roleName = m.cleanStr("role") ?: "assistant"
+            if (!includeThoughts && roleName == "thought") return@mapNotNull null
+            val body = m.optString("text").trim()
+            if (body.isEmpty()) return@mapNotNull null
+            val customName = m.cleanStr("name")
+            val entryTitle = when (roleName) {
+                "user" -> customName ?: "任务指令"
+                "thought" -> customName ?: "推理过程"
+                "tool" -> customName ?: "工具输出"
+                else -> customName ?: "子代理回复"
+            }
+            SubagentMessageEntry(role = roleName, title = entryTitle, body = body)
+        }
+    }
+
     /** 对 Antigravity 原生 SQLite 会话库执行离线瘦身 / 撤销 / 清理备份。 */
     suspend fun compactAgyDb(
         agentId: String = "antigravity",
@@ -3339,9 +3457,11 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                                 if (st == ItemStatus.COMPLETED) acpFileDiffs(kindStr, toolInputObject(m.str("input")), emptyList()) else emptyList()
                             }
                             val cmd = m.str("command")
+                            val historyInput = toolInputObject(m.str("input"))
+                            val historyHasScript = historyInput?.str("code")?.isNotBlank() == true || historyInput?.str("script")?.isNotBlank() == true
                             when {
                                 diffs.isNotEmpty() -> add(TimelineItem.FileEdit(id, diffs, st))
-                                !cmd.isNullOrBlank() || kindStr == "execute" -> add(TimelineItem.CommandRun(
+                                !cmd.isNullOrBlank() || (kindStr == "execute" && !historyHasScript) -> add(TimelineItem.CommandRun(
                                     id = id,
                                     command = cmd ?: toolName.ifBlank { "执行命令" },
                                     cwd = m.str("cwd"),

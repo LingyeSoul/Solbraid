@@ -75,10 +75,12 @@ private fun activityVerb(kind: ToolCallKind): String? = when (kind) {
     ToolCallKind.DELETE_FILE -> "正在删除文件"
     ToolCallKind.WEB_SEARCH -> "正在搜索网页"
     ToolCallKind.WEB_FETCH -> "正在读取网页"
+    ToolCallKind.BROWSER -> "正在浏览网页"
     ToolCallKind.TERMINAL -> "正在运行命令"
     ToolCallKind.SUBAGENT -> "正在执行子任务"
     ToolCallKind.SKILL -> "正在使用技能"
     ToolCallKind.PLAN_TODO -> "正在更新计划"
     ToolCallKind.IMAGE -> "正在查看图片"
+    ToolCallKind.ORCHESTRATION -> "正在编排工具"
     else -> null
 }

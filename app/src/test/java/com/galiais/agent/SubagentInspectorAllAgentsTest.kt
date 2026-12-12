@@ -185,6 +185,35 @@ class SubagentInspectorAllAgentsTest {
     }
 
     @Test
+    fun extractsOpenCodeAndOmpNativeSubagentHandles() {
+        // OpenCode `subagent` tool returns the child session id in its result body
+        val openCodeCall = TimelineItem.ToolCall(
+            id = "call_oc_1",
+            name = "subagent",
+            input = """{"agent":"general","description":"Audit OpenCode child","prompt":"Review the OpenCode transcript reader."}""",
+            result = "The subagent is working in the background (sessionID: ses_testchild00000000000000).",
+            status = ItemStatus.RUNNING,
+        )
+        assertTrue(isInspectableSubagentToolCall(openCodeCall))
+        assertEquals("ses_testchild00000000000000", extractSubagentHintId(openCodeCall))
+        val ocTarget = extractSubagentInspectTarget(openCodeCall)
+        assertEquals("Audit OpenCode child", ocTarget.title)
+        assertEquals("general", ocTarget.role)
+
+        // OMP `task` tool returns the spawned job id instead of a session id
+        val ompCall = TimelineItem.ToolCall(
+            id = "call_omp_1",
+            name = "task",
+            input = "{}",
+            result = "Spawned agent `AuditJob` (job `AuditJob`).",
+            status = ItemStatus.COMPLETED,
+        )
+        assertTrue(isInspectableSubagentToolCall(ompCall))
+        assertEquals("AuditJob", extractSubagentHintId(ompCall))
+        assertEquals("AuditJob", extractSubagentInspectTarget(ompCall).hintId)
+    }
+
+    @Test
     fun sourceGuardsVerifyAllAgentsSubagentContracts() {
         val repoRoot = listOf(File("."), File("..")).first { File(it, "app/src/main/java/com/galiais/agent/engine/CodexEngine.kt").isFile }
         val codexSrc = File(repoRoot, "app/src/main/java/com/galiais/agent/engine/CodexEngine.kt").readText()
@@ -199,5 +228,16 @@ class SubagentInspectorAllAgentsTest {
 
         val delegationSrc = File(repoRoot, "app/src/main/java/com/galiais/agent/ui/DelegationSheets.kt").readText()
         assertFalse("DelegationSheets must not restrict native subagent inspector to Claude only", delegationSrc.contains("if (parentKey.engine == EngineKind.CLAUDE)"))
+
+        val hubSrc = File(repoRoot, "runtime/agent-hub.mjs").readText()
+        assertTrue("agent-hub must expose subagents/list and subagents/messages", hubSrc.contains("\"subagents/list\"") && hubSrc.contains("\"subagents/messages\""))
+        val subagentHistorySrc = File(repoRoot, "runtime/subagent-history.mjs").readText()
+        assertTrue("subagent-history must read OpenCode and OMP native children", subagentHistorySrc.contains("listOpenCodeSubagents") && subagentHistorySrc.contains("listOmpSubagents"))
+
+        val universalSrc = File(repoRoot, "app/src/main/java/com/galiais/agent/engine/UniversalAgentEngine.kt").readText()
+        assertTrue("UniversalAgentEngine must expose native subagent list/messages for ACP agents", universalSrc.contains("suspend fun listNativeSubagentDescriptors") && universalSrc.contains("suspend fun nativeSubagentMessages"))
+
+        val paritySrc = File(repoRoot, "app/src/main/java/com/galiais/agent/ui/AgentParitySheets.kt").readText()
+        assertTrue("SubagentsInspectorSheet must read OpenCode/OMP transcripts", paritySrc.contains("key.engine.isOmpFamily || key.engine.isOpenCodeFamily"))
     }
 }

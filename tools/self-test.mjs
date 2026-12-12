@@ -2799,6 +2799,9 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   assert.ok(agentHubSrc.includes("resolveAntigravityWithFallback"), "agent-hub must fallback to bundled agy if updated binary fails");
   assert.ok(agentHubSrc.includes("delete env.GOOGLE_GENAI_USE_VERTEXAI"), "agent-hub must strip Vertex/OAuth env for custom providers");
   assert.ok(agentHubSrc.includes("record.pendingContextBridge = true"), "agent-hub must bridge context if ACP resumeSession fails");
+  assert.ok(agentHubSrc.includes("function sessionCwdGuidance("), "agent-hub must tell OMP its shell already runs in the session cwd");
+  assert.ok(agentHubSrc.includes("ensureOpenCodeWorkdirInstruction("), "agent-hub must inject OpenCode's shell cwd guidance");
+  assert.ok(agentHubSrc.includes("config.instructions = [...instructions, instructionFile]"), "agent-hub must keep OpenCode's instruction stack additive");
 
   const instToolsSh = fs.readFileSync(path.join(rootDir, "runtime", "prepare-installer-tools.sh"), "utf8");
   assert.ok(instToolsSh.includes("if ! (cd \"$target\" && sha256sum -c files.sha256"), "prepare-installer-tools.sh must skip host tar when PRoot non-root unpack already verified");

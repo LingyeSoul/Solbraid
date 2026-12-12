@@ -84,7 +84,9 @@ class PortForwardManager(private val hub: AgentHubController) {
         synchronized(servers) {
             servers[vmPort]?.first?.takeIf { !it.isClosed }?.let { return@withContext it.localPort }
             check(servers.size < 16) { "预览端口已达 16 个，请先关闭不用的预览页面" }
-            val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+            // Bind IPv4 explicitly: the rewritten preview URLs use 127.0.0.1, while
+            // InetAddress.getLoopbackAddress() resolves to ::1 on Android.
+            val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
             val localPort = server.localPort
             val job = ioScope.launch {
                 try {

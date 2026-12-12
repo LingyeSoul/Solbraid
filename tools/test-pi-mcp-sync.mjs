@@ -79,6 +79,19 @@ const second = await syncPiMcpConfig({
 });
 assert.equal(second.changed, false, "an unchanged registry must not rewrite Pi's mcp.json");
 
+// Codemode on: managed MCP tools go through codemode exposure; web tools stay direct.
+fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({defaultTools: ["+codemode"]}, null, 2) + "\n");
+const codemodeOn = await syncPiMcpConfig({registry, secrets, cwd: projectDir, agentDir, webSearchEnabled: true, webSearchConfig: {api: "tavily", url: "https://api.tavily.com/search", key: "search-key"}});
+assert.equal(codemodeOn.changed, true);
+saved = JSON.parse(fs.readFileSync(file, "utf8"));
+assert.equal(saved.mcpServers.solbraid_stdio_demo.exposure, "codemode", "codemode exposure must reach managed MCP servers");
+assert.equal(saved.mcpServers.solbraid_web.exposure, "direct", "web tools must stay directly visible");
+fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({defaultTools: ["+bash"]}, null, 2) + "\n");
+const codemodeOff = await syncPiMcpConfig({registry, secrets, cwd: projectDir, agentDir, webSearchEnabled: true, webSearchConfig: {api: "tavily", url: "https://api.tavily.com/search", key: "search-key"}});
+assert.equal(codemodeOff.changed, true);
+saved = JSON.parse(fs.readFileSync(file, "utf8"));
+assert.equal(saved.mcpServers.solbraid_stdio_demo.exposure, "direct", "disabling codemode restores direct exposure");
+
 const disabled = await syncPiMcpConfig({registry, secrets, cwd: projectDir, agentDir, webSearchEnabled: false});
 assert.equal(disabled.changed, true);
 saved = JSON.parse(fs.readFileSync(file, "utf8"));

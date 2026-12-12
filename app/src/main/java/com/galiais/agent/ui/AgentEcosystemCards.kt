@@ -29,6 +29,7 @@ import com.galiais.agent.engine.AgentEcosystemSnapshot
 import com.galiais.agent.engine.ClaudeNativePlugin
 import com.galiais.agent.engine.PiAuthProviderEntry
 import com.galiais.agent.engine.PiSettingsSnapshot
+import com.galiais.agent.engine.ToolOrchestrationSnapshot
 import com.galiais.agent.engine.jsonOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -436,6 +437,7 @@ internal fun UniversalAgentEcosystemSection(
     var refreshTick by remember { mutableStateOf(0) }
     var eco by remember(agentId) { mutableStateOf(AgentEcosystemSnapshot(agentId, agentId)) }
     var piSettings by remember(agentId) { mutableStateOf(PiSettingsSnapshot()) }
+    var orchestration by remember(agentId) { mutableStateOf(ToolOrchestrationSnapshot(agentId = agentId)) }
     var piAuthList by remember(agentId) { mutableStateOf<List<PiAuthProviderEntry>>(emptyList()) }
     var piAuthDialog by remember { mutableStateOf(false) }
     var piAuthProviderDraft by remember { mutableStateOf("anthropic") }
@@ -447,9 +449,11 @@ internal fun UniversalAgentEcosystemSection(
         if (!runtimeReady) {
             eco = AgentEcosystemSnapshot(agentId, agentId)
             piAuthList = emptyList()
+            orchestration = ToolOrchestrationSnapshot(agentId = agentId)
             return@LaunchedEffect
         }
         eco = runCatching { app.conversations.hub.inspectEcosystem(agentId, cwd) }.getOrDefault(eco)
+        orchestration = runCatching { app.conversations.hub.readToolOrchestrationSettings(agentId) }.getOrDefault(orchestration)
         if (isPi) {
             piSettings = runCatching { app.conversations.hub.readPiSettings(agentId) }.getOrDefault(piSettings)
             piAuthList = runCatching { app.conversations.hub.listPiAuth(agentId) }.getOrDefault(piAuthList)
@@ -516,12 +520,6 @@ internal fun UniversalAgentEcosystemSection(
                     subtitle = "遇网络抖动或限流时按退避策略自动重试（retry.enabled）",
                     checked = piSettings.autoRetry,
                     onCheckedChange = { patchPi("autoRetry" to it) },
-                )
-                SettingsToggleRow(
-                    title = "JS Codemode 工具编排",
-                    subtitle = "允许 Pi 用脚本组合调用多 MCP 工具，大幅减少上下文占用",
-                    checked = piSettings.codemode == "on",
-                    onCheckedChange = { patchPi("codemode" to if (it) "on" else "off") },
                 )
                 SettingsToggleRow(
                     title = "启用技能斜杠指令",
@@ -655,6 +653,80 @@ internal fun UniversalAgentEcosystemSection(
                     }
                     eco.piPrompts.take(8).forEach { pr ->
                         Text("• /${pr.name}${if (pr.description.isNotBlank()) " — ${pr.description}" else ""}", fontFamily = Mono, fontSize = 11.sp, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+
+    if (orchestration.supported) {
+        fun patchOrchestration(vararg pairs: Pair<String, Any>) {
+            scope.launch {
+                runCatching { app.conversations.hub.patchToolOrchestrationSettings(agentId, jsonOf(*pairs)) }
+                    .onSuccess { orchestration = it }
+                    .onFailure { app.conversations.notify("保存工具编排设置失败：${it.message}") }
+            }
+        }
+        val orchestrationBase = orchestration.baseEngineId.ifBlank { eco.baseEngineId }
+        SectionLabel("工具编排（Code Mode）")
+        CrispCard {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("修改在下次新建或恢复会话时生效。", style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                when (orchestrationBase) {
+                    "pi" -> {
+                        SettingsToggleRow(
+                            title = "启用 Codemode",
+                            subtitle = "用 JavaScript 脚本组合调用工具与 MCP 服务器，减少轮次和上下文占用（defaultTools + codemode）",
+                            checked = orchestration.enabled,
+                            onCheckedChange = { patchOrchestration("enabled" to it) },
+                        )
+                        if (orchestration.enabled) {
+                            AgentOptionChips(
+                                "工具呈现方式",
+                                listOf("on" to "保留直接工具", "only" to "仅脚本调用"),
+                                orchestration.mode,
+                            ) { v -> if (v != null) patchOrchestration("mode" to v) }
+                        }
+                        SettingsToggleRow(
+                            title = "MCP 自动启用 Codemode",
+                            subtitle = "MCP 服务器以 codemode 暴露时自动激活脚本工具（mcp.json · autoEnableCodemode）",
+                            checked = orchestration.autoEnable,
+                            onCheckedChange = { patchOrchestration("autoEnable" to it) },
+                        )
+                    }
+                    "omp" -> {
+                        SettingsToggleRow(
+                            title = "MCP Eval 命名空间",
+                            subtitle = "把每个 MCP 服务器暴露为 eval 全局，用脚本批量调用（mcp.evalNamespaces）",
+                            checked = orchestration.mcpEvalNamespaces,
+                            onCheckedChange = { patchOrchestration("enabled" to it) },
+                        )
+                        SettingsToggleRow(
+                            title = "JavaScript Eval",
+                            subtitle = "允许 eval 工具执行 JavaScript cell（eval.js）",
+                            checked = orchestration.evalJs,
+                            onCheckedChange = { patchOrchestration("evalJs" to it) },
+                        )
+                        SettingsToggleRow(
+                            title = "Python Eval",
+                            subtitle = "允许 eval 工具执行 Python cell（eval.py）",
+                            checked = orchestration.evalPy,
+                            onCheckedChange = { patchOrchestration("evalPy" to it) },
+                        )
+                        SettingsToggleRow(
+                            title = "Eval 定义工具",
+                            subtitle = "允许 eval cell 用 @tool / tool() 定义供子代理调用的工具（eval.tools.enabled）",
+                            checked = orchestration.evalToolsEnabled,
+                            onCheckedChange = { patchOrchestration("evalToolsEnabled" to it) },
+                        )
+                    }
+                    "opencode2" -> {
+                        SettingsToggleRow(
+                            title = "Code Mode（execute）",
+                            subtitle = "允许 execute 用脚本组合内置与 MCP 工具；关闭后按工具权限直接暴露（permissions · execute）",
+                            checked = orchestration.enabled,
+                            onCheckedChange = { patchOrchestration("enabled" to it) },
+                        )
                     }
                 }
             }

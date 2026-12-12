@@ -545,6 +545,21 @@ data class PiSettingsSnapshot(
 )
 
 @Immutable
+data class ToolOrchestrationSnapshot(
+    val agentId: String = "",
+    val baseEngineId: String = "",
+    val supported: Boolean = false,
+    val enabled: Boolean = false,
+    val mode: String = "on",
+    val inlineBudget: Int = 0,
+    val autoEnable: Boolean = true,
+    val evalJs: Boolean = true,
+    val evalPy: Boolean = true,
+    val evalToolsEnabled: Boolean = false,
+    val mcpEvalNamespaces: Boolean = false,
+)
+
+@Immutable
 data class PiAuthProviderEntry(
     val provider: String,
     val type: String = "api_key",

@@ -64,6 +64,24 @@ export const ACTION_TIMEOUT_MS = Object.freeze({
   pcClipboard: 30_000,
   pcBrowser: 60_000,
   pcWake: 20_000,
+  browserStatus: 20_000,
+  browserOpen: 90_000,
+  browserSnapshot: 45_000,
+  browserRead: 45_000,
+  browserClick: 180_000,
+  browserType: 180_000,
+  browserScroll: 45_000,
+  browserWait: 90_000,
+  browserBack: 60_000,
+  browserForward: 60_000,
+  browserReload: 60_000,
+  browserTabs: 90_000,
+  browserDialog: 30_000,
+  browserScreenshot: 60_000,
+  browserLogs: 20_000,
+  browserAskUser: 0,
+  browserClose: 30_000,
+  browserClearData: 60_000,
   toolchains: 600_000,
   deps: 300_000,
   compile: 600_000,
@@ -98,6 +116,9 @@ export const IDEMPOTENT_READ_ACTIONS = new Set([
   "fileSearch",
   "mobileStatus",
   "pcHosts",
+  "browserStatus",
+  "browserLogs",
+  "browserTabs",
   "delegateStatus",
   "delegateList",
   "sessionList",
@@ -139,6 +160,24 @@ export const LOCAL_ONLY_ACTIONS = new Set([
   "pcClipboard",
   "pcBrowser",
   "pcWake",
+  "browserStatus",
+  "browserOpen",
+  "browserSnapshot",
+  "browserRead",
+  "browserClick",
+  "browserType",
+  "browserScroll",
+  "browserWait",
+  "browserBack",
+  "browserForward",
+  "browserReload",
+  "browserTabs",
+  "browserDialog",
+  "browserScreenshot",
+  "browserLogs",
+  "browserAskUser",
+  "browserClose",
+  "browserClearData",
 ]);
 
 export function resolveHostControlConfig(env = process.env) {
@@ -181,7 +220,7 @@ export function saveScreenshotArtifact(base64Data, {mimeType = "image/jpeg", pre
   return {imagePath: fullPath, bytes: bytes.length, mimeType: mimeType || "image/jpeg"};
 }
 
-function sendControlFrameOnce({socketPath, token, action, params, timeoutMs, signal}) {
+function sendControlFrameOnce({socketPath, token, action, params, sessionId, timeoutMs, signal}) {
   return new Promise(resolve => {
     if (signal?.aborted) {
       resolve({ok: false, error: "请求已取消", aborted: true});
@@ -216,7 +255,7 @@ function sendControlFrameOnce({socketPath, token, action, params, timeoutMs, sig
     if (signal) signal.addEventListener("abort", onAbort, {once: true});
     conn.once("connect", () => {
       try {
-        conn.write(JSON.stringify({token, action, params}) + "\n");
+        conn.write(JSON.stringify({token, action, params, ...(sessionId ? {sessionId} : {})}) + "\n");
       } catch (err) {
         finish({ok: false, error: `写入控制通道失败：${err?.message || err}`, retryable: true});
       }
@@ -255,10 +294,13 @@ function sendControlFrameOnce({socketPath, token, action, params, timeoutMs, sig
  * 调用 Solbraid 统一宿主控制总线。
  * @param {string} action 动作名
  * @param {object} [params] 参数对象
- * @param {object} [options] { socketPath?, token?, timeoutMs?, signal?, env?, saveScreenshotsToFile?, stripInlineImage? }
+ * @param {object} [options] { socketPath?, token?, timeoutMs?, signal?, env?, sessionId?, saveScreenshotsToFile?, stripInlineImage? }
  */
 export async function callHostControl(action, params = {}, options = {}) {
   const env = options.env || process.env;
+  const sessionId = typeof options.sessionId === "string" && options.sessionId.trim()
+    ? options.sessionId.trim()
+    : String(env.SOLBRAID_SESSION_ID || "").trim();
   const nestedAction = action === "jobStart" ? String(params?.action || "").trim() : "";
   if (env.SOLBRAID_REMOTE_SESSION === "1" && (LOCAL_ONLY_ACTIONS.has(action) || (nestedAction && LOCAL_ONLY_ACTIONS.has(nestedAction)))) {
     return {ok: false, error: `远端会话已启用 localOnly 隔离，禁止调用仅限本机动作：${nestedAction || action}`};
@@ -273,11 +315,14 @@ export async function callHostControl(action, params = {}, options = {}) {
   const timeoutMs = hasExplicitTimeout
     ? options.timeoutMs
     : (Object.hasOwn(ACTION_TIMEOUT_MS, action) ? ACTION_TIMEOUT_MS[action] : 60_000);
+  const tabAction = action === "browserTabs" ? String(params?.action || "list").trim().toLowerCase() : "";
+  // Only the "list" tab subaction is idempotent; new/select/close must never be retried.
+  const canRetryRead = IDEMPOTENT_READ_ACTIONS.has(action) && (action !== "browserTabs" || tabAction === "list");
 
-  let reply = await sendControlFrameOnce({socketPath, token, action, params, timeoutMs, signal: options.signal});
-  if (!reply?.ok && reply?.retryable && !reply?.aborted && IDEMPOTENT_READ_ACTIONS.has(action)) {
+  let reply = await sendControlFrameOnce({socketPath, token, action, params, sessionId, timeoutMs, signal: options.signal});
+  if (!reply?.ok && reply?.retryable && !reply?.aborted && canRetryRead) {
     await new Promise(r => setTimeout(r, 150));
-    reply = await sendControlFrameOnce({socketPath, token, action, params, timeoutMs, signal: options.signal});
+    reply = await sendControlFrameOnce({socketPath, token, action, params, sessionId, timeoutMs, signal: options.signal});
   }
   if (reply?.ok && reply.data && typeof reply.data === "object" && typeof reply.data._mcpImageBase64 === "string" && reply.data._mcpImageBase64.length > 0) {
     const shouldSave = options.saveScreenshotsToFile !== false;
@@ -285,7 +330,7 @@ export async function callHostControl(action, params = {}, options = {}) {
       try {
         const saved = saveScreenshotArtifact(reply.data._mcpImageBase64, {
           mimeType: reply.data._mcpMimeType || "image/jpeg",
-          prefix: action === "pcScreenshot" ? "pc" : "mobile",
+          prefix: action === "pcScreenshot" ? "pc" : action === "browserScreenshot" ? "browser" : "mobile",
           home: resolved.home,
         });
         if (saved) {

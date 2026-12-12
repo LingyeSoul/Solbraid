@@ -827,13 +827,13 @@ class CodexEngine(
 
     private fun solbraidCtlTool() = jsonOf(
         "type" to "function", "name" to SOLBRAID_CTL_TOOL,
-        "description" to "Solbraid 原生零子进程宿主控制网关：直连宿主控制总线调用跨会话读取（sessionList/sessionRead，支持 solbraid://session/<engine>/<sessionId> 唯一会话链接）、本机构建 APK（selfBuild）、插件自进化（list/read/validate/apply/reload/test/rollback）、手机操控（mobileStatus/mobileScreenshot/mobileUiTree/mobileTap/...）、电脑操控（pcHosts/pcScreenshot/pcShell/...）、工具链/依赖/编译（toolchains/deps/compile）与安全文件编辑（fileRead/fileEdit/...）。截图自动落盘返回 imagePath。",
+        "description" to "Solbraid 原生零子进程宿主控制网关：直连宿主控制总线调用跨会话读取（sessionList/sessionRead，支持 solbraid://session/<engine>/<sessionId> 唯一会话链接）、本机构建 APK（selfBuild）、插件自进化（list/read/validate/apply/reload/test/rollback）、手机操控（mobileStatus/mobileScreenshot/mobileUiTree/mobileTap/...）、电脑操控（pcHosts/pcScreenshot/pcShell/...）、浏览器使用（browserStatus/browserOpen/browserSnapshot/browserRead/browserClick/browserType/browserScreenshot/...，params 可传 sessionId 区分多会话）、工具链/依赖/编译（toolchains/deps/compile）与安全文件编辑（fileRead/fileEdit/...）。截图自动落盘返回 imagePath。",
         "inputSchema" to jsonOf(
             "type" to "object",
             "additionalProperties" to false,
             "required" to JSONArray().put("action"),
             "properties" to jsonOf(
-                "action" to jsonOf("type" to "string", "description" to "控制动作名，如 hostHealth、sessionList、sessionRead、list、selfBuild、mobileStatus、mobileScreenshot、pcHosts、toolchains、deps、compile"),
+                "action" to jsonOf("type" to "string", "description" to "控制动作名，如 hostHealth、sessionList、sessionRead、list、selfBuild、mobileStatus、mobileScreenshot、pcHosts、browserStatus、browserOpen、browserSnapshot、browserClick、browserScreenshot、toolchains、deps、compile"),
                 "params" to jsonOf("type" to "object", "description" to "传给目标动作的参数对象（可选）"),
             ),
         ),
@@ -3156,7 +3156,7 @@ class CodexEngine(
                         try {
                             val res = runtime.hubRequest(
                                 "hostControl/call",
-                                jsonOf("action" to action, "params" to actionParams, "engine" to kind.id),
+                                jsonOf("action" to action, "params" to actionParams, "engine" to kind.id, "sessionId" to conversation?.id),
                                 timeoutMs = 920_000,
                             )
                             val payload = res.opt("data") ?: res

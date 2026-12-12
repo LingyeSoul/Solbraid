@@ -1149,6 +1149,7 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     add(SlashCommand("review", "审查代码改动", localAction = "review"))
     add(SlashCommand("diff", "查看本轮文件改动总览", localAction = "diff"))
     add(SlashCommand("preview", "预览本地 Web 服务", localAction = "preview"))
+    add(SlashCommand("browser", "打开 AI 浏览器面板与标签页", localAction = "browser"))
     add(SlashCommand("export", "复制会话 Markdown", localAction = "export"))
 
     // 仅保留各 Agent 真正独占的原生能力
@@ -1196,6 +1197,7 @@ fun slashCommandIcon(cmd: SlashCommand): ImageVector = when {
     cmd.localAction == "review" -> GaliaisIcons.ShieldCheck
     cmd.localAction == "diff" -> GaliaisIcons.FileDiff
     cmd.localAction == "preview" -> GaliaisIcons.Globe
+    cmd.localAction == "browser" -> GaliaisIcons.Globe
     cmd.localAction == "export" -> GaliaisIcons.Copy
     cmd.localAction?.startsWith("plugin:") == true -> GaliaisIcons.Plug
     else -> GaliaisIcons.Slash

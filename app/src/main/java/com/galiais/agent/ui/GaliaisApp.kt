@@ -640,6 +640,7 @@ fun GaliaisApp(app: GaliaisApplication) {
             }
             composable("settings/workspace") { WorkspaceSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/mobileuse") { MobileUseSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            composable("settings/browser") { SettingsBrowserScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/computeruse") { ComputerUseScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/toolchains") { ToolchainStudioScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/runtime") {
@@ -891,6 +892,31 @@ fun GaliaisApp(app: GaliaisApplication) {
                     Text(req.summary, fontFamily = Mono, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
                 }
                 Text("仅本次操作有效，60 秒无响应自动拒绝。", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
+            }
+        }
+        val browserUi by app.browserUse.uiState.collectAsState()
+        val browserApproval by app.browserUse.pendingApproval.collectAsState()
+        if (browserUi.visible) {
+            BrowserSheet(
+                app = app,
+                uiState = browserUi,
+                approval = browserApproval?.takeIf { it.sessionId == browserUi.sessionId },
+                onDismiss = { app.browserUse.hideBrowser() },
+            )
+        }
+        if (!browserUi.visible) browserApproval?.let { req ->
+            GaliaisAlertDialog(
+                title = "确认浏览器操作",
+                confirmText = "允许本次",
+                dismissText = "拒绝",
+                onConfirm = { app.browserUse.resolveApproval(req.id, true) },
+                onDismissRequest = { app.browserUse.resolveApproval(req.id, false) },
+            ) {
+                Text("${req.action} · ${req.host}", color = G.ink, fontWeight = FontWeight.SemiBold)
+                if (req.details.isNotBlank()) {
+                    Text(req.details, style = MaterialTheme.typography.bodySmall, color = G.inkMuted)
+                }
+                Text("仅本次操作有效。", style = MaterialTheme.typography.labelSmall, color = G.inkSubtle)
             }
         }
         // 全局 SSH 交互式主机指纹确认（TOFU/MITM）与 2FA/OTP/密码质询弹窗

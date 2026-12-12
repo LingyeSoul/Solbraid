@@ -11,6 +11,7 @@ import {promisify} from "node:util";
 import {randomUUID} from "node:crypto";
 import {readDownloadNetwork, downloadEnvironment, downloadText, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
 import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
+import {piCodemodeEnabled} from "./tool-orchestration-settings.mjs";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -471,7 +472,7 @@ function openCodeConfigDirectory(env) {
 }
 
 /** pi 的 mcp.json 使用标准 mcpServers 形状；SSE 不被支持，无命令/URL 的条目跳过。 */
-function piMcpServerEntry(srv) {
+function piMcpServerEntry(srv, exposure = "direct") {
   const entry = {description: String(srv.name || srv.id || "Solbraid MCP")};
   if (srv.transport === "http" && srv.url) {
     entry.url = String(srv.url);
@@ -488,7 +489,7 @@ function piMcpServerEntry(srv) {
     return null;
   }
   entry.timeout = Math.max(30, Math.min(7200, Math.round(Number(srv.timeoutSec) || 600)));
-  entry.exposure = "direct";
+  entry.exposure = exposure;
   return entry;
 }
 
@@ -532,7 +533,12 @@ async function syncPiMcpConfigNow({registry, secrets, cwd = null, agentDir = "",
   const reg = registry || await readJsonSafe(REGISTRY_FILE, {mcpServers: [], skills: [], plugins: []});
   const sec = secrets || await readJsonSafe(SECRETS_FILE, {});
   const servers = await resolveEffectiveServers(reg, sec, "pi", cwd);
-  const file = path.join(await piAgentDirectoryForSync(agentDir), "mcp.json");
+  const piDir = await piAgentDirectoryForSync(agentDir);
+  const file = path.join(piDir, "mcp.json");
+  // Managed MCP servers follow the codemode switch: when the user enabled
+  // codemode, expose them through it instead of declaring every tool.
+  const piSettings = await readJsonSafe(path.join(piDir, "settings.json"), {});
+  const managedExposure = piCodemodeEnabled(piSettings) ? "codemode" : "direct";
   let current;
   try {
     current = await readJsonSafe(file, null);
@@ -554,7 +560,7 @@ async function syncPiMcpConfigNow({registry, secrets, cwd = null, agentDir = "",
   }
   let count = 0;
   for (const srv of [...servers].sort((a, b) => String(a.id).localeCompare(String(b.id)))) {
-    const entry = piMcpServerEntry(srv);
+    const entry = piMcpServerEntry(srv, managedExposure);
     if (!entry) continue;
     next[tomlKey(srv.id)] = entry;
     count++;
@@ -1448,7 +1454,7 @@ description: Solbraid Host 插件微内核开发与自进化升级指南（Phase
 
 const BUILTIN_NATIVE_CTL_SKILL = `---
 name: solbraid-native-ctl
-description: Solbraid 零子进程原生控制命令（\`solbraid\` CLI）。用于跨 Agent 异步委派（如 \`gpt-6-astra xhigh\` 深度代码审查不触发 MCP 3m 超时）、本机构建 APK、插件自进化、手机操控、电脑操控、工具链安装与编译。
+description: Solbraid 零子进程原生控制命令（\`solbraid\` CLI）。用于跨 Agent 异步委派（如 \`gpt-6-astra xhigh\` 深度代码审查不触发 MCP 3m 超时）、本机构建 APK、插件自进化、手机操控、电脑操控、浏览器使用、工具链安装与编译。
 ---
 
 # Solbraid 原生宿主控制命令（\`solbraid\` CLI · 零常驻进程 · 无 MCP 超时限制）
@@ -1485,6 +1491,15 @@ description: Solbraid 零子进程原生控制命令（\`solbraid\` CLI）。用
 - 工具链/编译：\`solbraid toolchain list\` / \`solbraid deps scan --cwd .\` / \`solbraid compile --json '{"cwd":"."}'\`
 - 安全文件工具：\`solbraid file read <path>\` / \`solbraid file search --json '...'\`
 - 通用动作直调：\`solbraid call <action> --json '{...}'\`
+
+## 5. 浏览器使用（Browser Use · 多会话）
+- 状态与打开：\`solbraid browser status\` / \`solbraid browser open --json '{"url":"https://example.com","sessionId":"main"}'\`
+- 感知与操作：\`solbraid browser snapshot --json '{"sessionId":"main"}'\` / \`solbraid browser read --json '{"maxChars":8000}'\` / \`solbraid browser click --json '{"ref":"e1"}'\` / \`solbraid browser type --json '{"ref":"e2","text":"关键词","submit":true}'\`
+- 等待与导航：\`solbraid browser wait --json '{"text":"结果","timeoutMs":10000}'\` / \`solbraid browser back\` / \`solbraid browser forward\` / \`solbraid browser reload\`
+- 标签页、对话框与截图：\`solbraid browser tabs --json '{"action":"new","url":"..."}'\` / \`solbraid browser dialog --json '{"accept":true}'\` / \`solbraid browser screenshot\`（自动落盘 \`imagePath\`，用 \`read_file\` 查看，不塞大 Base64）
+- 日志与人工接管：\`solbraid browser logs\` / \`solbraid browser ask-user --json '{"reason":"需要登录或验证码"}'\`（最多等待约 5 分钟，超时后 Agent 可继续其他工作）
+- 清理：\`solbraid browser close --json '{"sessionId":"main"}'\` / \`solbraid browser clear-data\`
+- 多会话并行时显式传 \`sessionId\`；未传时客户端自动透传环境变量 \`SOLBRAID_SESSION_ID\`。页面正文仅通过 snapshot/read 返回，禁止写入日志。
 `;
 
 async function ensureBuiltinPluginSdkSkill() {
@@ -2274,11 +2289,13 @@ export async function syncProfileExtensions({baseEngineId, profilePaths, registr
     const mcpPath = path.join(piDir, "mcp.json");
     const existing = await readJsonSafe(mcpPath, {mcpServers: {}});
     const mcpMap = {...(existing?.mcpServers || {})};
+    const profileSettings = await readJsonSafe(path.join(piDir, "settings.json"), {});
+    const exposure = piCodemodeEnabled(profileSettings) ? "codemode" : "direct";
     for (const s of servers) {
       const name = String(s.name || s.id || "mcp");
       mcpMap[name] = s.url
-        ? {url: s.url, headers: s.headers || {}, exposure: "direct"}
-        : {command: s.command || "", args: Array.isArray(s.args) ? s.args : [], env: resolveEnv(s), exposure: "direct"};
+        ? {url: s.url, headers: s.headers || {}, exposure}
+        : {command: s.command || "", args: Array.isArray(s.args) ? s.args : [], env: resolveEnv(s), exposure};
     }
     await writeJsonAtomic(mcpPath, {...existing, mcpServers: mcpMap}, 0o600);
   } else {

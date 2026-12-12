@@ -103,6 +103,29 @@ class ChatAgentsDrawerModelTest {
         assertEquals("Codebase Researcher", a.title)
         assertEquals("conv_999", a.agentHintId)
 
+        val ompTask = TimelineItem.ToolCall(
+            id = "t6",
+            name = "task",
+            input = "{}",
+            result = "Spawned agent `AuditJob` (job `AuditJob`).",
+            status = ItemStatus.RUNNING,
+        )
+        val omp = extractNativeSubagent(ompTask, EngineKind.of("omp"))
+        assertEquals(NativeSubagentSource.OMP, omp!!.source)
+        assertEquals("AuditJob", omp.agentHintId)
+
+        val openCodeSubagent = TimelineItem.ToolCall(
+            id = "t7",
+            name = "subagent",
+            input = """{"agent":"general","description":"Audit OpenCode child","prompt":"Review the OpenCode transcript reader."}""",
+            result = "The subagent is working in the background (sessionID: ses_testchild00000000000000).",
+            status = ItemStatus.RUNNING,
+        )
+        val openCode = extractNativeSubagent(openCodeSubagent, EngineKind.of("opencode2"))
+        assertEquals(NativeSubagentSource.OPENCODE, openCode!!.source)
+        assertEquals("ses_testchild00000000000000", openCode.agentHintId)
+        assertEquals("Audit OpenCode child", openCode.title)
+
         assertFalse(isNativeSubagentToolCall(solbraidDelegate))
         assertNull(extractNativeSubagent(solbraidDelegate))
         assertFalse(isNativeSubagentToolCall(manageSubagent))

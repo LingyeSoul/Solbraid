@@ -307,6 +307,7 @@ internal object DynamicIslandStateProjector {
         ToolCallKind.DELETE_FILE -> "清理中"
         ToolCallKind.WEB_SEARCH -> "联网中"
         ToolCallKind.WEB_FETCH -> "联网中"
+        ToolCallKind.BROWSER -> "浏览中"
         ToolCallKind.TERMINAL -> "执行中"
         ToolCallKind.SUBAGENT -> "子代理"
         ToolCallKind.SKILL -> "技能中"

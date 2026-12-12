@@ -28,6 +28,7 @@ const USAGE = `Solbraid 原生宿主控制 CLI（零常驻进程 · 替代内置
   solbraid plugin <list|read|scaffold|validate|apply|reload|test|logs|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
   solbraid mobile <status|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|files|host> [--json '{...}']
   solbraid pc <hosts|screenshot|ui-tree|window|mouse|keyboard|shell|process|system|files|clipboard|browser|wake> [--json '{...}']
+  solbraid browser <status|open|snapshot|read|click|type|scroll|wait|back|forward|reload|tabs|dialog|screenshot|logs|ask-user|close|clear-data> [--json '{...}']
   solbraid toolchain|deps|compile [--json '{...}']
   solbraid file <read|edit|create|search|revert> [--json '{...}']
   solbraid job <start|wait|status|list> [<action>] [--job <jobId>] [--json '{...}'] [--timeout <秒，0=无上限>]
@@ -147,6 +148,27 @@ const FILE_SUB_MAP = Object.freeze({
   create: "fileCreate",
   search: "fileSearch",
   revert: "fileRevert",
+});
+
+const BROWSER_SUB_MAP = Object.freeze({
+  status: "browserStatus",
+  open: "browserOpen",
+  snapshot: "browserSnapshot",
+  read: "browserRead",
+  click: "browserClick",
+  type: "browserType",
+  scroll: "browserScroll",
+  wait: "browserWait",
+  back: "browserBack",
+  forward: "browserForward",
+  reload: "browserReload",
+  tabs: "browserTabs",
+  dialog: "browserDialog",
+  screenshot: "browserScreenshot",
+  logs: "browserLogs",
+  "ask-user": "browserAskUser",
+  close: "browserClose",
+  "clear-data": "browserClearData",
 });
 
 function emitOutput(reply, rawMode) {
@@ -395,6 +417,15 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
     const sub = String(positional[1] || "hosts").trim().toLowerCase();
     const action = PC_SUB_MAP[sub];
     if (!action) throw new Error(`未知 pc 子命令：${sub}`);
+    const payload = await parseJsonPayload(flags);
+    const reply = await callHostControl(action, payload, callOpts);
+    return emitOutput(reply, rawMode);
+  }
+
+  if (group === "browser") {
+    const sub = String(positional[1] || "status").trim().toLowerCase();
+    const action = BROWSER_SUB_MAP[sub];
+    if (!action) throw new Error(`未知 browser 子命令：${sub}（支持 status | open | snapshot | read | click | type | scroll | wait | back | forward | reload | tabs | dialog | screenshot | logs | ask-user | close | clear-data）`);
     const payload = await parseJsonPayload(flags);
     const reply = await callHostControl(action, payload, callOpts);
     return emitOutput(reply, rawMode);

@@ -877,16 +877,16 @@ export const PLUGIN_MCP_TOOLS = [
   },
   {
     name: "solbraid_host_health",
-    description: "检查 Solbraid 统一宿主控制总线状态、当前活跃插件数量、正在执行的委派任务数与当前工具通道模式。",
+    description: "检查 Solbraid 统一宿主控制总线状态、当前活跃插件数量、正在执行的委派任务数与当前工具通道模式；浏览器使用动作（browserStatus/browserScreenshot 等）通过 solbraid_ctl 调用。",
     inputSchema: {type: "object", properties: {}, additionalProperties: false},
   },
   {
     name: "solbraid_ctl",
-    description: "Solbraid 精简统一宿主控制网关：用单一工具调用全部宿主动作（如 list / sessionList / sessionRead / selfBuild / mobileScreenshot / pcHosts / toolchains / compile / delegateStart 等），避免上下文膨胀。",
+    description: "Solbraid 精简统一宿主控制网关：用单一工具调用全部宿主动作（如 list / sessionList / sessionRead / selfBuild / mobileScreenshot / pcHosts / browserStatus / browserOpen / browserSnapshot / browserClick / browserScreenshot / toolchains / compile / delegateStart 等），避免上下文膨胀。浏览器动作支持多会话，params 可传 sessionId。",
     inputSchema: {
       type: "object",
       properties: {
-        action: {type: "string", description: "宿主控制总线动作名，例如 list、sessionList、sessionRead、selfBuild、mobileStatus、pcHosts、toolchains、compile、hostHealth"},
+        action: {type: "string", description: "宿主控制总线动作名，例如 list、sessionList、sessionRead、selfBuild、mobileStatus、pcHosts、browserStatus、browserOpen、browserSnapshot、browserClick、browserScreenshot、toolchains、compile、hostHealth"},
         params: {type: "object", description: "传给动作的参数对象（可选）"},
         inlineImage: {type: "boolean", description: "截图动作是否内联返回 Base64 图片（默认 true；传 false 仅返回落盘 imagePath，大幅降低传输开销）"},
       },

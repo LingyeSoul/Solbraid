@@ -3231,6 +3231,49 @@ export async function startPluginControlServer(kernel, options = {}) {
         };
         return await options.onComputerUse(pcActionMap[action], params || {});
       }
+      case "browserStatus":
+      case "browserOpen":
+      case "browserSnapshot":
+      case "browserRead":
+      case "browserClick":
+      case "browserType":
+      case "browserScroll":
+      case "browserWait":
+      case "browserBack":
+      case "browserForward":
+      case "browserReload":
+      case "browserTabs":
+      case "browserDialog":
+      case "browserScreenshot":
+      case "browserLogs":
+      case "browserAskUser":
+      case "browserClose":
+      case "browserClearData": {
+        if (typeof options.onBrowserUse !== "function") {
+          throw new Error("Browser Use 控制通道未就绪，请确认 Solbraid 宿主已启用浏览器使用");
+        }
+        const browserActionMap = {
+          browserStatus: "status",
+          browserOpen: "open",
+          browserSnapshot: "snapshot",
+          browserRead: "read",
+          browserClick: "click",
+          browserType: "type",
+          browserScroll: "scroll",
+          browserWait: "wait",
+          browserBack: "back",
+          browserForward: "forward",
+          browserReload: "reload",
+          browserTabs: "tabs",
+          browserDialog: "dialog",
+          browserScreenshot: "screenshot",
+          browserLogs: "logs",
+          browserAskUser: "askUser",
+          browserClose: "close",
+          browserClearData: "clearData",
+        };
+        return await options.onBrowserUse(browserActionMap[action], params || {});
+      }
       case "hostHealth": {
         const snap = kernel.snapshot();
         const extra = typeof options.onHealth === "function" ? await options.onHealth().catch(() => ({})) : {};
@@ -3405,8 +3448,11 @@ export async function startPluginControlServer(kernel, options = {}) {
         reply({ok: false, error: "插件控制通道令牌无效"});
         return;
       }
+      const reqParams = req.params && typeof req.params === "object" ? {...req.params} : {};
+      const reqSessionId = typeof req.sessionId === "string" ? req.sessionId.trim() : "";
+      if (reqSessionId && String(req.action || "").startsWith("browser") && !reqParams.sessionId) reqParams.sessionId = reqSessionId;
       Promise.resolve()
-        .then(() => dispatch(String(req.action || ""), req.params && typeof req.params === "object" ? req.params : {}, connAbort.signal))
+        .then(() => dispatch(String(req.action || ""), reqParams, connAbort.signal))
         .then(data => reply({ok: true, data}))
         .catch(err => reply({ok: false, error: err?.message || String(err)}));
     });

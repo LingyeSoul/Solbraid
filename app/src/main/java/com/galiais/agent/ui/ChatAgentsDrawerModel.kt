@@ -5,6 +5,7 @@ import com.galiais.agent.engine.ActiveDelegationInfo
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationParentKind
 import com.galiais.agent.engine.ConversationState
+import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.engine.SubagentInspectTarget
@@ -17,6 +18,8 @@ internal enum class NativeSubagentSource(val label: String) {
     CLAUDE("Claude 子代理"),
     CODEX("Codex 子代理"),
     ANTIGRAVITY("Antigravity 子代理"),
+    OMP("OMP 子代理"),
+    OPENCODE("OpenCode 子代理"),
     GENERIC("原生子代理"),
 }
 
@@ -62,7 +65,11 @@ internal data class SessionAgentsDrawerSnapshot(
 }
 
 private val AGENT_HINT_ID_RE = Regex(
-    """(?:agentId|agent_id|subagentId|subagent_id|conversationId|conversation_id|agentThreadId|agent_thread_id|threadId|thread_id)["']?\s*[:=]\s*["']?([A-Za-z0-9._-]{4,128})""",
+    """(?:agentId|agent_id|subagentId|subagent_id|conversationId|conversation_id|agentThreadId|agent_thread_id|threadId|thread_id|sessionId|session_id|jobId|job_id)["']?\s*[:=]\s*["']?([A-Za-z0-9._-]{4,128})""",
+    RegexOption.IGNORE_CASE,
+)
+private val SPAWNED_SUBAGENT_JOB_RE = Regex(
+    """Spawned agent\s+`([^`]{1,128})`""",
     RegexOption.IGNORE_CASE,
 )
 private val BARE_UUID_OR_THREAD_ID_RE = Regex("""^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^[A-Za-z0-9_-]{12,64}$""", RegexOption.IGNORE_CASE)
@@ -149,6 +156,10 @@ internal fun extractSubagentHintId(item: TimelineItem.ToolCall): String? {
     AGENT_HINT_ID_RE.find(item.input)?.groupValues?.getOrNull(1)
         ?.takeIf(String::isValidRemoteSubagentId)?.let { return it }
 
+    // OMP task 工具在结果正文中返回 "Spawned agent `MarketReview` (job `MarketReview`)"。
+    SPAWNED_SUBAGENT_JOB_RE.find(item.result.orEmpty())?.groupValues?.getOrNull(1)
+        ?.trim()?.takeIf(String::isValidRemoteSubagentId)?.let { return it }
+
     // Codex subAgentActivity 将裸 UUID / 线程 ID 放在 result 中
     val trimmedResult = item.result?.trim().orEmpty()
     if (trimmedResult.isNotEmpty() && BARE_UUID_OR_THREAD_ID_RE.matches(trimmedResult) && trimmedResult.isValidRemoteSubagentId()) {
@@ -163,7 +174,7 @@ internal fun extractSubagentHintId(item: TimelineItem.ToolCall): String? {
 internal fun buildToolCallFallbackTranscript(item: TimelineItem.ToolCall): List<SubagentMessageEntry> {
     val obj = parseToolCallJsonObject(item.input)
     val entries = mutableListOf<SubagentMessageEntry>()
-    val role = obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "agent_type", "name")
+    val role = obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "agent_type", "name", "agent")
     val desc = obj?.cleanStringValue("Description", "description", "title", "brief")
     val prompt = obj?.cleanStringValue("Prompt", "prompt", "Task", "task", "Message", "message")
     val model = obj?.cleanStringValue("model", "Model")
@@ -246,7 +257,7 @@ internal fun extractDelegationRecallPreview(result: String?, maxChars: Int = 220
 internal fun extractSubagentInspectTarget(item: TimelineItem.ToolCall): SubagentInspectTarget {
     val cleanName = item.name.trim().removePrefix("Run ").trim()
     val obj = parseToolCallJsonObject(item.input)
-    val role = obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "type", "name")
+    val role = obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "type", "name", "agent")
     val desc = obj?.cleanStringValue("Description", "description", "title", "brief")
     val prompt = obj?.cleanStringValue("Prompt", "prompt", "Task", "task", "Message", "message")
         ?: item.input.trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && it != "null" }
@@ -281,7 +292,10 @@ internal fun isNativeSubagentToolCall(item: TimelineItem.ToolCall): Boolean {
         clean.startsWith("子代理")
 }
 
-internal fun extractNativeSubagent(item: TimelineItem.ToolCall): NativeSubagentEntry? {
+internal fun extractNativeSubagent(item: TimelineItem.ToolCall): NativeSubagentEntry? =
+    extractNativeSubagent(item, null)
+
+internal fun extractNativeSubagent(item: TimelineItem.ToolCall, engine: EngineKind?): NativeSubagentEntry? {
     if (!isNativeSubagentToolCall(item)) return null
     val cleanName = item.name.trim().removePrefix("Run ").trim()
     val lower = cleanName.lowercase()
@@ -289,6 +303,8 @@ internal fun extractNativeSubagent(item: TimelineItem.ToolCall): NativeSubagentE
     val title = target.title?.takeIf(String::isNotBlank) ?: cleanName.removePrefix("子代理").trim().ifBlank { cleanName }
     val summary = (target.prompt ?: title).replace(COLLAPSE_WS_RE, " ").trim().take(220)
     val source = when {
+        engine?.isOmpFamily == true -> NativeSubagentSource.OMP
+        engine?.isOpenCodeFamily == true -> NativeSubagentSource.OPENCODE
         lower == "agent" || lower == "task" -> NativeSubagentSource.CLAUDE
         lower == "invoke_subagent" || lower == "swarm" -> NativeSubagentSource.ANTIGRAVITY
         lower == "spawn_agent" || lower.contains("collab") || cleanName.startsWith("子代理") -> NativeSubagentSource.CODEX
@@ -358,7 +374,7 @@ internal fun buildSessionAgentsDrawerSnapshot(
     }
     val nativeSubagents = rawItems
         .filterIsInstance<TimelineItem.ToolCall>()
-        .mapNotNull(::extractNativeSubagent)
+        .mapNotNull { extractNativeSubagent(it, currentKey.engine) }
 
     val runningNative = nativeSubagents.filter { it.status == ItemStatus.RUNNING }.asReversed()
     val finishedNative = nativeSubagents.filterNot { it.status == ItemStatus.RUNNING }.asReversed()
