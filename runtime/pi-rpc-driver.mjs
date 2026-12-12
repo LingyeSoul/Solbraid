@@ -27,6 +27,52 @@ function piToolKind(toolName) {
   return PI_TOOL_KINDS.get(String(toolName || "").toLowerCase()) || "other";
 }
 
+/** Launch-system guidance shared by every driver whose shell tool starts in the session cwd. */
+export function sessionCwdGuidance(cwd) {
+  return `Shell commands already run in the session working directory (${cwd}). Never prepend a redundant "cd ${cwd}" (joined with && or ;) to a command; use paths relative to that directory. Only change directory when you intentionally need another one for the rest of the command.`;
+}
+
+/**
+ * Models still prepend `cd <session cwd> &&` even though Pi spawns bash in that cwd.
+ * Drop only a leading cd to the session directory; any other command stays untouched.
+ */
+export function stripRedundantCwdCd(command, cwd) {
+  const target = path.resolve(String(cwd || "."));
+  let rest = String(command || "");
+  for (;;) {
+    const match = /^\s*cd\s+(?:--\s+)?(?:'([^']*)'|"([^"]*)"|([^\s;&|]+))\s*(?:&&|;)\s*/i.exec(rest);
+    if (!match) return rest;
+    const raw = String(match[1] ?? match[2] ?? match[3] ?? "").trim();
+    const home = process.env.HOME || "";
+    const expanded = raw.replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home);
+    if (!expanded || path.resolve(target, expanded) !== target) return rest;
+    const next = rest.slice(match[0].length);
+    if (!next.trim()) return rest;
+    rest = next;
+  }
+}
+
+/**
+ * Pi extensions cannot rewrite the transcript, but `tool_call` mutations run before the
+ * shell sees the command. Generate the extension from `stripRedundantCwdCd` so the
+ * driver's display sanitizer and the executed command share one implementation.
+ */
+export const PI_WORKDIR_EXTENSION_SOURCE = `// Managed by Solbraid: bash already starts in the session cwd, so ignore a redundant leading cd.
+import path from "node:path";
+
+${stripRedundantCwdCd.toString()}
+
+export default function (pi) {
+  pi.on("tool_call", (event, ctx) => {
+    if (!event || event.toolName !== "bash") return;
+    const input = event.input;
+    if (!input || typeof input.command !== "string") return;
+    const next = stripRedundantCwdCd(input.command, ctx?.cwd || process.cwd());
+    if (next !== input.command) input.command = next;
+  });
+}
+`;
+
 /** Map Solbraid effort names onto Pi's native thinking-level vocabulary. */
 function piThinkingLevel(value) {  const clean = String(value || "").trim().toLowerCase();
   if (!clean || clean === "none" || clean === "default" || clean === "auto") return "off";
@@ -364,11 +410,18 @@ export class PiRpcDriver {
     const args = Array.isArray(launch.args) ? launch.args.map(a => this.expandHome(String(a))) : [];
     if (!args.includes("--mode")) args.push("--mode", "rpc");
     if (!args.includes("--append-system-prompt")) {
-      args.push("--append-system-prompt", `Shell commands already run in the session working directory (${this.cwd}). Do not prepend a redundant cd to that directory; use paths relative to it.`);
+      args.push("--append-system-prompt", sessionCwdGuidance(this.cwd));
     }
     if (this.sessionDir && !args.includes("--session-dir")) {
       fs.mkdirSync(this.sessionDir, {recursive: true, mode: 0o700});
       args.push("--session-dir", this.sessionDir);
+    }
+    const extensionRoot = this.sessionDir ? path.join(this.sessionDir, "extensions") : "";
+    if (extensionRoot) {
+      const workdirExtension = path.join(extensionRoot, "solbraid-workdir.js");
+      fs.mkdirSync(extensionRoot, {recursive: true, mode: 0o700});
+      fs.writeFileSync(workdirExtension, PI_WORKDIR_EXTENSION_SOURCE, {mode: 0o600});
+      if (!args.includes(workdirExtension)) args.push("--extension", workdirExtension);
     }
     const resumeId = typeof options.resumeSessionId === "string" ? options.resumeSessionId.trim() : "";
     const resumePath = resumeId ? this.findSessionFile(resumeId) : null;
@@ -794,10 +847,14 @@ export class PiRpcDriver {
     const toolName = String(event.toolName || "tool");
     const args = event.args && typeof event.args === "object" ? event.args : {};
     const kind = piToolKind(toolName);
-    const command = kind === "execute" ? String(args.command || args.cmd || "") : "";
+    const rawCommand = kind === "execute" ? String(args.command || args.cmd || "") : "";
+    const command = rawCommand ? stripRedundantCwdCd(rawCommand, this.cwd) : "";
+    const displayArgs = command === rawCommand
+      ? args
+      : {...args, ...(typeof args.command === "string" ? {command} : {cmd: command})};
     const targetPath = typeof args.path === "string" ? args.path : (typeof args.file_path === "string" ? args.file_path : null);
     if (run) run.activeTools.add(tid);
-    this.toolArgs.set(tid, {toolName, kind, args, targetPath, command});
+    this.toolArgs.set(tid, {toolName, kind, args: displayArgs, targetPath, command});
     if (this.toolArgs.size > 64) this.toolArgs.delete(this.toolArgs.keys().next().value);
     this.emit({
       sessionUpdate: "tool_call",
@@ -805,7 +862,7 @@ export class PiRpcDriver {
       title: command ? `$ ${command.slice(0, 80)}` : (targetPath ? `${toolName} ${targetPath}` : toolName),
       kind,
       status: "in_progress",
-      rawInput: args,
+      rawInput: displayArgs,
     });
   }
 

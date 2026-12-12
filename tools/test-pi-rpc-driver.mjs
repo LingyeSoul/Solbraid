@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import {PiRpcDriver, preparePiGatewayAgentDir} from "../runtime/pi-rpc-driver.mjs";
+import {pathToFileURL} from "node:url";
+import {PiRpcDriver, preparePiGatewayAgentDir, PI_WORKDIR_EXTENSION_SOURCE, stripRedundantCwdCd} from "../runtime/pi-rpc-driver.mjs";
 import {createAgentConfigStore} from "../runtime/agent-config.mjs";
 import {inspectAgentEcosystem, normalizeManagedSkillFrontmatter, parseSkillFrontmatter} from "../runtime/extension-sync.mjs";
 
@@ -182,7 +183,29 @@ async function runTests() {
   const linkedSettings = await fs.readFile(path.join(prepared.overlayDir, "settings.json"), "utf8");
   assert.equal(linkedSettings, '{"theme":"dark"}');
 
-  // 2. 启动 PiRpcDriver 对接 mock Pi RPC 子进程
+  // 2. 冗余 cd 剥离 + 受管 Pi 扩展在 tool_call 阶段改写命令
+  const workdir = path.join(tmpDir, "workspace");
+  await fs.mkdir(workdir, {recursive: true});
+  assert.equal(stripRedundantCwdCd(`cd ${workdir} && git status`, workdir), "git status");
+  assert.equal(stripRedundantCwdCd(`cd "${workdir}/" ; pwd`, workdir), "pwd");
+  assert.equal(stripRedundantCwdCd(`cd ${workdir} && cd app && pwd`, workdir), "cd app && pwd");
+  assert.equal(stripRedundantCwdCd(`cd ${workdir}`, workdir), `cd ${workdir}`, "a lone cd must survive");
+  assert.equal(stripRedundantCwdCd("cd /tmp && pwd", workdir), "cd /tmp && pwd", "other directories must survive");
+
+  const extensionFile = path.join(tmpDir, "workdir-extension.mjs");
+  await fs.writeFile(extensionFile, PI_WORKDIR_EXTENSION_SOURCE, "utf8");
+  const extensionModule = await import(pathToFileURL(extensionFile).href);
+  let toolCallHandler = null;
+  extensionModule.default({on: (name, handler) => { if (name === "tool_call") toolCallHandler = handler; }});
+  assert.ok(toolCallHandler, "the generated Pi extension must register a tool_call handler");
+  const toolEvent = {toolName: "bash", input: {command: `cd ${workdir} && git status`}};
+  toolCallHandler(toolEvent, {cwd: workdir});
+  assert.equal(toolEvent.input.command, "git status", "Pi must execute the command without the redundant cd");
+  const untouchedEvent = {toolName: "bash", input: {command: "git status"}};
+  toolCallHandler(untouchedEvent, {cwd: workdir});
+  assert.equal(untouchedEvent.input.command, "git status");
+
+  // 3. 启动 PiRpcDriver 对接 mock Pi RPC 子进程
   const events = [];
   const driver = new PiRpcDriver({
     agentId: "pi",
@@ -196,6 +219,11 @@ async function runTests() {
   });
 
   await driver.start();
+  assert.equal(
+    await fs.readFile(path.join(tmpDir, "sessions", "extensions", "solbraid-workdir.js"), "utf8"),
+    PI_WORKDIR_EXTENSION_SOURCE,
+    "each Pi session must own the managed workdir extension it launches with",
+  );
   assert.equal(driver.availableModels.length, 2);
   assert.equal(driver.availableModels[0].modelId, "openai/gpt-5");
   assert.equal(driver.availableCommands.length, 4);
@@ -217,7 +245,7 @@ async function runTests() {
   assert.ok(cfgOpts.some(o => o.id === "thought_level" && o.currentValue === "medium"));
   assert.ok(cfgOpts.some(o => o.id === "steering_mode" && o.currentValue === "one-at-a-time"));
 
-  // 3. 验证 LF-only 分帧（含 U+2028/U+2029）、思考块、工具 diff 与 usage
+  // 4. 验证 LF-only 分帧（含 U+2028/U+2029）、思考块、工具 diff 与 usage
   const res1 = await driver.prompt("sol-pi-1", "hello");
   assert.equal(res1.text, "alpha\u2028beta\u2029gamma");
   assert.equal(res1.contextUsage?.used, 1234);
@@ -229,18 +257,18 @@ async function runTests() {
     "message_end reports live context usage before the turn settles",
   );
 
-  // 4. 验证运行时原生 steer（中途引导）
+  // 5. 验证运行时原生 steer（中途引导）
   const p2 = driver.prompt("sol-pi-1", "wait-for-steer");
   await new Promise(r => setTimeout(r, 80));
   await driver.steer("/pua switch to plan B");
   const res2 = await p2;
   assert.equal(res2.text, "working [steered:/skill:pua switch to plan B]");
 
-  // 5. 验证 extension_ui_request confirm 双向回调
+  // 6. 验证 extension_ui_request confirm 双向回调
   const res3 = await driver.prompt("sol-pi-1", "ask-confirm");
   assert.equal(res3.text, "confirmed-ok");
 
-  // 6. 验证 setModel / setConfigOption / compact / followUp / clearQueue / auto_compaction / auto_retry / fork / tree
+  // 7. 验证 setModel / setConfigOption / compact / followUp / clearQueue / auto_compaction / auto_retry / fork / tree
   await driver.setModel("sol-pi-1", "anthropic/claude-sonnet-4-6");
   assert.equal(driver.currentModelId(), "anthropic/claude-sonnet-4-6");
   await driver.setConfigOption("sol-pi-1", "thought_level", "xhigh");
@@ -268,7 +296,7 @@ async function runTests() {
 
   await driver.close();
 
-  // 7. 验证 ACP 形状兼容层（agent-hub 以会话方式驱动 Pi）
+  // 8. 验证 ACP 形状兼容层（agent-hub 以会话方式驱动 Pi）
   const acpEvents = [];
   const acpDriver = new PiRpcDriver({
     agentId: "pi",
@@ -305,7 +333,7 @@ async function runTests() {
   assert.equal(cancelledResult.stopReason, "cancelled", "ACP cancel resolves the active turn as cancelled");
   acpDriver.close();
 
-  // 8. 验证 agent-config.mjs 支持 Pi（及克隆 ID）且 Codex 包含 .codex/plugins
+  // 9. 验证 agent-config.mjs 支持 Pi（及克隆 ID）且 Codex 包含 .codex/plugins
   const fakeHome = path.join(tmpDir, "fake-home");
   await fs.mkdir(path.join(fakeHome, ".pi", "agent", "extensions"), {recursive: true});
   await fs.mkdir(path.join(fakeHome, ".pi", "agent", "skills", "demo-skill"), {recursive: true});
@@ -325,7 +353,7 @@ async function runTests() {
   const codexCfgList = await cfgStore.list({agentId: "codex", scope: "global"});
   assert.ok(codexCfgList.directories.includes(".codex/plugins"));
 
-  // 9. 验证 inspectAgentEcosystem 完整发现 Pi 技能、MCP、扩展包、本地扩展与提示词模板
+  // 10. 验证 inspectAgentEcosystem 完整发现 Pi 技能、MCP、扩展包、本地扩展与提示词模板
   const piEco = await inspectAgentEcosystem({agentId: "pi", cwd: tmpDir, home: fakeHome});
   assert.ok(piEco.skills.some(s => s.name === "demo-skill"));
   assert.ok(piEco.mcpServers.some(m => m.name === "demoMcp" && m.exposure === "direct"));

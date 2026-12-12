@@ -48,7 +48,7 @@ import {
   revertFileCheckpoint,
 } from "./acp-driver.mjs";
 import {CliBridgeDriver} from "./cli-bridge-driver.mjs";
-import {PiRpcDriver} from "./pi-rpc-driver.mjs";
+import {PiRpcDriver, sessionCwdGuidance} from "./pi-rpc-driver.mjs";
 import {rewriteSkillCommandInvocation} from "./skill-commands.mjs";
 import {createDevToolsHub} from "./dev-tools-hub.mjs";
 import {createDebugHub} from "./debug-hub.mjs";
@@ -1235,11 +1235,6 @@ function openCodeDatabaseForAgent(agentId) {
 function ompAgentDirectoryForAgent(agentId) {
   const home = homeForAgent(agentId);
   return home === HOME ? ompAgentDirectory() : path.join(home, ".omp", "agent");
-}
-
-/** Launch-system guidance shared by every driver whose shell tool starts in the session cwd. */
-function sessionCwdGuidance(cwd) {
-  return `Shell commands already run in the session working directory (${cwd}). Never prepend a redundant "cd ${cwd}" (joined with && or ;) to a command; use paths relative to that directory. Only change directory when you intentionally need another one for the rest of the command.`;
 }
 
 /**
