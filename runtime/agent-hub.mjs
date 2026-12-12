@@ -49,6 +49,7 @@ import {
 } from "./acp-driver.mjs";
 import {CliBridgeDriver} from "./cli-bridge-driver.mjs";
 import {PiRpcDriver} from "./pi-rpc-driver.mjs";
+import {rewriteSkillCommandInvocation} from "./skill-commands.mjs";
 import {createDevToolsHub} from "./dev-tools-hub.mjs";
 import {createDebugHub} from "./debug-hub.mjs";
 import * as profileMgr from "./profile-manager.mjs";
@@ -2109,12 +2110,12 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
         if (turn.planMap.size > 0) commitTurnStep(turn);
       } else if (upd.sessionUpdate === "usage_update" && typeof upd.used === "number") {
         const now = Date.now();
-        if (turn.usageStart === null) turn.usageStart = upd.used;
         turn.usageEnd = upd.used;
         if (typeof upd.size === "number" && upd.size > 0) turn.contextWindow = upd.size;
         // agy acp 每次模型 API 请求完成后都会下发一条 used > 0 的 usage_update，记录单步耗时/TTFT/上下文供逐请求入账
-        // contextOnly 用于 pi/omp/opencode2 的轮内实时刷新，只更新上下文占用，不参与逐步骤入账
+        // contextOnly 用于 pi/omp/opencode2 的轮内实时刷新，只更新上下文占用，不参与逐步骤入账，也不能作为本轮 token 基线
         if (upd.used > 0 && upd.contextOnly !== true) {
+          if (turn.usageStart === null) turn.usageStart = upd.used;
           const sStart = turn.stepStartedAt || now;
           const wallMs = Math.max(1, now - sStart);
           const sToolMs = Math.min(wallMs, turn.stepToolElapsedMs || 0);
@@ -5353,6 +5354,19 @@ function isVisibleHubUserMessage(msg) {
   return msg?.role === "user" && !isSyntheticHubContinuation(msg?.text);
 }
 
+function commandAliasesFromRecord(record) {
+  const aliases = new Map();
+  for (const command of Array.isArray(record?.commands) ? record.commands : []) {
+    const name = String(command?.name || "").trim().replace(/^\//, "");
+    if (!name) continue;
+    for (const alias of Array.isArray(command?.aliases) ? command.aliases : []) {
+      const canonical = String(alias || "").trim().replace(/^\//, "");
+      if (canonical) aliases.set(name, canonical);
+    }
+  }
+  return aliases;
+}
+
 function buildContextBridgedPrompt(record, text, userMsgId) {
   const prior = (record.messages || [])
     .filter(msg => (msg.role === "user" || msg.role === "agent") && msg.id !== userMsgId && typeof msg.text === "string" && msg.text.trim())
@@ -6541,11 +6555,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           if (turn.cancelled) {
             stopReason = "cancelled";
           } else {
-            let promptTextForDriver = text;
+            // Rewrite skill aliases before any context bridge or plugin prefix is added,
+            // otherwise the agent receives a normal message instead of a skill command.
+            const userPromptText = rewriteSkillCommandInvocation(text, commandAliasesFromRecord(record));
+            let promptTextForDriver = userPromptText;
             const consumedContextBridge = Boolean(record.pendingContextBridge);
             bridgedDuringTurn = consumedContextBridge;
             if (consumedContextBridge) {
-              promptTextForDriver = buildContextBridgedPrompt(record, text, userMsgId);
+              promptTextForDriver = buildContextBridgedPrompt(record, userPromptText, userMsgId);
               record.pendingContextBridge = false;
             }
             const linkedSessions = extractSessionLinks(text);
@@ -6685,7 +6702,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                         includeImages = false;
                       } else if (record.pendingContextBridge) {
                         bridgedDuringTurn = true;
-                        activePromptText = buildContextBridgedPrompt(record, text, userMsgId);
+                        activePromptText = buildContextBridgedPrompt(record, userPromptText, userMsgId);
                         record.pendingContextBridge = false;
                         includeImages = true;
                       } else {
@@ -6694,7 +6711,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                       }
                     } else if (record.pendingContextBridge) {
                       bridgedDuringTurn = true;
-                      activePromptText = buildContextBridgedPrompt(record, text, userMsgId);
+                      activePromptText = buildContextBridgedPrompt(record, userPromptText, userMsgId);
                       record.pendingContextBridge = false;
                       includeImages = true;
                     }

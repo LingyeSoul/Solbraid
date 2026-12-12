@@ -1104,6 +1104,25 @@ internal fun SlashCommand.matchesSlashQuery(query: String): Boolean {
         description.lowercase().contains(q)
 }
 
+/**
+ * Keep skills reachable when a friendly alias collides with an app built-in:
+ * fall back to the canonical `skill:<name>` alias so the entry stays visible.
+ */
+internal fun disambiguateSkillAliases(
+    builtIn: List<SlashCommand>,
+    dynamicCommands: List<SlashCommand>,
+): List<SlashCommand> {
+    val reserved = builtIn.map { it.name.lowercase() }.toSet()
+    return dynamicCommands.map { command ->
+        val canonical = command.aliases.firstOrNull()?.removePrefix("/")?.takeIf { it.isNotBlank() }
+        if (canonical != null && command.name.lowercase() in reserved && canonical.lowercase() !in reserved) {
+            command.copy(name = canonical, aliases = emptyList())
+        } else {
+            command
+        }
+    }
+}
+
 fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     val caps = AgentCatalog.capabilitiesOf(engine)
     // 通用会话能力（所有 Agent 体验一致）
@@ -1193,7 +1212,8 @@ fun SlashCommandSheet(
     val builtIn = remember(engine) { builtInSlashCommands(engine) }
     val extra = remember(dynamicCommands, builtIn) {
         val seen = builtIn.map { it.name }.toSet()
-        dynamicCommands.filter { it.name !in seen || it.argumentHint.isNotBlank() }
+        disambiguateSkillAliases(builtIn, dynamicCommands)
+            .filter { it.name !in seen || it.argumentHint.isNotBlank() }
     }
     var filter by remember { mutableStateOf("") }
     val all = remember(builtIn, extra, filter) {

@@ -5,10 +5,12 @@ import com.galiais.agent.engine.AgentProtocol
 import com.galiais.agent.engine.BuiltInAgents
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.SlashCommand
 import com.galiais.agent.engine.parseAgentSlashCommand
 import com.galiais.agent.ui.ComposerPrimaryAction
 import com.galiais.agent.ui.builtInSlashCommands
 import com.galiais.agent.ui.computeComposerState
+import com.galiais.agent.ui.disambiguateSkillAliases
 import com.galiais.agent.ui.effortLabel
 import com.galiais.agent.ui.matchesSlashQuery
 import org.json.JSONArray
@@ -125,6 +127,22 @@ class PiAndUniversalParityTest {
         assertTrue(parsed.matchesSlashQuery("/skill:pua"))
         assertTrue(parsed.matchesSlashQuery("技能"))
         assertFalse(parsed.matchesSlashQuery("unrelated"))
+    }
+
+    @Test
+    fun collidingSkillAliasesFallBackToCanonicalName() {
+        val builtIn = listOf(
+            SlashCommand("plan", "切换计划与协作模式", localAction = "plan"),
+            SlashCommand("review", "审查代码改动", localAction = "review"),
+        )
+        val dynamic = listOf(
+            SlashCommand("plan", "方案技能", aliases = listOf("skill:plan")),
+            SlashCommand("review", "审查技能", aliases = listOf("skill:review")),
+            SlashCommand("pua", "高绩效文化技能", aliases = listOf("skill:pua")),
+        )
+        val resolved = disambiguateSkillAliases(builtIn, dynamic)
+        assertEquals(listOf("skill:plan", "skill:review", "pua"), resolved.map { it.name })
+        assertEquals(emptyList<String>(), resolved.first().aliases)
     }
 
     @Test

@@ -84,6 +84,6 @@ export function rewriteSkillCommandInvocation(text, aliases) {
   const token = boundary < 0 ? text.slice(1) : text.slice(1, boundary);
   const canonical = aliases.get(token);
   if (!canonical) return text;
-  const tail = boundary < 0 ? "" : ` ${text.slice(boundary + 1)}`;
+  const tail = boundary < 0 ? "" : text.slice(boundary);
   return `/${canonical}${tail}`;
 }

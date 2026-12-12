@@ -1674,10 +1674,10 @@ fun ChatScreen(
     val allSlashCommands = remember(key.engine, sessionUi.dynamicCommands, pluginSlots.commands) {
         val builtIn = builtInSlashCommands(key.engine)
         val seen = builtIn.map { it.name }.toMutableSet()
+        val dynamic = disambiguateSkillAliases(builtIn, pluginSlots.commands + sessionUi.dynamicCommands)
         buildList {
             addAll(builtIn)
-            pluginSlots.commands.forEach { if (seen.add(it.name)) add(it) }
-            sessionUi.dynamicCommands.forEach { if (seen.add(it.name)) add(it) }
+            dynamic.forEach { if (seen.add(it.name)) add(it) }
         }
     }
     val inlineSlashMatches = remember(draft, allSlashCommands, state?.running) {

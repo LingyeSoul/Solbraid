@@ -163,8 +163,39 @@ function matchesScope(scope, cwd) {
   return normCwd === normPrefix || normCwd.startsWith(normPrefix + "/");
 }
 
+function yamlCommentIndex(value) {
+  let quote = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (value[i + 1] === "'") i += 1;
+        else quote = "";
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || /\s/.test(value[i - 1]))) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function stripYamlComment(value) {
+  const text = String(value || "").trim();
+  const index = yamlCommentIndex(text);
+  return index < 0 ? text : text.slice(0, index).trimEnd();
+}
+
 function decodeYamlScalar(value) {
-  const clean = String(value || "").trim();
+  const clean = stripYamlComment(value);
   if (clean.startsWith('"') && clean.endsWith('"')) {
     try { return String(JSON.parse(clean)); } catch { return clean.slice(1, -1); }
   }
@@ -235,14 +266,17 @@ export async function normalizeManagedSkillFrontmatter(dirPath, managedRoot) {
   const lines = match[1].split("\n").map(line => {
     const field = /^(name|description):[ \t]*(.*)$/i.exec(line);
     if (!field) return line;
-    const value = field[2].trim();
+    const rawValue = field[2].trim();
+    const value = stripYamlComment(rawValue);
     if (!value || value.startsWith('"') || value.startsWith("'")) return line;
     if (!needsYamlQuoting(value)) return line;
+    const commentIndex = yamlCommentIndex(rawValue);
+    const comment = commentIndex < 0 ? "" : rawValue.slice(commentIndex).trimEnd();
     changed = true;
-    return `${field[1]}: ${encodeYamlScalar(value)}`;
+    return `${field[1]}: ${encodeYamlScalar(value)}${comment ? ` ${comment}` : ""}`;
   });
   if (!changed) return false;
-  await fs.writeFile(file, `---\n${lines.join("\n")}\n---\n${match[2]}`, "utf8");
+  await writeAtomic(file, `---\n${lines.join("\n")}\n---\n${match[2]}`, 0o600);
   return true;
 }
 

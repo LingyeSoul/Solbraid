@@ -211,6 +211,8 @@ async function runTests() {
   assert.equal(driver.commandAliases.has("compact"), false, "protocol control commands must never be shadowed by a skill alias");
   const skillPrompt = await driver.prompt("sol-pi-1", "/pua do it");
   assert.equal(skillPrompt.text, "native:/skill:pua do it");
+  const multilineSkillPrompt = await driver.prompt("sol-pi-1", "/pua\nsecond line");
+  assert.equal(multilineSkillPrompt.text, "native:/skill:pua\nsecond line", "skill rewrite must preserve the delimiter after the command");
   const cfgOpts = driver.getConfigOptions();
   assert.ok(cfgOpts.some(o => o.id === "thought_level" && o.currentValue === "medium"));
   assert.ok(cfgOpts.some(o => o.id === "steering_mode" && o.currentValue === "one-at-a-time"));
@@ -348,6 +350,26 @@ async function runTests() {
   assert.equal(repaired.name, "pua");
   assert.equal(repaired.description, brokenDescription);
   assert.equal(await normalizeManagedSkillFrontmatter(brokenSkillDir, managedRoot), false, "frontmatter repair must be idempotent");
+
+  // Inline YAML comments must survive repair without becoming part of the scalar value.
+  const commentedSkillDir = path.join(managedRoot, "skills", "commented");
+  const commentedDescription = "Needs quoting: yes";
+  await fs.mkdir(commentedSkillDir, {recursive: true});
+  await fs.writeFile(
+    path.join(commentedSkillDir, "SKILL.md"),
+    `---\nname: commented\ndescription: ${commentedDescription} # keep this note\n---\n\n# Body\n`,
+    "utf8",
+  );
+  assert.equal(await normalizeManagedSkillFrontmatter(commentedSkillDir, managedRoot), true);
+  const commentedRaw = await fs.readFile(path.join(commentedSkillDir, "SKILL.md"), "utf8");
+  assert.ok(
+    commentedRaw.includes(`description: ${JSON.stringify(commentedDescription)} # keep this note`),
+    "inline YAML comments must stay outside the quoted scalar",
+  );
+  const commented = parseSkillFrontmatter(commentedRaw, "fallback");
+  assert.equal(commented.description, commentedDescription);
+  assert.equal(await normalizeManagedSkillFrontmatter(commentedSkillDir, managedRoot), false, "comment repair must be idempotent");
+  assert.equal(parseSkillFrontmatter("---\nname: demo # note\ndescription: hello\n---\n\n# Body\n", "fallback").name, "demo");
 
   // 11. 回归校验：agent-hub.mjs 中 agents/install 与 agents/uninstall 不得与外层 handleRequest 重复抢锁自死锁
   const hubSrc = await fs.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
